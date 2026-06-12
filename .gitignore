@@ -1,0 +1,47 @@
+# Build-artefaktit
+build/
+out/
+*.o
+*.obj
+*.exe
+*.dll
+*.a
+*.lib
+*.pdb
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# Tietokanta- ja lokitiedostot (testien/ajon tuottamia)
+*.minidb
+*.wal
+*.db
+
+# Ympäristömuuttujat ja salaisuudet
+.env
+*.pem
+*.key
+*.p12
+credentials.json
+token.json
+
+# Mahdolliset apuskriptit (Python)
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# IDE / editori
+.vs/
+.vscode/
+*.user
+
+# Sessioraportit (paikallista dokumentaatiota)
+reports/
+
+# Orkestraattorin sisäiset ohjeet - eivät koskaan GitHubiin
+CLAUDE.md
+
+# Orkestraattorin poikkiprojektinen automuisti - ei tähän repoon
+memory/
