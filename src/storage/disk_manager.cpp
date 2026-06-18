@@ -5,6 +5,7 @@
 
 #include "common/config.hpp"
 #include "common/exception.hpp"
+#include "common/logger.hpp"
 
 /**
  * @file disk_manager.cpp
@@ -95,6 +96,7 @@ std::vector<char> DiskManager::read_meta_page_raw() {
         // operations (read also sets the failbit if the file is shorter
         // than PAGE_SIZE).
         db_io_.clear();
+        MINIDB_ERROR("DiskManager::read_meta_page_raw: seekg/read failed for db_file='{}'", db_file_);
         throw IOException("Failed to read meta page");
     }
 
@@ -130,6 +132,8 @@ void DiskManager::parse_meta_page(const std::vector<char>& buffer) {
     offset += sizeof(free_count);
 
     if (magic != kMagicNumber) {
+        MINIDB_ERROR("DiskManager::parse_meta_page: invalid magic number 0x{:08X} (expected 0x{:08X}) in db_file='{}'",
+                     magic, kMagicNumber, db_file_);
         throw IOException(
             "File is not a valid MiniDB database file "
             "(invalid magic number)");
@@ -143,6 +147,8 @@ void DiskManager::parse_meta_page(const std::vector<char>& buffer) {
     // free_page_count must not exceed the array size - otherwise the
     // following memcpy would read past the buffer's bounds.
     if (free_count > kMaxFreePagesInMeta) {
+        MINIDB_ERROR("DiskManager::parse_meta_page: free_page_count={} exceeds kMaxFreePagesInMeta={} in db_file='{}'",
+                     free_count, kMaxFreePagesInMeta, db_file_);
         throw IOException(
             "Meta page is corrupted: free_page_count exceeds "
             "the allowed maximum");
@@ -181,6 +187,8 @@ void DiskManager::write_meta_page() {
     // explicitly so the error is clear and does not lead to a memory
     // overwrite if free_pages_ were to grow too large for some reason.
     if (free_pages_.size() > kMaxFreePagesInMeta) {
+        MINIDB_ERROR("DiskManager::write_meta_page: free_pages_.size()={} exceeds kMaxFreePagesInMeta={} in db_file='{}'",
+                     free_pages_.size(), kMaxFreePagesInMeta, db_file_);
         throw IOException(
             "Free page list is too large to fit on the meta page");
     }
@@ -214,6 +222,7 @@ void DiskManager::write_meta_page() {
 
     if (db_io_.fail()) {
         db_io_.clear();
+        MINIDB_ERROR("DiskManager::write_meta_page: seekp/write/flush failed for db_file='{}'", db_file_);
         throw IOException("Failed to write meta page");
     }
 }
@@ -264,6 +273,7 @@ void DiskManager::open_or_create(std::fstream& stream,
     }
 
     if (!stream.is_open()) {
+        MINIDB_ERROR("DiskManager::open_or_create: unable to open or create file at path='{}'", path);
         throw IOException("Failed to open or create file");
     }
 }
@@ -272,6 +282,7 @@ DiskManager::DiskManager(const std::string& db_file)
     : db_file_(db_file),
       log_file_(db_file + ".wal"),
       next_page_id_(1) {
+    minidb::init_logger(db_file + ".log");
     open_or_create(db_io_, db_file_);
     open_or_create(log_io_, log_file_);
 
@@ -305,6 +316,8 @@ DiskManager::~DiskManager() {
 
 void DiskManager::read_page(page_id_t page_id, char* page_data) {
     if (page_id < 0 || page_id >= get_num_pages()) {
+        MINIDB_ERROR("DiskManager::read_page: page_id={} out of range [0, {}) in db_file='{}'",
+                     page_id, get_num_pages(), db_file_);
         throw InvalidPageException(
             "read_page: page_id is negative or >= get_num_pages()");
     }
@@ -317,12 +330,16 @@ void DiskManager::read_page(page_id_t page_id, char* page_data) {
 
     if (db_io_.fail()) {
         db_io_.clear();
+        MINIDB_ERROR("DiskManager::read_page: seekg/read failed for page_id={} in db_file='{}'",
+                     page_id, db_file_);
         throw IOException("Failed to read page from disk");
     }
 }
 
 void DiskManager::write_page(page_id_t page_id, const char* page_data) {
     if (page_id < 0) {
+        MINIDB_ERROR("DiskManager::write_page: page_id={} is negative in db_file='{}'",
+                     page_id, db_file_);
         throw InvalidPageException("write_page: page_id cannot be negative");
     }
 
@@ -335,6 +352,8 @@ void DiskManager::write_page(page_id_t page_id, const char* page_data) {
 
     if (db_io_.fail()) {
         db_io_.clear();
+        MINIDB_ERROR("DiskManager::write_page: seekp/write/flush failed for page_id={} in db_file='{}'",
+                     page_id, db_file_);
         throw IOException("Failed to write page to disk");
     }
 }
@@ -367,6 +386,8 @@ page_id_t DiskManager::allocate_page() {
 
 void DiskManager::deallocate_page(page_id_t page_id) {
     if (page_id <= 0 || page_id >= get_num_pages()) {
+        MINIDB_ERROR("DiskManager::deallocate_page: page_id={} out of range (1, {}) in db_file='{}'",
+                     page_id, get_num_pages(), db_file_);
         throw InvalidPageException(
             "deallocate_page: page_id is the meta page, negative, or "
             ">= get_num_pages()");
@@ -383,6 +404,8 @@ void DiskManager::write_log(const char* data, size_t len) {
 
     if (log_io_.fail()) {
         log_io_.clear();
+        MINIDB_ERROR("DiskManager::write_log: seekp/write/flush failed for len={} in log_file='{}'",
+                     len, log_file_);
         throw IOException("Failed to write to log");
     }
 }
@@ -393,6 +416,8 @@ void DiskManager::read_log(char* data, size_t len, size_t offset) {
 
     if (log_io_.fail()) {
         log_io_.clear();
+        MINIDB_ERROR("DiskManager::read_log: seekg/read failed for len={} offset={} in log_file='{}'",
+                     len, offset, log_file_);
         throw IOException("Failed to read from log");
     }
 }

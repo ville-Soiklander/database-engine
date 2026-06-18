@@ -3,6 +3,8 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "common/logger.hpp"
+
 /**
  * @file buffer_pool_manager.cpp
  * @brief Implements the BufferPoolManager contract documented in
@@ -163,6 +165,7 @@ Page* BufferPoolManager::fetch_page(page_id_t page_id) {
     frame_id_t frame_id = 0;
     if (!find_free_frame(pages_, page_table_, free_list_, *replacer_, *disk_manager_, &frame_id)) {
         // All frames pinned - cannot load a new page.
+        MINIDB_WARN("BufferPoolManager::fetch_page: pool exhausted, cannot load page_id={}", page_id);
         return nullptr;
     }
 
@@ -197,6 +200,7 @@ Page* BufferPoolManager::new_page() {
     // allocate_page would needlessly grow the file's size permanently.
     frame_id_t frame_id = 0;
     if (!find_free_frame(pages_, page_table_, free_list_, *replacer_, *disk_manager_, &frame_id)) {
+        MINIDB_WARN("BufferPoolManager::new_page: pool exhausted, all {} frames pinned", pool_size_);
         return nullptr;
     }
 
@@ -229,6 +233,7 @@ bool BufferPoolManager::unpin_page(page_id_t page_id, bool is_dirty) {
     auto it = page_table_.find(page_id);
     if (it == page_table_.end()) {
         // The page is not in memory - cannot unpin.
+        MINIDB_WARN("BufferPoolManager::unpin_page: page_id={} not in pool", page_id);
         return false;
     }
 
@@ -248,6 +253,7 @@ bool BufferPoolManager::unpin_page(page_id_t page_id, bool is_dirty) {
         // Cannot unpin a page that is not pinned - a logic error by the
         // caller. State (apart from the possible is_dirty update above)
         // is not changed.
+        MINIDB_WARN("BufferPoolManager::unpin_page: page_id={} already unpinned (pin_count=0)", page_id);
         return false;
     }
 

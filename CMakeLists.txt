@@ -25,6 +25,14 @@ FetchContent_Declare(
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
+# --- spdlog: file-based warning/error logger ---
+FetchContent_Declare(
+    spdlog
+    GIT_REPOSITORY https://github.com/gabime/spdlog.git
+    GIT_TAG        v1.14.1
+)
+FetchContent_MakeAvailable(spdlog)
+
 # Moduulikohtaiset kirjasto- ja testitargetit lisätään tähän sitä
 # mukaa kun moduulit valmistuvat.
 
@@ -33,6 +41,7 @@ add_library(minidb_storage
     src/storage/disk_manager.cpp
 )
 target_include_directories(minidb_storage PUBLIC src)
+target_link_libraries(minidb_storage PRIVATE spdlog::spdlog)
 
 add_executable(disk_manager_test
     tests/storage/disk_manager_test.cpp
@@ -49,6 +58,7 @@ add_library(minidb_buffer
 )
 target_include_directories(minidb_buffer PUBLIC src)
 target_link_libraries(minidb_buffer PUBLIC minidb_storage)
+target_link_libraries(minidb_buffer PRIVATE spdlog::spdlog)
 
 add_executable(lru_replacer_test
     tests/buffer/lru_replacer_test.cpp
@@ -62,3 +72,54 @@ target_link_libraries(buffer_pool_manager_test PRIVATE minidb_buffer GTest::gtes
 
 gtest_discover_tests(lru_replacer_test)
 gtest_discover_tests(buffer_pool_manager_test)
+
+# --- Vaihe 1 / Moduuli 3: B+Tree Index ---
+add_library(minidb_index
+    src/index/b_plus_tree_internal_page.cpp
+    src/index/b_plus_tree_leaf_page.cpp
+    src/index/b_plus_tree.cpp
+    src/index/b_plus_tree_remove.cpp
+)
+target_include_directories(minidb_index PUBLIC src)
+target_link_libraries(minidb_index PUBLIC minidb_buffer)
+target_link_libraries(minidb_index PRIVATE spdlog::spdlog)
+
+add_executable(b_plus_tree_internal_page_test
+    tests/index/b_plus_tree_internal_page_test.cpp
+)
+target_link_libraries(b_plus_tree_internal_page_test PRIVATE minidb_index GTest::gtest_main)
+
+add_executable(b_plus_tree_leaf_page_test
+    tests/index/b_plus_tree_leaf_page_test.cpp
+)
+target_link_libraries(b_plus_tree_leaf_page_test PRIVATE minidb_index GTest::gtest_main)
+
+add_executable(b_plus_tree_test
+    tests/index/b_plus_tree_test.cpp
+)
+target_link_libraries(b_plus_tree_test PRIVATE minidb_index GTest::gtest_main)
+
+gtest_discover_tests(b_plus_tree_internal_page_test)
+gtest_discover_tests(b_plus_tree_leaf_page_test)
+gtest_discover_tests(b_plus_tree_test)
+
+# --- Vaihe 1 / Moduuli 4: Catalog / Schema Manager (core) ---
+add_library(minidb_catalog
+    src/catalog/catalog.cpp
+)
+target_include_directories(minidb_catalog PUBLIC src)
+target_link_libraries(minidb_catalog PUBLIC minidb_buffer minidb_index)
+target_link_libraries(minidb_catalog PRIVATE spdlog::spdlog)
+
+add_executable(catalog_test
+    tests/catalog/catalog_test.cpp
+)
+target_link_libraries(catalog_test PRIVATE minidb_catalog GTest::gtest_main)
+
+add_executable(catalog_index_test
+    tests/catalog/catalog_index_test.cpp
+)
+target_link_libraries(catalog_index_test PRIVATE minidb_catalog minidb_index GTest::gtest_main)
+
+gtest_discover_tests(catalog_test)
+gtest_discover_tests(catalog_index_test)

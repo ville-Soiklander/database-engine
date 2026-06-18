@@ -1,0 +1,774 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "buffer/buffer_pool_manager.hpp"
+#include "common/config.hpp"
+#include "common/types.hpp"
+#include "index/b_plus_tree.hpp"
+
+/**
+ * @file catalog.hpp
+ * @brief Public interface for the Catalog / Schema Manager module.
+ *
+ * The Catalog is MiniDB's metadata store: it keeps track of which tables
+ * exist, what columns (and types) each table's rows consist of, and where
+ * each table's data begins on disk (the table's first heap page). Other
+ * modules (the future Table Heap, query executor, SQL layer) use the
+ * Catalog to translate a table *name* into a concrete `TableInfo` -
+ * containing the `Schema` (tuple layout) and `first_page_id` needed to
+ * actually read/write rows via the BufferPoolManager.
+ *
+ * ## Scope of this module
+ *
+ * This header covers table/column/schema metadata ("CORE catalog") as well
+ * as index metadata. Index metadata (`IndexInfo`, `create_index`,
+ * `get_index`, `drop_index`) is now included in this header; `BPlusTree`
+ * is stable and complete.
+ *
+ * ## Relationship to other modules
+ *
+ * - `BufferPoolManager`: the Catalog holds a non-owning
+ *   `BufferPoolManager*` and calls `new_page()` once per `create_table`
+ *   call, to allocate the new table's first heap page. The Catalog does
+ *   not itself read or write tuple data - that is the responsibility of
+ *   the future Table Heap module, which uses `TableInfo::first_page_id`
+ *   and `TableInfo::schema` as its starting point.
+ * - `common/types.hpp`: `page_id_t`, `table_oid_t`, `INVALID_PAGE_ID`.
+ */
+
+namespace minidb {
+
+/**
+ * @brief Identifies the data type of a single column.
+ *
+ * Used both for the Catalog's own bookkeeping (column type checking, in a
+ * later phase) and by the future Table Heap module to compute each
+ * column's on-disk size (see `Column::fixed_length()`).
+ *
+ * | Value     | Meaning                                            | Size (bytes) |
+ * |-----------|----------------------------------------------------|----|
+ * | BOOLEAN   | A single true/false value.                          | 1  |
+ * | INTEGER   | A 32-bit signed integer.                            | 4  |
+ * | BIGINT    | A 64-bit signed integer.                            | 8  |
+ * | FLOAT     | A 32-bit IEEE-754 floating point value.             | 4  |
+ * | DOUBLE    | A 64-bit IEEE-754 floating point value.             | 8  |
+ * | VARCHAR   | A variable-length string, up to `Column::length`.   | `Column::length` |
+ * | TIMESTAMP | A 64-bit point-in-time value (e.g. microseconds since epoch). | 8  |
+ * | INVALID   | Sentinel for a default-constructed/uninitialized `Column`. Never a valid type for a column actually stored in a `Schema`. | n/a |
+ */
+enum class TypeId : uint8_t {
+    /** A single true/false value, stored in 1 byte. */
+    BOOLEAN,
+    /** A 32-bit signed integer. */
+    INTEGER,
+    /** A 64-bit signed integer. */
+    BIGINT,
+    /** A 32-bit IEEE-754 floating point value. */
+    FLOAT,
+    /** A 64-bit IEEE-754 floating point value. */
+    DOUBLE,
+    /**
+     * A variable-length string. The column's `length` field gives the
+     * maximum number of bytes the value may occupy (not counting any
+     * length prefix the Table Heap module may add).
+     */
+    VARCHAR,
+    /**
+     * A point-in-time value, stored as a 64-bit integer (e.g.
+     * microseconds since the Unix epoch). The exact encoding is decided
+     * by the future Table Heap / type-system module - the Catalog only
+     * needs the 8-byte fixed size for tuple layout purposes.
+     */
+    TIMESTAMP,
+    /**
+     * Sentinel value for a default-constructed or otherwise
+     * uninitialized `Column`. A `Column` with `type == TypeId::INVALID`
+     * must never appear in a `Schema` that is part of a `TableInfo`
+     * returned by the Catalog - it exists only so that `Column` can have
+     * a well-defined default-constructed state (e.g. when used as an
+     * element of a `std::vector<Column>` that is resized before being
+     * filled in).
+     */
+    INVALID
+};
+
+/**
+ * @brief Describes a single column of a table: its name, type, and
+ *        storage/validation constraints.
+ *
+ * `Column` is a plain metadata value type - it carries no behavior beyond
+ * computing its own on-disk size (`fixed_length()`). Instances are
+ * normally constructed once (e.g. by the SQL layer when processing a
+ * `CREATE TABLE` statement) and then stored read-only inside a `Schema`.
+ *
+ * ## Real-world validation contract (CLAUDE.md)
+ *
+ * The constructors describe the validation that the Step 2 `.cpp`
+ * implementation must perform. Both constructors throw
+ * `std::invalid_argument` (matching the validation style already used by
+ * `LRUReplacer`'s and `BufferPoolManager`'s constructors) if:
+ *
+ * - `name` is empty. A column with no name could never be referred to by
+ *   a `SELECT`/`WHERE`/`INSERT` clause in the future SQL layer, so an
+ *   empty name can never be a legitimate "real-world" column name.
+ * - `type == TypeId::INVALID`. This sentinel exists only to give
+ *   `Column` a well-defined default-constructed state and must never be
+ *   used for a column that is actually part of a `Schema`.
+ *
+ * The `VARCHAR` constructor additionally throws `std::invalid_argument`
+ * if:
+ *
+ * - `length == 0`. A zero-length `VARCHAR` could never store any string
+ *   value (not even an empty one, since even an empty string needs at
+ *   least a length prefix in the future Table Heap encoding), so it is
+ *   not a meaningful column definition.
+ * - `length > kMaxVarcharLength`. See `kMaxVarcharLength` for the
+ *   rationale behind this specific bound.
+ */
+struct Column {
+    /**
+     * @brief Maximum allowed `VARCHAR` length in bytes.
+     *
+     * WHY this bound: a `VARCHAR` value is stored entirely within a
+     * single tuple, and a tuple is stored entirely within a single
+     * `PAGE_SIZE`-byte page (the future Table Heap module does not split
+     * a tuple across pages). A `VARCHAR` column whose maximum length
+     * alone could exceed (a large fraction of) `PAGE_SIZE` would make it
+     * impossible to ever store a row containing that column, regardless
+     * of any other columns. `PAGE_SIZE / 4` (1024 bytes for the default
+     * 4 KB page) is chosen as a conservative cap: it leaves room on the
+     * page for the slotted-page header/slot array, the row's other
+     * columns, and - in practice - more than one row per page, while
+     * still allowing reasonably long text fields (e.g. names, short
+     * descriptions, URLs).
+     */
+    static constexpr uint32_t kMaxVarcharLength =
+        static_cast<uint32_t>(PAGE_SIZE / 4);
+
+    /**
+     * @brief The column's name (e.g. `"id"`, `"email"`).
+     *
+     * Used to look up the column's index within a `Schema` (in a later
+     * phase) and to refer to the column from SQL. Must be non-empty -
+     * see the class-level validation contract.
+     */
+    std::string name;
+
+    /**
+     * @brief The column's data type.
+     *
+     * Determines the on-disk size returned by `fixed_length()`. Must not
+     * be `TypeId::INVALID` for any column stored in a `Schema` - see the
+     * class-level validation contract.
+     */
+    TypeId type;
+
+    /**
+     * @brief The maximum length in bytes for `VARCHAR` columns.
+     *
+     * For all other types this field is set to `0` by the fixed-size
+     * constructor and is not used by `fixed_length()` (which returns a
+     * type-dependent constant for those types instead). For
+     * `TypeId::VARCHAR`, this is the maximum number of bytes the column's
+     * value may occupy, and must satisfy
+     * `0 < length <= kMaxVarcharLength`.
+     */
+    uint32_t length;
+
+    /**
+     * @brief Whether this column may hold a SQL `NULL` value.
+     *
+     * Purely descriptive metadata at this stage - enforcement of
+     * `NOT NULL` constraints (i.e. `nullable == false`) is the
+     * responsibility of a later phase (the executor / Table Heap, when
+     * inserting/updating rows). The Catalog only stores this flag.
+     */
+    bool nullable;
+
+    /**
+     * @brief Whether this column is (part of) the table's primary key.
+     *
+     * Purely descriptive metadata at this stage - enforcement of primary
+     * key uniqueness is the responsibility of a later phase (once the
+     * B+Tree index module is integrated). The Catalog only stores this
+     * flag so that future modules can discover which column(s) form the
+     * primary key.
+     */
+    bool primary_key;
+
+    /**
+     * @brief Constructs a column of a fixed-size type (every `TypeId`
+     *        except `VARCHAR`).
+     *
+     * `length` is set to `0` and is not used by `fixed_length()` for
+     * these types - the byte size is determined entirely by `type` (see
+     * `fixed_length()`).
+     *
+     * @param name The column's name. Must be non-empty.
+     * @param type The column's type. Must not be `TypeId::VARCHAR` (use
+     *        the other constructor for `VARCHAR` columns) and must not be
+     *        `TypeId::INVALID`.
+     * @param nullable Whether the column may hold `NULL`.
+     * @param primary_key Whether the column is (part of) the primary key.
+     *
+     * @throws std::invalid_argument if `name` is empty, if
+     *         `type == TypeId::INVALID`, or if `type == TypeId::VARCHAR`
+     *         (use the `VARCHAR` constructor instead, which requires an
+     *         explicit `length`).
+     */
+    Column(std::string name, TypeId type, bool nullable, bool primary_key);
+
+    /**
+     * @brief Constructs a `VARCHAR` column with an explicit maximum
+     *        length.
+     *
+     * Sets `type = TypeId::VARCHAR` and `length` to the given value.
+     *
+     * @param name The column's name. Must be non-empty.
+     * @param length The maximum number of bytes the column's value may
+     *        occupy. Must satisfy `0 < length <= kMaxVarcharLength`.
+     * @param nullable Whether the column may hold `NULL`.
+     * @param primary_key Whether the column is (part of) the primary key.
+     *
+     * @throws std::invalid_argument if `name` is empty, if `length == 0`,
+     *         or if `length > kMaxVarcharLength`.
+     */
+    Column(std::string name, uint32_t length, bool nullable,
+           bool primary_key);
+
+    /**
+     * @brief Returns this column's fixed on-disk size in bytes.
+     *
+     * Used by `Schema::tuple_size()` and `Schema::column_offset()` to
+     * compute a row's total size and each column's byte offset within a
+     * row, for the future Table Heap module's fixed-layout tuple format.
+     *
+     * Mapping from `type` to byte size:
+     *
+     * | TypeId    | Size (bytes)        |
+     * |-----------|---------------------|
+     * | BOOLEAN   | 1                   |
+     * | INTEGER   | 4                   |
+     * | BIGINT    | 8                   |
+     * | FLOAT     | 4                   |
+     * | DOUBLE    | 8                   |
+     * | TIMESTAMP | 8                   |
+     * | VARCHAR   | `length`            |
+     *
+     * @return The number of bytes this column occupies within a tuple.
+     *
+     * @throws std::logic_error if `type == TypeId::INVALID`. This should
+     *         never happen for a `Column` that was constructed through
+     *         one of the constructors above (both of which reject
+     *         `TypeId::INVALID`), so this indicates a default-constructed
+     *         or otherwise corrupted `Column` value being used where a
+     *         real column was expected.
+     */
+    uint32_t fixed_length() const;
+};
+
+/**
+ * @brief Describes the layout of a table's rows: an ordered list of
+ *        columns and the derived tuple size / per-column byte offsets.
+ *
+ * `Schema` is an immutable value type once constructed: `columns` is
+ * exposed directly (read-only access via `get_column`/`get_column_count`,
+ * and directly for iteration), but there is no API to add/remove/reorder
+ * columns after construction. This matches how schemas are used in
+ * practice - a table's column layout is fixed for the lifetime of the
+ * table (changing it would require a schema-migration feature, which is
+ * out of scope for this module).
+ *
+ * The future Table Heap module uses `tuple_size()` to know how many bytes
+ * to reserve for one row, and `column_offset(i)` to know where column `i`
+ * begins within that row, when reading/writing a fixed-layout tuple.
+ *
+ * WHY no validation of `columns` itself (e.g. duplicate names, empty
+ * vector) is documented here: this header only locks the *shape* of the
+ * type. Whether an empty `Schema` or duplicate column names are rejected
+ * is part of `Catalog::create_table`'s validation contract (applied
+ * before a `Schema` is stored in a `TableInfo`), not `Schema`'s own
+ * constructor - a `Schema` value may legitimately be constructed and
+ * inspected (e.g. in tests) before such higher-level checks apply.
+ */
+struct Schema {
+    /**
+     * @brief The table's columns, in declaration order.
+     *
+     * `columns[0]` is the first column of every tuple, `columns[1]` the
+     * second, and so on. `column_offset(i)` and `tuple_size()` are both
+     * derived from this vector and from each column's `fixed_length()`.
+     */
+    std::vector<Column> columns;
+
+    /**
+     * @brief Constructs a `Schema` from an explicit list of columns.
+     *
+     * @param columns The table's columns, in declaration order. Takes
+     *        ownership of the vector (moved into `this->columns`).
+     */
+    explicit Schema(std::vector<Column> columns);
+
+    /**
+     * @brief Returns the total size in bytes of one tuple (row) under
+     *        this schema.
+     *
+     * Computed as the sum of `fixed_length()` over all columns in
+     * `columns`. The future Table Heap module uses this value to
+     * determine how many bytes to reserve for one row on a page.
+     *
+     * @return The sum of all columns' `fixed_length()` values. `0` if
+     *         `columns` is empty.
+     */
+    uint32_t tuple_size() const;
+
+    /**
+     * @brief Returns the byte offset of column `col_idx` within a tuple.
+     *
+     * The offset is the sum of `fixed_length()` over all columns *before*
+     * `col_idx` (i.e. `columns[0]` through `columns[col_idx - 1]`), so
+     * `column_offset(0) == 0` and, for the last column,
+     * `column_offset(columns.size() - 1) + get_column(columns.size() -
+     * 1).fixed_length() == tuple_size()`.
+     *
+     * Used by the future Table Heap module to locate column `col_idx`'s
+     * bytes within a serialized tuple, given the tuple's start address.
+     *
+     * @param col_idx Zero-based index of the column, in
+     *        `[0, columns.size())`.
+     *
+     * @return The byte offset of column `col_idx` from the start of a
+     *         tuple.
+     *
+     * @throws std::out_of_range if `col_idx >= columns.size()`.
+     */
+    uint32_t column_offset(uint32_t col_idx) const;
+
+    /**
+     * @brief Returns the number of columns in this schema.
+     *
+     * @return `columns.size()`, as a `uint32_t`.
+     */
+    uint32_t get_column_count() const;
+
+    /**
+     * @brief Returns a reference to column `col_idx`.
+     *
+     * @param col_idx Zero-based index of the column, in
+     *        `[0, columns.size())`.
+     *
+     * @return A const reference to `columns[col_idx]`. The reference
+     *         remains valid for as long as this `Schema` object is alive
+     *         and not modified.
+     *
+     * @throws std::out_of_range if `col_idx >= columns.size()`.
+     */
+    const Column& get_column(uint32_t col_idx) const;
+};
+
+/**
+ * @brief Metadata the Catalog stores about a single table.
+ *
+ * A `TableInfo` is created once by `Catalog::create_table` and then
+ * remains stable for the lifetime of the table (the Catalog hands out
+ * stable `TableInfo*` pointers - see `Catalog::create_table`'s
+ * documentation for the ownership/lifetime contract). The future Table
+ * Heap module uses `schema` (tuple layout) and `first_page_id` (where to
+ * start reading/writing pages via the `BufferPoolManager`) to implement
+ * row storage for this table.
+ */
+struct TableInfo {
+    /**
+     * @brief The table's name, as given to `Catalog::create_table`.
+     *
+     * Used as the lookup key for `Catalog::get_table(const std::string&)`
+     * and `Catalog::drop_table`.
+     */
+    std::string name;
+
+    /**
+     * @brief The layout (columns, tuple size, column offsets) of this
+     *        table's rows.
+     */
+    Schema schema;
+
+    /**
+     * @brief The `page_id_t` of this table's first heap page.
+     *
+     * Allocated once via `BufferPoolManager::new_page()` when the table
+     * is created (see `Catalog::create_table`). The future Table Heap
+     * module starts traversing the table's pages from here (e.g. via a
+     * linked list of pages stored in each page's header).
+     */
+    page_id_t first_page_id;
+
+    /**
+     * @brief This table's unique object identifier.
+     *
+     * Assigned by the Catalog when the table is created (see
+     * `Catalog::create_table` for the assignment scheme) and used as the
+     * lookup key for `Catalog::get_table(table_oid_t)`.
+     */
+    table_oid_t oid;
+};
+
+/**
+ * @brief Metadata the Catalog stores about a single B+Tree index.
+ *
+ * An `IndexInfo` is created once by `Catalog::create_index` and then
+ * remains stable for the lifetime of the index. The `index` field owns
+ * the in-memory `BPlusTree` object; its root page lives in the buffer pool
+ * backed by the same `BufferPoolManager` as the rest of the database.
+ *
+ * For Phase 1, all indexes map `int64_t` keys to `RID` values using
+ * `std::less<int64_t>` as the comparator. Variable-key-type indexes are
+ * out of scope for this module.
+ */
+struct IndexInfo {
+    /**
+     * @brief The index's user-given name (e.g. `"idx_users_email"`).
+     *
+     * Used as the lookup key for `Catalog::get_index(const std::string&)`
+     * and `Catalog::drop_index`. Must be non-empty and unique across all
+     * indexes in the Catalog.
+     */
+    std::string name;
+
+    /**
+     * @brief The name of the table this index is built on.
+     *
+     * Stored here so callers can identify which table an `IndexInfo`
+     * belongs to without having to do a reverse lookup through the Catalog.
+     * The referenced table must exist in the Catalog at the time
+     * `create_index` is called (see `Catalog::create_index`).
+     */
+    std::string table_name;
+
+    /**
+     * @brief This index's unique object identifier.
+     *
+     * Assigned by the Catalog when the index is created (see
+     * `Catalog::create_index`) and used as the lookup key for
+     * `Catalog::get_index(index_oid_t)`. Monotonically increasing,
+     * never reused.
+     */
+    index_oid_t oid;
+
+    /**
+     * @brief The in-memory B+Tree that implements the index.
+     *
+     * Owned by this `IndexInfo` (via `unique_ptr`). Maps `int64_t` keys
+     * to `RID` values. Created by `Catalog::create_index` using the
+     * Catalog's `BufferPoolManager` and the caller-supplied max-size
+     * parameters.
+     *
+     * WHY `unique_ptr`: `IndexInfo` objects are stored via
+     * `unique_ptr<IndexInfo>` in `Catalog::indexes_`, so move semantics
+     * handle ownership transfer correctly; owning the tree here avoids a
+     * separate tree registry and keeps `create_index` self-contained.
+     */
+    std::unique_ptr<BPlusTree<int64_t, RID, std::less<int64_t>>> index;
+};
+
+/**
+ * @brief The Catalog: MiniDB's table/column/schema metadata store.
+ *
+ * The Catalog owns all `TableInfo` instances for the lifetime of the
+ * database (via `std::unique_ptr`, see `tables_` below) and provides
+ * name-based and oid-based lookup. It is the single source of truth for
+ * "which tables exist and what do their rows look like" - the future
+ * Table Heap, executor, and SQL layers all go through the Catalog to
+ * resolve a table name into a `TableInfo` before reading/writing rows.
+ *
+ * ## Error-handling policy (CLAUDE.md real-world validation)
+ *
+ * This Catalog uses a single, consistent policy for *all* of
+ * `create_table`'s documented failure modes (empty name, duplicate name,
+ * and buffer-pool-full): **return `nullptr`, do not throw**.
+ *
+ * WHY `nullptr` and not a `CatalogException`: `create_table`'s only
+ * external dependency is `BufferPoolManager::new_page()`, which itself
+ * returns `nullptr` (not an exception) when the buffer pool is full -
+ * this is a routine, expected-at-runtime condition rather than a
+ * programming error. Making `create_table` consistent with that
+ * convention means callers (the future SQL layer, executing e.g. `CREATE
+ * TABLE`) check a single pattern (`if (info == nullptr) { ... }`) for
+ * *all* of "name already exists", "name is empty", and "out of buffer
+ * pool space", instead of having to distinguish "this failure throws" vs
+ * "that failure returns nullptr". This mirrors `get_table`'s existing
+ * `nullptr`-for-not-found contract, so the whole `Catalog` public API
+ * has one failure idiom. No new exception type is introduced by this
+ * module.
+ *
+ * ## Thread safety
+ *
+ * Not specified/guaranteed by this header - the Catalog is expected to be
+ * used from a single thread (or externally synchronized) until a later
+ * concurrency-control phase, consistent with the project's current
+ * single-threaded SQL execution model. (Contrast with
+ * `BufferPoolManager`, which is internally thread-safe because multiple
+ * pages may be fetched concurrently by independent operations.)
+ */
+class Catalog {
+public:
+    /**
+     * @brief Creates a new, empty Catalog backed by the given buffer pool.
+     *
+     * @param bpm Pointer to the `BufferPoolManager` used by
+     *        `create_table` to allocate each new table's first heap page
+     *        (via `bpm_->new_page()`). Not owned - the caller is
+     *        responsible for the `BufferPoolManager`'s lifecycle, and it
+     *        must remain alive for the entire lifetime of this `Catalog`.
+     */
+    explicit Catalog(BufferPoolManager* bpm);
+
+    /**
+     * @brief Creates a new table with the given name and schema.
+     *
+     * On success:
+     *  1. Allocates the table's first heap page via `bpm_->new_page()`.
+     *  2. Assigns a fresh `table_oid_t` (see `next_table_oid_`).
+     *  3. Constructs a `TableInfo{name, schema, first_page_id, oid}`,
+     *     stores it (owned) in `tables_`, and indexes it by oid in
+     *     `table_oids_` for `get_table(table_oid_t)`.
+     *  4. Returns a non-owning pointer to the stored `TableInfo`. This
+     *     pointer remains valid for the lifetime of the `Catalog` (or
+     *     until `drop_table` is called for this table - see
+     *     `drop_table`'s documentation for the resulting pointer
+     *     invalidation).
+     *
+     * After a successful call, `bpm_->unpin_page(first_page_id, true)`
+     * is called so the newly allocated page does not remain pinned
+     * forever - the page is marked dirty because the future Table Heap
+     * module is expected to initialize its header before first use, and
+     * an unpinned-but-uninitialized page must still be flushed so the
+     * allocation is durable.
+     *
+     * @param name The new table's name. Must be non-empty and must not
+     *        already name an existing table in this Catalog (see the
+     *        class-level error-handling policy).
+     * @param schema The new table's column layout. Stored by value
+     *        (copied) into the resulting `TableInfo`.
+     *
+     * @return A non-owning pointer to the newly created `TableInfo`, or
+     *         `nullptr` if:
+     *         - `name` is empty;
+     *         - a table named `name` already exists in this Catalog; or
+     *         - `bpm_->new_page()` returned `nullptr` (the buffer pool is
+     *           full and no page could be allocated).
+     *         In all `nullptr` cases, the Catalog's state is unchanged -
+     *         no `TableInfo` is created, no oid is consumed, and (in the
+     *         third case) no page remains allocated-but-unreferenced.
+     */
+    TableInfo* create_table(const std::string& name, const Schema& schema);
+
+    /**
+     * @brief Looks up a table by name.
+     *
+     * @param name The table's name, as given to `create_table`.
+     *
+     * @return A non-owning pointer to the table's `TableInfo`, or
+     *         `nullptr` if no table named `name` exists in this Catalog.
+     */
+    TableInfo* get_table(const std::string& name) const;
+
+    /**
+     * @brief Looks up a table by object identifier.
+     *
+     * @param oid The table's `table_oid_t`, as assigned by
+     *        `create_table` and stored in `TableInfo::oid`.
+     *
+     * @return A non-owning pointer to the table's `TableInfo`, or
+     *         `nullptr` if no table with object identifier `oid` exists
+     *         in this Catalog.
+     */
+    TableInfo* get_table(table_oid_t oid) const;
+
+    /**
+     * @brief Removes a table's metadata from the Catalog.
+     *
+     * WHY silent no-op for a missing table: dropping a table that does
+     * not exist has no observable effect on the Catalog's state either
+     * way (the end state - "no table named `name` exists" - is identical
+     * whether or not the table existed beforehand). Treating this as an
+     * error would force every caller to first call `get_table` to check
+     * existence before calling `drop_table`, for no benefit; a silent
+     * no-op makes `drop_table` idempotent, which is convenient for
+     * higher-level "drop if exists" semantics in the future SQL layer.
+     * This mirrors `BufferPoolManager::unpin_page`'s "no matching entry ->
+     * harmless to report nothing changed" spirit, adapted to a `void`
+     * return type.
+     *
+     * If a table named `name` does exist, its `TableInfo` is destroyed:
+     * it is erased from `tables_` (releasing the `std::unique_ptr`) and
+     * its entry is removed from the oid index (`table_oids_`). Any
+     * `TableInfo*` previously returned by `create_table`/`get_table` for
+     * this table becomes a dangling pointer and must not be dereferenced
+     * after this call.
+     *
+     * NOTE: this method does not free or reuse the table's on-disk pages
+     * (`first_page_id` and any subsequent heap pages) - page-level
+     * deallocation is out of scope for the Catalog and is left to a
+     * future phase (e.g. via `DiskManager::deallocate_page`, driven by
+     * the Table Heap module).
+     *
+     * @param name The name of the table to drop.
+     */
+    void drop_table(const std::string& name);
+
+    /**
+     * @brief Creates a new B+Tree index named `index_name` on table
+     *        `table_name`.
+     *
+     * On success:
+     *  1. Verifies that `index_name` is non-empty, that `table_name`
+     *     refers to an existing table, and that no index named `index_name`
+     *     already exists in this Catalog.
+     *  2. Assigns a fresh `index_oid_t` (see `next_index_oid_`).
+     *  3. Constructs a `BPlusTree<int64_t, RID, std::less<int64_t>>`
+     *     using the Catalog's `bpm_`, `index_name` as the tree's internal
+     *     name, and the caller-supplied `leaf_max_size` /
+     *     `internal_max_size`.
+     *  4. Wraps everything in an `IndexInfo`, stores it (owned) in
+     *     `indexes_` and `index_oids_`, and returns a non-owning pointer.
+     *
+     * @param index_name   The new index's name. Must be non-empty and
+     *        unique across all indexes in this Catalog.
+     * @param table_name   The name of the table to index. Must refer to a
+     *        table that already exists in this Catalog.
+     * @param leaf_max_size      Maximum number of entries per B+Tree leaf
+     *        page before a split. Passed directly to the `BPlusTree`
+     *        constructor. Defaults to 128.
+     * @param internal_max_size  Maximum number of entries per B+Tree
+     *        internal page before a split. Defaults to 128.
+     *
+     * @return A non-owning pointer to the newly created `IndexInfo`, or
+     *         `nullptr` if:
+     *         - `index_name` is empty;
+     *         - no table named `table_name` exists in this Catalog; or
+     *         - an index named `index_name` already exists.
+     *         In all `nullptr` cases, the Catalog's state is unchanged and
+     *         no oid is consumed.
+     */
+    IndexInfo* create_index(const std::string& index_name,
+                            const std::string& table_name,
+                            int leaf_max_size    = 128,
+                            int internal_max_size = 128);
+
+    /**
+     * @brief Looks up an index by name.
+     *
+     * @param name The index's name, as given to `create_index`.
+     * @return A non-owning pointer to the `IndexInfo`, or `nullptr` if no
+     *         index named `name` exists in this Catalog.
+     */
+    IndexInfo* get_index(const std::string& name) const;
+
+    /**
+     * @brief Looks up an index by object identifier.
+     *
+     * @param oid The index's `index_oid_t`, as assigned by `create_index`
+     *        and stored in `IndexInfo::oid`.
+     * @return A non-owning pointer to the `IndexInfo`, or `nullptr` if no
+     *         index with this oid exists.
+     */
+    IndexInfo* get_index(index_oid_t oid) const;
+
+    /**
+     * @brief Removes an index's metadata from the Catalog and destroys the
+     *        in-memory `BPlusTree`.
+     *
+     * Silent no-op if no index named `name` exists (same rationale as
+     * `drop_table`). Any `IndexInfo*` previously returned for this index
+     * becomes dangling after this call.
+     *
+     * NOTE: does not flush or deallocate the index's B+Tree pages on disk
+     * — page-level cleanup is deferred, consistent with `drop_table`.
+     *
+     * @param name The name of the index to drop.
+     */
+    void drop_index(const std::string& name);
+
+private:
+    /**
+     * @brief Owning storage for all tables, keyed by table name.
+     *
+     * `std::unique_ptr<TableInfo>` so that the pointers returned by
+     * `create_table`/`get_table` remain valid even if `tables_` itself is
+     * rehashed (inserting into an `unordered_map` does not invalidate
+     * pointers/references to the mapped values, only iterators - and a
+     * `unique_ptr`'s pointee address never changes when the `unique_ptr`
+     * itself is moved during rehashing). `drop_table` erases the entry,
+     * which destroys the `TableInfo` via the `unique_ptr`.
+     */
+    std::unordered_map<std::string, std::unique_ptr<TableInfo>> tables_;
+
+    /**
+     * @brief Secondary index for oid-based lookup: table_oid_t ->
+     *        non-owning `TableInfo*`.
+     *
+     * Points into the `TableInfo` objects owned by `tables_`. Kept in
+     * sync with `tables_`: `create_table` inserts into both maps,
+     * `drop_table` erases from both maps. `get_table(table_oid_t)` is a
+     * simple lookup in this map.
+     */
+    std::unordered_map<table_oid_t, TableInfo*> table_oids_;
+
+    /**
+     * @brief Next `table_oid_t` value to assign to a new table.
+     *
+     * WHY a simple monotonically-increasing counter: table identifiers
+     * only need to be unique for the lifetime of this `Catalog` instance
+     * and never need to be reused, even after `drop_table` - reusing an
+     * oid after a drop could let a stale `table_oid_t` captured by some
+     * other in-memory structure (e.g. a future query plan) suddenly refer
+     * to an unrelated table. Starts at `0` (the first table created gets
+     * oid `0`) and is incremented by `create_table` on every *successful*
+     * call (failed calls, per the class-level error-handling policy, do
+     * not consume an oid).
+     */
+    table_oid_t next_table_oid_;
+
+    /**
+     * @brief Pointer to the buffer pool used to allocate each new table's
+     *        first heap page.
+     *
+     * Not owned - see the constructor's documentation. Never `nullptr`
+     * for a `Catalog` constructed via the public constructor.
+     */
+    BufferPoolManager* bpm_;
+
+    /**
+     * @brief Owning storage for all indexes, keyed by index name.
+     *
+     * Parallel structure to `tables_`: `unique_ptr<IndexInfo>` ownership
+     * keeps the non-owning pointers in `index_oids_` and those returned
+     * by `get_index` valid until `drop_index` is called.
+     */
+    std::unordered_map<std::string, std::unique_ptr<IndexInfo>> indexes_;
+
+    /**
+     * @brief Secondary index for oid-based lookup: index_oid_t ->
+     *        non-owning `IndexInfo*`.
+     *
+     * Kept in sync with `indexes_` on every `create_index` /
+     * `drop_index` call.
+     */
+    std::unordered_map<index_oid_t, IndexInfo*> index_oids_;
+
+    /**
+     * @brief Next `index_oid_t` value to assign.
+     *
+     * Same scheme as `next_table_oid_`: monotonically increasing from 0,
+     * only incremented on successful `create_index` calls, never reused.
+     */
+    index_oid_t next_index_oid_ = 0;
+};
+
+}  // namespace minidb
