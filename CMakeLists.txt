@@ -123,3 +123,45 @@ target_link_libraries(catalog_index_test PRIVATE minidb_catalog minidb_index GTe
 
 gtest_discover_tests(catalog_test)
 gtest_discover_tests(catalog_index_test)
+
+# --- Vaihe 2 / Moduuli 5: Value + Tuple + Table Heap ---
+add_library(minidb_table
+    src/storage/value.cpp
+    src/storage/tuple.cpp
+    src/storage/table_page.cpp
+    src/storage/table_heap.cpp
+)
+target_include_directories(minidb_table PUBLIC src)
+target_link_libraries(minidb_table PUBLIC minidb_buffer minidb_catalog)
+
+add_executable(value_tuple_test
+    tests/storage/value_tuple_test.cpp
+)
+target_link_libraries(value_tuple_test PRIVATE minidb_table GTest::gtest_main)
+
+add_executable(table_page_test
+    tests/storage/table_page_test.cpp
+)
+target_link_libraries(table_page_test PRIVATE minidb_table GTest::gtest_main)
+
+add_executable(table_heap_test
+    tests/storage/table_heap_test.cpp
+)
+target_link_libraries(table_heap_test PRIVATE minidb_table GTest::gtest_main)
+
+gtest_discover_tests(value_tuple_test)
+gtest_discover_tests(table_page_test)
+gtest_discover_tests(table_heap_test)
+
+# --- Vaihe 3 / Moduuli 6: SQL Tokenizer ---
+add_library(minidb_parser
+    src/parser/tokenizer.cpp
+)
+target_include_directories(minidb_parser PUBLIC src)
+
+add_executable(tokenizer_test
+    tests/parser/tokenizer_test.cpp
+)
+target_link_libraries(tokenizer_test PRIVATE minidb_parser GTest::gtest_main)
+
+gtest_discover_tests(tokenizer_test)

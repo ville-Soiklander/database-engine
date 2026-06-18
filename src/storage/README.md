@@ -1,147 +1,148 @@
-# src/storage — Disk Manager
+# src/storage — Storage Layer
 
-This module is the lowest layer of MiniDB: page-based disk I/O. This
-README documents the contract of the `disk_manager.hpp` interface for
-the following agents (`.cpp` implementation and tests).
+This directory holds MiniDB's storage layer: the lowest-level disk I/O module
+(Disk Manager, Phase 1) and the slotted-page row-storage layer that sits
+between the Buffer Pool Manager and the SQL layer (Phase 2).
 
-## Status
+---
 
-- [x] `disk_manager.hpp` - public interface (this phase, **locked**)
-- [ ] `disk_manager.cpp` - implementation (next phase)
-- [ ] `tests/storage/disk_manager_test.cpp` - tests (next phase)
+## Phase 1 — Disk Manager
 
-## Dependencies
+The Disk Manager is the lowest layer of MiniDB: page-based disk I/O.
 
-- `src/common/types.hpp` (`page_id_t`)
-- `src/common/config.hpp` (`PAGE_SIZE`) — used in the `.cpp` implementation
-- `src/common/exception.hpp` (`IOException`, `InvalidPageException`)
-- Does not depend on any other MiniDB module (lowest layer, see
-  tietokantamoottori-suunnitelma.md, Module 1).
+### Status (Phase 1)
 
-## Public interface
+| File | Status |
+|---|---|
+| `disk_manager.hpp` | [x] complete |
+| `disk_manager.cpp` | [x] complete |
+
+### Public interface
 
 ```cpp
 class DiskManager {
 public:
     explicit DiskManager(const std::string& db_file);
     ~DiskManager();
-    DiskManager(const DiskManager&) = delete;
-    DiskManager& operator=(const DiskManager&) = delete;
-
     void read_page(page_id_t page_id, char* page_data);
     void write_page(page_id_t page_id, const char* page_data);
     page_id_t allocate_page();
     void deallocate_page(page_id_t page_id);
-
     void write_log(const char* data, size_t len);
     void read_log(char* data, size_t len, size_t offset);
-
     page_id_t get_num_pages() const;
 };
 ```
 
-Full Doxygen documentation for every method is in `disk_manager.hpp`.
-This header is a **contract** — the `.cpp` implementation must not
-change the public interface without coordinating with other agents.
+Full Doxygen documentation is in `disk_manager.hpp`.
 
-## File format
+---
 
-The main database file (`db_file`) consists of consecutive
-`PAGE_SIZE` (4096 byte) blocks:
+## Phase 2 — Slotted-Page Row Storage
 
-```
-+-----------------+-----------------+-----------------+-----
-|  Page 0 (meta)  |  Page 1 (data)  |  Page 2 (data)  | ...
-+-----------------+-----------------+-----------------+-----
-```
+### Purpose
 
-### Page 0 — meta page
+The Phase 2 storage module provides typed, row-level access to the database's
+pages.  It sits between the Buffer Pool Manager (which provides raw PAGE_SIZE
+byte frames) and the SQL layer (which works with named tables, columns, and
+typed values).
 
-Contains no user data. Contains at least:
+The Catalog stores `first_page_id` in `TableInfo`; the Table Heap uses that
+id to read and write tuples without the Catalog needing to know anything about
+page layout.
 
-| Field | Description |
+### Status (Phase 2)
+
+| File | Status |
 |---|---|
-| Magic number | Identifies the file as a MiniDB database |
-| Version number | File format version (for future changes) |
-| `next_page_id_` / page count | Total number of pages in the file |
-| Free page list/count | Used by `allocate_page()`/`deallocate_page()` |
+| `src/common/type_id.hpp` | [ ] todo |
+| `src/storage/value.hpp` | [ ] todo |
+| `src/storage/value.cpp` | [ ] todo |
+| `src/storage/tuple.hpp` | [ ] todo |
+| `src/storage/tuple.cpp` | [ ] todo |
+| `src/storage/table_page.hpp` | [ ] todo |
+| `src/storage/table_page.cpp` | [ ] todo |
+| `src/storage/table_heap.hpp` | [ ] todo |
+| `src/storage/table_heap.cpp` | [ ] todo |
 
-The meta page is written to disk whenever the allocation state
-changes (`allocate_page`, `deallocate_page`), so that the state
-survives a process restart.
+### Dependencies
 
-### Pages 1..N — data/index pages
+```
+Value       → common/type_id.hpp
+Tuple       → storage/value.hpp
+              + forward-declared Schema (full def: catalog/catalog.hpp)
+TablePage   → storage/tuple.hpp
+              + common/config.hpp
+              + common/types.hpp
+TableHeap   → storage/table_page.hpp
+              + buffer/buffer_pool_manager.hpp
+              + common/types.hpp
+```
 
-Each is exactly `PAGE_SIZE` bytes. Their internal interpretation
-(slotted page, B+Tree node, etc.) is the responsibility of
-higher-level modules (Buffer Pool, Table Heap, B+Tree) — DiskManager
-treats them as an opaque byte buffer.
+### TablePage header byte layout
 
-**WHY page 0 is reserved for the meta page:** without a fixed,
-known-location meta page, the engine could not determine the file
-size, format version, or free page list at startup without reading
-the entire file. This is why valid `page_id` values for
-data/index pages always start at 1.
+A TablePage overlays exactly PAGE_SIZE (4096) bytes.  The first 20 bytes are
+the fixed header; immediately after that is the slot array (growing toward
+higher addresses); tuple data is packed from the end of the page inward
+(growing toward lower addresses).
 
-### Write-Ahead Log (`<db_file>.wal`)
+```
+Byte offset   Field            Type       Notes
+-----------   -----            ----       -----
+  0 –  3      page_id          int32_t    This page's page_id_t
+  4 –  7      prev_page_id     int32_t    INVALID_PAGE_ID if first page
+  8 – 11      next_page_id     int32_t    INVALID_PAGE_ID if last page
+ 12 – 15      free_space_ptr   uint32_t   Offset of start of last-inserted
+                                          tuple (init = PAGE_SIZE; decreases)
+ 16 – 19      tuple_count      uint32_t   Total slots (incl. deleted)
+ 20 – ...     slot array       —          SLOT_SIZE = 8 bytes per slot
+ ...          (free space)     —
+ ... – 4095   tuple data       —          Packed from end inward
+```
 
-A separate file, on which `write_log`/`read_log` operate as a raw
-byte stream (append-only writes, offset-based reads). The internal
-format of log records (LogRecord serialization, LSNs) is the
-responsibility of the Log Manager (Module 10, a later phase) —
-DiskManager does not interpret the content.
+Slot i (8 bytes at byte offset 20 + i * 8):
 
-## Page allocation
+```
+Byte offset   Field          Type       Notes
+(within slot)
+  0 – 3       slot_offset    uint32_t   Byte offset from page start of tuple
+  4 – 7       slot_size      uint32_t   Byte length of tuple; 0 = DELETED
+```
 
-- `allocate_page()`:
-  1. If the free page list (deallocated pages) has pages
-     available, return one of them for reuse.
-  2. Otherwise increment the `next_page_id_` counter and return a
-     new page at the end of the file.
-- `deallocate_page(page_id)`: adds `page_id` to the free page list.
-  The physical contents of the page do not need to be zeroed —
-  the next `allocate_page` + `write_page` will overwrite it.
+Free space remaining formula:
 
-## Validation (page_id)
+```
+free_space_remaining = free_space_ptr - (HEADER_SIZE + tuple_count * SLOT_SIZE)
+```
 
-`read_page` and `write_page` validate `page_id` using the same
-principle that CLAUDE.md requires for user-entered real-world
-values: type alone (`int32_t`) is not sufficient — the value must
-also be within a sensible range.
+### Key design decisions
 
-- `page_id < 0` → `InvalidPageException` (both methods, and also
-  `deallocate_page`).
-- `read_page`: `page_id >= get_num_pages()` → `InvalidPageException`
-  (the page cannot exist).
-- `deallocate_page`: additionally, `page_id == 0` (meta page) is
-  invalid.
-- I/O-level errors (file open, seek, read/write failures)
-  → `IOException`.
+WHY: Schema is forward-declared in tuple.hpp rather than included —
+avoids the circular dependency storage → catalog (catalog.hpp already
+includes buffer_pool_manager.hpp and index/b_plus_tree.hpp, which may
+reference storage headers).  The .cpp implementation files include
+catalog/catalog.hpp directly to get the full Schema definition.
 
-## Constraints / TODOs for the next phase (`.cpp` implementation)
+WHY: TablePage overlays page->GetData() via reinterpret_cast — the same
+zero-copy overlay pattern as BPlusTreePage.  The page frame in the buffer
+pool IS the on-disk storage; no extra copy or heap allocation is needed,
+and sizeof(TablePage) == PAGE_SIZE ensures the cast is safe.
 
-- Choose the concrete binary layout of the meta page (e.g. magic
-  number in the first 4 bytes, version in the next 4 bytes, etc.)
-  and document it as a comment at the top of the `.cpp` file.
-- The free page list can be implemented e.g. as a linked list on
-  the meta page/separate free pages, or as a simple vector inside
-  the meta page if there are few free pages. The choice is up to
-  the implementing agent, as long as the public interface remains
-  unchanged.
-- A `DiskManager` instance is currently assumed to have a single
-  user per file in a single thread. If the Buffer Pool Manager
-  (Module 2) requires concurrent access from multiple threads,
-  synchronization (e.g. `std::mutex`) will be added to the `.cpp`
-  implementation without changing the public interface.
-- Tests: `tests/storage/disk_manager_test.cpp` — cover at least:
-  - creating a new database file and initializing the meta page
-  - `write_page`/`read_page` round-trip
-  - `allocate_page` increases the page count, `deallocate_page` +
-    `allocate_page` reuses the freed page
-  - `read_page`/`write_page`/`deallocate_page` with invalid
-    `page_id` values (negative, too large, meta page) →
-    `InvalidPageException`
-  - `write_log`/`read_log` round-trip at various offsets
-  - state persistence: close `DiskManager` and open the same file
-    with a new instance — `get_num_pages()` and the contents of
-    allocated pages are preserved
+WHY: Phase 2 mark_delete() is identical to apply_delete() (both set
+slot_size = 0, no compaction) — compaction is a Phase 4+ concern.  Keeping
+deletion as a single code path (one flag, one place) reduces the bug surface
+during initial integration.
+
+WHY: VARCHAR columns are zero-padded on write and trailing-null-trimmed on
+read — fixed-size slots allow per-column byte offsets to be computed purely
+from the Schema at read time, without storing a length prefix in every slot.
+This keeps the slot layout uniform across all types.
+
+WHY: the Iterator fetches, reads, and unpins one page at a time — avoids
+holding multiple pages pinned simultaneously, which would risk exhausting
+the buffer pool's pin quota during a full table scan over a large heap.
+
+WHY: update_tuple() is in-place only (same size required); size-changing
+updates must be performed as delete + reinsert — avoids page compaction and
+page-chain restructuring in Phase 2, keeping the implementation simple and
+correct without a garbage-collection pass.

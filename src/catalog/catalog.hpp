@@ -9,6 +9,7 @@
 
 #include "buffer/buffer_pool_manager.hpp"
 #include "common/config.hpp"
+#include "common/type_id.hpp"
 #include "common/types.hpp"
 #include "index/b_plus_tree.hpp"
 
@@ -43,60 +44,6 @@
  */
 
 namespace minidb {
-
-/**
- * @brief Identifies the data type of a single column.
- *
- * Used both for the Catalog's own bookkeeping (column type checking, in a
- * later phase) and by the future Table Heap module to compute each
- * column's on-disk size (see `Column::fixed_length()`).
- *
- * | Value     | Meaning                                            | Size (bytes) |
- * |-----------|----------------------------------------------------|----|
- * | BOOLEAN   | A single true/false value.                          | 1  |
- * | INTEGER   | A 32-bit signed integer.                            | 4  |
- * | BIGINT    | A 64-bit signed integer.                            | 8  |
- * | FLOAT     | A 32-bit IEEE-754 floating point value.             | 4  |
- * | DOUBLE    | A 64-bit IEEE-754 floating point value.             | 8  |
- * | VARCHAR   | A variable-length string, up to `Column::length`.   | `Column::length` |
- * | TIMESTAMP | A 64-bit point-in-time value (e.g. microseconds since epoch). | 8  |
- * | INVALID   | Sentinel for a default-constructed/uninitialized `Column`. Never a valid type for a column actually stored in a `Schema`. | n/a |
- */
-enum class TypeId : uint8_t {
-    /** A single true/false value, stored in 1 byte. */
-    BOOLEAN,
-    /** A 32-bit signed integer. */
-    INTEGER,
-    /** A 64-bit signed integer. */
-    BIGINT,
-    /** A 32-bit IEEE-754 floating point value. */
-    FLOAT,
-    /** A 64-bit IEEE-754 floating point value. */
-    DOUBLE,
-    /**
-     * A variable-length string. The column's `length` field gives the
-     * maximum number of bytes the value may occupy (not counting any
-     * length prefix the Table Heap module may add).
-     */
-    VARCHAR,
-    /**
-     * A point-in-time value, stored as a 64-bit integer (e.g.
-     * microseconds since the Unix epoch). The exact encoding is decided
-     * by the future Table Heap / type-system module - the Catalog only
-     * needs the 8-byte fixed size for tuple layout purposes.
-     */
-    TIMESTAMP,
-    /**
-     * Sentinel value for a default-constructed or otherwise
-     * uninitialized `Column`. A `Column` with `type == TypeId::INVALID`
-     * must never appear in a `Schema` that is part of a `TableInfo`
-     * returned by the Catalog - it exists only so that `Column` can have
-     * a well-defined default-constructed state (e.g. when used as an
-     * element of a `std::vector<Column>` that is resized before being
-     * filled in).
-     */
-    INVALID
-};
 
 /**
  * @brief Describes a single column of a table: its name, type, and
