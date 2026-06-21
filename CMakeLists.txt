@@ -174,3 +174,24 @@ target_link_libraries(parser_test PRIVATE minidb_parser GTest::gtest_main)
 
 gtest_discover_tests(tokenizer_test)
 gtest_discover_tests(parser_test)
+
+# --- Vaihe 3 / Moduuli 8: Query Planner & Optimizer ---
+add_library(minidb_planner
+    src/planner/planner.cpp
+    src/planner/optimizer.cpp
+)
+target_include_directories(minidb_planner PUBLIC src)
+target_link_libraries(minidb_planner PUBLIC minidb_parser minidb_catalog)
+
+add_executable(planner_test
+    tests/planner/planner_test.cpp
+)
+target_link_libraries(planner_test PRIVATE minidb_planner GTest::gtest_main)
+
+add_executable(optimizer_test
+    tests/planner/optimizer_test.cpp
+)
+target_link_libraries(optimizer_test PRIVATE minidb_planner GTest::gtest_main)
+
+gtest_discover_tests(planner_test)
+gtest_discover_tests(optimizer_test)

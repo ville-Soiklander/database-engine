@@ -249,6 +249,7 @@ void Catalog::drop_table(const std::string& name) {
 IndexInfo* Catalog::create_index(
     const std::string& index_name,
     const std::string& table_name,
+    const std::string& column_name,
     int leaf_max_size,
     int internal_max_size)
 {
@@ -260,8 +261,11 @@ IndexInfo* Catalog::create_index(
     }
 
     // Failure mode 2: the referenced table must already exist; an index on
-    // a non-existent table would be orphaned and could never be used.
-    if (get_table(table_name) == nullptr) {
+    // a non-existent table would be orphaned and could never be used. Keep
+    // the TableInfo* around (instead of discarding it) so the column-name
+    // check below can inspect its schema without a second lookup.
+    TableInfo* table_info = get_table(table_name);
+    if (table_info == nullptr) {
         MINIDB_WARN("Catalog::create_index: table '{}' does not exist", table_name);
         return nullptr;
     }
@@ -271,6 +275,25 @@ IndexInfo* Catalog::create_index(
     if (indexes_.count(index_name) > 0) {
         MINIDB_WARN("Catalog::create_index: index '{}' already exists", index_name);
         return nullptr;
+    }
+
+    // Failure mode 4: if a column_name was supplied, it must actually name a
+    // column in the table's schema - otherwise the future Query Planner could
+    // never match WHERE-clause predicates against this index correctly. An
+    // empty column_name skips this check entirely (see column_name's
+    // documentation in catalog.hpp for the backward-compatibility rationale).
+    if (!column_name.empty()) {
+        bool found = false;
+        for (const Column& column : table_info->schema.columns) {
+            if (column.name == column_name) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            MINIDB_WARN("Catalog::create_index: table '{}' has no column named '{}'", table_name, column_name);
+            return nullptr;
+        }
     }
 
     // Construct the B+Tree that backs this index. The tree name matches the
@@ -287,10 +310,11 @@ IndexInfo* Catalog::create_index(
     // Package all index metadata into an IndexInfo; the unique_ptr to the
     // BPlusTree is moved in so IndexInfo owns the tree's lifetime.
     auto info = std::make_unique<IndexInfo>();
-    info->name       = index_name;
-    info->table_name = table_name;
-    info->oid        = oid;
-    info->index      = std::move(tree);
+    info->name        = index_name;
+    info->table_name  = table_name;
+    info->column_name = column_name;
+    info->oid         = oid;
+    info->index       = std::move(tree);
 
     // WHY raw pointer is captured before the move: std::move transfers
     // ownership of info into indexes_, so info.get() would be null afterward.
@@ -338,6 +362,22 @@ void Catalog::drop_index(const std::string& name) {
 
     index_oids_.erase(oid);
     indexes_.erase(it);
+}
+
+/** @brief Returns all indexes built on the given table. See catalog.hpp::Catalog::get_table_indexes for the full contract. */
+std::vector<IndexInfo*> Catalog::get_table_indexes(const std::string& table_name) const {
+    // WHY a linear scan over indexes_ instead of a secondary table->indexes
+    // map: index counts per table are expected to stay small (a handful at
+    // most), and this method is for planning-time lookups rather than a
+    // per-row hot path, so the simplicity of not maintaining a third map in
+    // sync with create_index/drop_index outweighs the O(n) cost here.
+    std::vector<IndexInfo*> result;
+    for (const auto& [name, info] : indexes_) {
+        if (info->table_name == table_name) {
+            result.push_back(info.get());
+        }
+    }
+    return result;
 }
 
 }  // namespace minidb

@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <memory>
@@ -463,4 +464,98 @@ TEST_F(CatalogIndexTest, MultipleCreateDropCycles) {
     // The dropped index must no longer be findable.
     EXPECT_EQ(catalog_->get_index("idx_first"), nullptr);
     EXPECT_EQ(catalog_->get_index(static_cast<index_oid_t>(0)), nullptr);
+}
+
+// -------------------------------------------------------------------------
+// Column-aware indexing (IndexInfo::column_name, get_table_indexes)
+// -------------------------------------------------------------------------
+
+/**
+ * @brief create_index with a column_name that names a real column in the
+ *        table's schema succeeds, and the returned IndexInfo's column_name
+ *        field matches the value passed in.
+ */
+TEST_F(CatalogIndexTest, CreateIndex_WithValidColumnNameSucceeds) {
+    ASSERT_NE(make_table(*catalog_, "t"), nullptr);
+
+    // make_table's schema has a single column named "id" - see make_table.
+    IndexInfo* info = catalog_->create_index("idx_t_id", "t", "id");
+
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->name, "idx_t_id");
+    EXPECT_EQ(info->table_name, "t");
+    EXPECT_EQ(info->column_name, "id");
+}
+
+/**
+ * @brief create_index with a column_name that does NOT name a column in the
+ *        table's schema returns nullptr, and does not consume an oid.
+ */
+TEST_F(CatalogIndexTest, CreateIndex_WithUnknownColumnNameReturnsNullptr) {
+    ASSERT_NE(make_table(*catalog_, "t"), nullptr);
+
+    // WHY: "no_such_column" is not part of make_table's schema (only "id"
+    // is), so this must be rejected rather than silently creating an index
+    // the future Query Planner could never correctly match to a predicate.
+    EXPECT_EQ(catalog_->create_index("idx_bad", "t", "no_such_column"), nullptr);
+
+    // The oid counter must not have advanced on the failed attempt.
+    IndexInfo* info = catalog_->create_index("idx_ok", "t", "id");
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->oid, 0u);
+}
+
+/**
+ * @brief The 2-argument create_index(name, table) overload (no column_name)
+ *        still succeeds and leaves IndexInfo::column_name as an empty
+ *        string - preserving backward compatibility with Phase 1 callers.
+ */
+TEST_F(CatalogIndexTest, CreateIndex_WithoutColumnNameLeavesItEmpty) {
+    ASSERT_NE(make_table(*catalog_, "t"), nullptr);
+
+    IndexInfo* info = catalog_->create_index("idx_t", "t");
+
+    ASSERT_NE(info, nullptr);
+    EXPECT_TRUE(info->column_name.empty());
+}
+
+/**
+ * @brief get_table_indexes returns every IndexInfo* created on the given
+ *        table, regardless of creation order.
+ */
+TEST_F(CatalogIndexTest, GetTableIndexes_ReturnsAllIndexesForTable) {
+    ASSERT_NE(make_table(*catalog_, "t"), nullptr);
+
+    IndexInfo* i1 = catalog_->create_index("idx_1", "t", "id");
+    IndexInfo* i2 = catalog_->create_index("idx_2", "t");
+    IndexInfo* i3 = catalog_->create_index("idx_3", "t", "id");
+    ASSERT_NE(i1, nullptr);
+    ASSERT_NE(i2, nullptr);
+    ASSERT_NE(i3, nullptr);
+
+    std::vector<IndexInfo*> indexes = catalog_->get_table_indexes("t");
+
+    ASSERT_EQ(indexes.size(), 3u);
+    // WHY: order is unspecified per get_table_indexes's contract, so check
+    // membership rather than a fixed sequence.
+    EXPECT_NE(std::find(indexes.begin(), indexes.end(), i1), indexes.end());
+    EXPECT_NE(std::find(indexes.begin(), indexes.end(), i2), indexes.end());
+    EXPECT_NE(std::find(indexes.begin(), indexes.end(), i3), indexes.end());
+}
+
+/**
+ * @brief get_table_indexes returns an empty vector for a table that exists
+ *        but has no indexes, and for a table name that does not exist at
+ *        all.
+ */
+TEST_F(CatalogIndexTest, GetTableIndexes_EmptyForNoIndexesOrUnknownTable) {
+    ASSERT_NE(make_table(*catalog_, "t"), nullptr);
+    ASSERT_NE(make_table(*catalog_, "t_with_index"), nullptr);
+    ASSERT_NE(catalog_->create_index("idx_other", "t_with_index"), nullptr);
+
+    // "t" exists but has no indexes of its own.
+    EXPECT_TRUE(catalog_->get_table_indexes("t").empty());
+
+    // "no_such_table" was never created at all.
+    EXPECT_TRUE(catalog_->get_table_indexes("no_such_table").empty());
 }

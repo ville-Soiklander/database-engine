@@ -1,0 +1,337 @@
+#include "planner/planner.hpp"
+
+#include <set>
+#include <utility>
+
+/**
+ * @file planner.cpp
+ * @brief Implementation of PlanError and Planner (Module 8: Query Planner).
+ *
+ * Converts an AST Stmt (Module 7) into an unoptimized physical PlanNode tree
+ * (see plan_node.hpp), resolving table/column names against the Catalog and
+ * raising PlanError on any semantic mismatch. No optimization (predicate
+ * push-down, index selection, etc.) happens here — that is Module 8's
+ * Optimizer, a separate class.
+ */
+
+namespace minidb {
+
+// ===========================================================================
+// PlanError
+// ===========================================================================
+
+PlanError::PlanError(const std::string& message) : std::runtime_error(message) {}
+
+// ===========================================================================
+// File-local helpers
+// ===========================================================================
+
+namespace {
+
+/**
+ * @brief Deep-clones an Expr tree.
+ *
+ * WHY this function exists: Planner::plan() and all plan_* helpers receive
+ * their Stmt by const reference, but the PlanNode tree being built owns its
+ * own std::unique_ptr<Expr> fields (e.g. FilterPlanNode::predicate,
+ * InsertPlanNode::values, Assignment::value). A unique_ptr<Expr> cannot be
+ * moved out of a const-qualified AST node, so the only way to transplant an
+ * expression from the (borrowed, const) input statement into the (owned)
+ * output plan node is to allocate a brand-new, independent copy of it.
+ *
+ * @param expr The expression tree to clone.
+ *
+ * @return A newly allocated deep copy of @p expr, with its own ownership of
+ *         every descendant node.
+ *
+ * @throws PlanError if @p expr's kind() is not one of the four enumerators
+ *         currently defined by ExprKind (should be unreachable in practice).
+ */
+std::unique_ptr<Expr> clone_expr(const Expr& expr) {
+    switch (expr.kind()) {
+        case ExprKind::Literal: {
+            const auto& lit = static_cast<const LiteralExpr&>(expr);
+            // Value is a copyable type (see value.hpp), so a plain copy of
+            // the wrapped value is sufficient — no deep clone needed here.
+            return std::make_unique<LiteralExpr>(lit.value);
+        }
+        case ExprKind::ColumnRef: {
+            const auto& col = static_cast<const ColumnRefExpr&>(expr);
+            return std::make_unique<ColumnRefExpr>(col.table_name, col.column_name);
+        }
+        case ExprKind::Binary: {
+            const auto& bin = static_cast<const BinaryExpr&>(expr);
+            // Recurse into both operands so the entire subtree is
+            // independently owned by the clone.
+            return std::make_unique<BinaryExpr>(clone_expr(*bin.left), bin.op, clone_expr(*bin.right));
+        }
+        case ExprKind::Unary: {
+            const auto& un = static_cast<const UnaryExpr&>(expr);
+            return std::make_unique<UnaryExpr>(un.op, clone_expr(*un.operand));
+        }
+    }
+    // Unreachable as long as ExprKind has exactly the four enumerators
+    // handled above; kept to silence -Wreturn-type and to fail loudly
+    // instead of invoking undefined behavior if a new ExprKind is ever added
+    // without updating this function.
+    throw PlanError("internal error: unknown ExprKind in clone_expr");
+}
+
+}  // namespace
+
+// ===========================================================================
+// Planner construction
+// ===========================================================================
+
+Planner::Planner(Catalog* catalog) : catalog_(catalog) {}
+
+// ===========================================================================
+// Name resolution helpers
+// ===========================================================================
+
+TableInfo* Planner::resolve_table(const std::string& table_name) const {
+    TableInfo* info = catalog_->get_table(table_name);
+    if (info == nullptr) {
+        throw PlanError("table '" + table_name + "' does not exist");
+    }
+    return info;
+}
+
+void Planner::check_column_exists(const Schema& schema, const std::string& column_name,
+                                   const std::string& table_name) const {
+    for (const Column& column : schema.columns) {
+        if (column.name == column_name) {
+            return;
+        }
+    }
+    throw PlanError("column '" + column_name + "' does not exist in table '" + table_name + "'");
+}
+
+Schema Planner::build_projection_schema(const Schema& full_schema,
+                                         const std::vector<std::string>& column_names,
+                                         const std::string& table_name) const {
+    std::vector<Column> projected;
+    projected.reserve(column_names.size());
+    for (const std::string& name : column_names) {
+        // Throws PlanError if `name` is not a column of full_schema — this
+        // both validates the projection list and guarantees the linear scan
+        // below always finds a match.
+        check_column_exists(full_schema, name, table_name);
+        for (const Column& column : full_schema.columns) {
+            if (column.name == name) {
+                projected.push_back(column);
+                break;
+            }
+        }
+    }
+    return Schema(std::move(projected));
+}
+
+// ===========================================================================
+// Top-level dispatch
+// ===========================================================================
+
+std::unique_ptr<PlanNode> Planner::plan(const Stmt& stmt) {
+    switch (stmt.kind()) {
+        case StmtKind::Select:
+            return plan_select(static_cast<const SelectStatement&>(stmt));
+        case StmtKind::Insert:
+            return plan_insert(static_cast<const InsertStatement&>(stmt));
+        case StmtKind::Update:
+            return plan_update(static_cast<const UpdateStatement&>(stmt));
+        case StmtKind::Delete:
+            return plan_delete(static_cast<const DeleteStatement&>(stmt));
+        case StmtKind::CreateTable:
+            return plan_create_table(static_cast<const CreateTableStatement&>(stmt));
+        case StmtKind::DropTable:
+            return plan_drop_table(static_cast<const DropTableStatement&>(stmt));
+        case StmtKind::CreateIndex:
+            return plan_create_index(static_cast<const CreateIndexStatement&>(stmt));
+    }
+    // Unreachable if StmtKind's enumerator list (ast.hpp) stays in sync with
+    // the cases above; kept to silence -Wreturn-type.
+    throw PlanError("internal error: unknown StmtKind in Planner::plan");
+}
+
+// ===========================================================================
+// SELECT
+// ===========================================================================
+
+std::unique_ptr<PlanNode> Planner::plan_select(const SelectStatement& stmt) {
+    TableInfo* table_info = resolve_table(stmt.table);
+    const Schema& full_schema = table_info->schema;
+
+    // 1. SeqScan is always the innermost (leaf) node. Schema's copy
+    //    constructor is implicit (no user-declared special members in
+    //    Schema/Column prevent it), so passing full_schema by value here
+    //    copies it — the live Catalog Schema itself is never touched.
+    std::unique_ptr<PlanNode> node = std::make_unique<SeqScanPlanNode>(full_schema, stmt.table);
+
+    // 2. Filter, if a WHERE clause is present. Validate referenced columns
+    //    lazily is not done here — column existence in WHERE/ORDER BY is not
+    //    separately enforced beyond what the executor would need; the AST
+    //    does not give us a structured column list to walk for WHERE, so we
+    //    rely on the executor to resolve ColumnRefExpr names at run time, as
+    //    documented by plan_node.hpp/ast.hpp's resolution model.
+    if (stmt.where_clause) {
+        Schema schema_copy = node->output_schema;
+        auto filter = std::make_unique<FilterPlanNode>(std::move(schema_copy), clone_expr(*stmt.where_clause));
+        filter->children.push_back(std::move(node));
+        node = std::move(filter);
+    }
+
+    // 3. Sort, if an ORDER BY clause is present. OrderByClause is a plain
+    //    copyable struct, so the vector is copied directly.
+    if (!stmt.order_by.empty()) {
+        Schema schema_copy = node->output_schema;
+        auto sort = std::make_unique<SortPlanNode>(std::move(schema_copy), stmt.order_by);
+        sort->children.push_back(std::move(node));
+        node = std::move(sort);
+    }
+
+    // 4. Projection, unless this is SELECT * (per plan_node.hpp's documented
+    //    convention: no ProjectionPlanNode is emitted for SELECT *, since
+    //    the scan's own output_schema already matches the caller's request).
+    //    Projected against full_schema (the original table schema) rather
+    //    than node->output_schema, since Filter/Sort both pass the full row
+    //    shape through unchanged — full_schema is always correct here.
+    if (!stmt.select_star) {
+        Schema proj_schema = build_projection_schema(full_schema, stmt.columns, stmt.table);
+        auto proj = std::make_unique<ProjectionPlanNode>(std::move(proj_schema), stmt.columns);
+        proj->children.push_back(std::move(node));
+        node = std::move(proj);
+    }
+
+    // 5. Limit/Offset, outermost, if either was specified.
+    if (stmt.limit != -1 || stmt.offset != -1) {
+        Schema schema_copy = node->output_schema;
+        auto limit = std::make_unique<LimitPlanNode>(std::move(schema_copy), stmt.limit, stmt.offset);
+        limit->children.push_back(std::move(node));
+        node = std::move(limit);
+    }
+
+    return node;
+}
+
+// ===========================================================================
+// INSERT
+// ===========================================================================
+
+std::unique_ptr<PlanNode> Planner::plan_insert(const InsertStatement& stmt) {
+    TableInfo* table_info = resolve_table(stmt.table);
+    const Schema& schema = table_info->schema;
+
+    std::vector<std::string> column_names;
+
+    if (stmt.columns.empty()) {
+        // No explicit column list: target columns are the full schema, in
+        // declaration order.
+        column_names.reserve(schema.columns.size());
+        for (const Column& column : schema.columns) {
+            column_names.push_back(column.name);
+        }
+        if (stmt.values.size() != schema.columns.size()) {
+            throw PlanError("INSERT into '" + stmt.table + "' has " +
+                             std::to_string(stmt.values.size()) + " value(s) but the table has " +
+                             std::to_string(schema.columns.size()) + " column(s)");
+        }
+    } else {
+        // Explicit column list: validate each name exists, then validate
+        // the value count matches the column count.
+        column_names = stmt.columns;
+        for (const std::string& name : column_names) {
+            check_column_exists(schema, name, stmt.table);
+        }
+        if (stmt.columns.size() != stmt.values.size()) {
+            throw PlanError("INSERT into '" + stmt.table + "' has " +
+                             std::to_string(stmt.columns.size()) + " column(s) but " +
+                             std::to_string(stmt.values.size()) + " value(s)");
+        }
+    }
+
+    std::vector<std::unique_ptr<Expr>> cloned_values;
+    cloned_values.reserve(stmt.values.size());
+    for (const auto& value_expr : stmt.values) {
+        cloned_values.push_back(clone_expr(*value_expr));
+    }
+
+    return std::make_unique<InsertPlanNode>(stmt.table, std::move(column_names), std::move(cloned_values));
+}
+
+// ===========================================================================
+// UPDATE
+// ===========================================================================
+
+std::unique_ptr<PlanNode> Planner::plan_update(const UpdateStatement& stmt) {
+    TableInfo* table_info = resolve_table(stmt.table);
+
+    std::vector<Assignment> new_assignments;
+    new_assignments.reserve(stmt.assignments.size());
+    for (const Assignment& assignment : stmt.assignments) {
+        check_column_exists(table_info->schema, assignment.column, stmt.table);
+        new_assignments.emplace_back(assignment.column, clone_expr(*assignment.value));
+    }
+
+    std::unique_ptr<Expr> where_clause =
+        stmt.where_clause ? clone_expr(*stmt.where_clause) : nullptr;
+
+    return std::make_unique<UpdatePlanNode>(stmt.table, std::move(new_assignments), std::move(where_clause));
+}
+
+// ===========================================================================
+// DELETE
+// ===========================================================================
+
+std::unique_ptr<PlanNode> Planner::plan_delete(const DeleteStatement& stmt) {
+    resolve_table(stmt.table);
+
+    std::unique_ptr<Expr> where_clause =
+        stmt.where_clause ? clone_expr(*stmt.where_clause) : nullptr;
+
+    return std::make_unique<DeletePlanNode>(stmt.table, std::move(where_clause));
+}
+
+// ===========================================================================
+// CREATE TABLE
+// ===========================================================================
+
+std::unique_ptr<PlanNode> Planner::plan_create_table(const CreateTableStatement& stmt) {
+    // Detect duplicate column names within the statement itself. Whether the
+    // table name itself already exists in the Catalog is NOT checked here —
+    // that is Catalog::create_table's own nullptr-on-duplicate-name policy,
+    // applied at execution time.
+    std::set<std::string> seen_names;
+    for (const ColumnDef& column_def : stmt.columns) {
+        if (!seen_names.insert(column_def.name).second) {
+            throw PlanError("CREATE TABLE '" + stmt.table + "' declares column '" + column_def.name +
+                             "' more than once");
+        }
+    }
+
+    return std::make_unique<CreateTablePlanNode>(stmt.table, std::vector<ColumnDef>(stmt.columns));
+}
+
+// ===========================================================================
+// CREATE INDEX
+// ===========================================================================
+
+std::unique_ptr<PlanNode> Planner::plan_create_index(const CreateIndexStatement& stmt) {
+    TableInfo* table_info = resolve_table(stmt.table);
+    check_column_exists(table_info->schema, stmt.column, stmt.table);
+
+    return std::make_unique<CreateIndexPlanNode>(stmt.index_name, stmt.table, stmt.column);
+}
+
+// ===========================================================================
+// DROP TABLE
+// ===========================================================================
+
+std::unique_ptr<PlanNode> Planner::plan_drop_table(const DropTableStatement& stmt) {
+    // No IF EXISTS clause exists in this grammar, so dropping a non-existent
+    // table is a semantic error.
+    resolve_table(stmt.table);
+
+    return std::make_unique<DropTablePlanNode>(stmt.table);
+}
+
+}  // namespace minidb

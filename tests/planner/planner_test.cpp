@@ -1,0 +1,637 @@
+/**
+ * @file planner_test.cpp
+ * @brief Unit tests for Planner (Module 8): AST Stmt -> unoptimized PlanNode tree.
+ *
+ * Each test parses a SQL string via the real Tokenizer + Parser (so the AST
+ * fed into the Planner is exactly what the SQL layer would produce), then
+ * calls Planner::plan() and inspects the resulting PlanNode tree using the
+ * kind()/type() + static_cast dispatch pattern documented in plan_node.hpp.
+ *
+ * The fixture sets up an isolated DiskManager + BufferPoolManager + Catalog
+ * (mirroring tests/catalog/catalog_index_test.cpp and
+ * tests/storage/table_heap_test.cpp) and pre-creates a "users" table so every
+ * test can resolve real table/column names against the Catalog.
+ */
+
+#include "planner/planner.hpp"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "buffer/buffer_pool_manager.hpp"
+#include "catalog/catalog.hpp"
+#include "parser/ast.hpp"
+#include "parser/parser.hpp"
+#include "parser/tokenizer.hpp"
+#include "planner/plan_error.hpp"
+#include "planner/plan_node.hpp"
+#include "storage/disk_manager.hpp"
+
+using namespace minidb;
+
+namespace {
+
+// Monotonically-increasing counter so every test gets a unique temp filename,
+// matching the pattern used by catalog_index_test.cpp / table_heap_test.cpp.
+std::atomic<int> g_planner_counter{0};
+
+}  // namespace
+
+/**
+ * @brief Test fixture for Planner tests.
+ *
+ * SetUp() creates a uniquely-named temp .minidb file, a DiskManager, a
+ * BufferPoolManager (pool_size = 50), and a Catalog backed by the BPM, then
+ * registers a standard "users" table (id INTEGER PK, name VARCHAR(50)
+ * nullable, age INTEGER nullable). TearDown() destroys all three managers in
+ * reverse-dependency order and removes the temp files.
+ */
+class PlannerTest : public ::testing::Test {
+protected:
+    static constexpr size_t kPoolSize = 50;
+
+    void SetUp() override {
+        const int id = g_planner_counter.fetch_add(1);
+        const ::testing::TestInfo* info =
+            ::testing::UnitTest::GetInstance()->current_test_info();
+
+        const std::string filename =
+            "minidb_planner_test_" + std::string(info->name()) + "_" +
+            std::to_string(id) + ".minidb";
+
+        db_path_  = std::filesystem::temp_directory_path() / filename;
+        wal_path_ = db_path_;
+        wal_path_ += ".wal";
+
+        // Remove stale files from a previous crashed run.
+        std::filesystem::remove(db_path_);
+        std::filesystem::remove(wal_path_);
+
+        disk_manager_ = std::make_unique<DiskManager>(db_path_.string());
+        bpm_          = std::make_unique<BufferPoolManager>(kPoolSize, disk_manager_.get());
+        catalog_      = std::make_unique<Catalog>(bpm_.get());
+
+        // Standard "users" table shared by most tests: id (PK), name (VARCHAR
+        // nullable), age (INTEGER nullable).
+        Schema users_schema(std::vector<Column>{
+            Column("id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true),
+            Column("name", /*length=*/50, /*nullable=*/true, /*primary_key=*/false),
+            Column("age", TypeId::INTEGER, /*nullable=*/true, /*primary_key=*/false),
+        });
+        ASSERT_NE(catalog_->create_table("users", users_schema), nullptr);
+
+        planner_ = std::make_unique<Planner>(catalog_.get());
+    }
+
+    void TearDown() override {
+        planner_.reset();
+        catalog_.reset();
+        bpm_.reset();
+        disk_manager_.reset();
+
+        std::error_code ec;
+        std::filesystem::remove(db_path_, ec);
+        std::filesystem::remove(wal_path_, ec);
+    }
+
+    /**
+     * @brief Tokenizes and parses @p sql into an AST Stmt.
+     *
+     * Centralizes the Tokenizer -> Parser pipeline so individual tests stay
+     * focused on Planner behavior rather than AST construction boilerplate.
+     *
+     * @param sql The SQL source string to parse.
+     * @return The resulting Stmt node. Never nullptr for the non-empty SQL
+     *         strings used in this test file.
+     */
+    std::unique_ptr<Stmt> parse_sql(const std::string& sql) {
+        Tokenizer tokenizer;
+        auto tokens = tokenizer.tokenize(sql);
+        Parser parser;
+        return parser.parse(tokens);
+    }
+
+    std::filesystem::path              db_path_;
+    std::filesystem::path              wal_path_;
+    std::unique_ptr<DiskManager>       disk_manager_;
+    std::unique_ptr<BufferPoolManager> bpm_;
+    std::unique_ptr<Catalog>           catalog_;
+    std::unique_ptr<Planner>           planner_;
+};
+
+// ===========================================================================
+// SELECT planning
+// ===========================================================================
+
+// SELECT * FROM users: no Filter/Sort/Projection/Limit needed, so the root
+// plan node is the SeqScan itself.
+TEST_F(PlannerTest, SelectStarProducesBareSeqScan) {
+    auto stmt = parse_sql("SELECT * FROM users;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::SeqScan);
+
+    auto& scan = static_cast<SeqScanPlanNode&>(*plan);
+    EXPECT_EQ(scan.table_name, "users");
+    // Planner never sets SeqScan's predicate; only the Optimizer does.
+    EXPECT_EQ(scan.predicate, nullptr);
+    EXPECT_TRUE(scan.children.empty());
+    EXPECT_EQ(scan.output_schema.get_column_count(), 3u);
+}
+
+// Verify the scan's output_schema columns match the fixture's "users" schema
+// exactly, in declaration order (names and types).
+TEST_F(PlannerTest, SelectStarOutputSchemaMatchesTableSchema) {
+    auto stmt = parse_sql("SELECT * FROM users;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::SeqScan);
+    auto& scan = static_cast<SeqScanPlanNode&>(*plan);
+
+    ASSERT_EQ(scan.output_schema.get_column_count(), 3u);
+    EXPECT_EQ(scan.output_schema.get_column(0).name, "id");
+    EXPECT_EQ(scan.output_schema.get_column(0).type, TypeId::INTEGER);
+    EXPECT_EQ(scan.output_schema.get_column(1).name, "name");
+    EXPECT_EQ(scan.output_schema.get_column(1).type, TypeId::VARCHAR);
+    EXPECT_EQ(scan.output_schema.get_column(2).name, "age");
+    EXPECT_EQ(scan.output_schema.get_column(2).type, TypeId::INTEGER);
+}
+
+// An explicit column list produces a ProjectionPlanNode wrapping a SeqScan.
+TEST_F(PlannerTest, SelectExplicitColumnsProducesProjection) {
+    auto stmt = parse_sql("SELECT id, name FROM users;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Projection);
+
+    auto& proj = static_cast<ProjectionPlanNode&>(*plan);
+    ASSERT_EQ(proj.column_names.size(), 2u);
+    EXPECT_EQ(proj.column_names[0], "id");
+    EXPECT_EQ(proj.column_names[1], "name");
+    EXPECT_EQ(proj.output_schema.get_column_count(), 2u);
+
+    ASSERT_EQ(proj.children.size(), 1u);
+    EXPECT_EQ(proj.children[0]->type(), PlanNodeType::SeqScan);
+}
+
+// A WHERE clause wraps the scan in a FilterPlanNode; the Planner never pushes
+// the predicate into the SeqScan node itself (that is the Optimizer's job).
+TEST_F(PlannerTest, SelectWhereProducesFilterOverSeqScan) {
+    auto stmt = parse_sql("SELECT * FROM users WHERE id = 1;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Filter);
+
+    auto& filter = static_cast<FilterPlanNode&>(*plan);
+    ASSERT_NE(filter.predicate, nullptr);
+    EXPECT_EQ(filter.predicate->kind(), ExprKind::Binary);
+
+    ASSERT_EQ(filter.children.size(), 1u);
+    ASSERT_EQ(filter.children[0]->type(), PlanNodeType::SeqScan);
+    auto& scan = static_cast<SeqScanPlanNode&>(*filter.children[0]);
+    EXPECT_EQ(scan.predicate, nullptr);
+}
+
+// The Filter's child SeqScan keeps the table's full 3-column schema since the
+// SQL was SELECT * (no projection happened above the filter).
+TEST_F(PlannerTest, SelectWhereChildScanKeepsFullSchema) {
+    auto stmt = parse_sql("SELECT * FROM users WHERE id = 1;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Filter);
+    auto& filter = static_cast<FilterPlanNode&>(*plan);
+
+    ASSERT_EQ(filter.children.size(), 1u);
+    auto& scan = static_cast<SeqScanPlanNode&>(*filter.children[0]);
+    EXPECT_EQ(scan.output_schema.get_column_count(), 3u);
+}
+
+// ORDER BY produces a SortPlanNode wrapping the scan.
+TEST_F(PlannerTest, SelectOrderByProducesSort) {
+    auto stmt = parse_sql("SELECT * FROM users ORDER BY age;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Sort);
+
+    auto& sort = static_cast<SortPlanNode&>(*plan);
+    ASSERT_EQ(sort.order_by.size(), 1u);
+    EXPECT_EQ(sort.order_by[0].column, "age");
+
+    ASSERT_EQ(sort.children.size(), 1u);
+    EXPECT_EQ(sort.children[0]->type(), PlanNodeType::SeqScan);
+}
+
+// LIMIT without OFFSET: offset defaults to -1 ("no offset").
+TEST_F(PlannerTest, SelectLimitWithoutOffset) {
+    auto stmt = parse_sql("SELECT * FROM users LIMIT 5;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Limit);
+
+    auto& limit = static_cast<LimitPlanNode&>(*plan);
+    EXPECT_EQ(limit.limit, 5);
+    EXPECT_EQ(limit.offset, -1);
+}
+
+// LIMIT with OFFSET: both fields are carried through verbatim.
+TEST_F(PlannerTest, SelectLimitWithOffset) {
+    auto stmt = parse_sql("SELECT * FROM users LIMIT 5 OFFSET 2;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Limit);
+
+    auto& limit = static_cast<LimitPlanNode&>(*plan);
+    EXPECT_EQ(limit.limit, 5);
+    EXPECT_EQ(limit.offset, 2);
+}
+
+// The single most important structural test: verify the full node nesting
+// order top-to-bottom is Limit -> Projection -> Sort -> Filter -> SeqScan.
+//
+// WHY this exact order matters (see plan_node.hpp's @file docblock):
+// Sort must run before Projection so ORDER BY can reference a column that is
+// not in the SELECT list (the sort key must still be present in the row).
+// Limit must be outermost so it slices only the final, fully filtered,
+// sorted, and projected result set.
+TEST_F(PlannerTest, SelectFullClauseNestingOrder) {
+    auto stmt = parse_sql(
+        "SELECT id FROM users WHERE age > 18 ORDER BY name LIMIT 10;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+
+    ASSERT_EQ(plan->type(), PlanNodeType::Limit);
+    ASSERT_EQ(plan->children.size(), 1u);
+
+    PlanNode* projection = plan->children[0].get();
+    ASSERT_EQ(projection->type(), PlanNodeType::Projection);
+    ASSERT_EQ(projection->children.size(), 1u);
+
+    PlanNode* sort = projection->children[0].get();
+    ASSERT_EQ(sort->type(), PlanNodeType::Sort);
+    ASSERT_EQ(sort->children.size(), 1u);
+
+    PlanNode* filter = sort->children[0].get();
+    ASSERT_EQ(filter->type(), PlanNodeType::Filter);
+    ASSERT_EQ(filter->children.size(), 1u);
+
+    PlanNode* scan = filter->children[0].get();
+    ASSERT_EQ(scan->type(), PlanNodeType::SeqScan);
+    EXPECT_TRUE(scan->children.empty());
+}
+
+// SELECT * ... ORDER BY ... LIMIT (no WHERE, no explicit column list):
+// verify Limit -> Sort -> SeqScan nesting with neither Filter nor Projection
+// present, since SELECT * needs no projection and no WHERE clause was given.
+TEST_F(PlannerTest, SelectOrderByAndLimitNoFilterNoProjection) {
+    auto stmt = parse_sql("SELECT * FROM users ORDER BY age LIMIT 3;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Limit);
+    auto& limit = static_cast<LimitPlanNode&>(*plan);
+    EXPECT_EQ(limit.limit, 3);
+
+    ASSERT_EQ(limit.children.size(), 1u);
+    PlanNode* sort = limit.children[0].get();
+    ASSERT_EQ(sort->type(), PlanNodeType::Sort);
+
+    ASSERT_EQ(sort->children.size(), 1u);
+    EXPECT_EQ(sort->children[0]->type(), PlanNodeType::SeqScan);
+}
+
+// Selecting from a table that does not exist in the Catalog must raise
+// PlanError rather than crash or silently produce a bogus plan.
+TEST_F(PlannerTest, SelectFromNonexistentTableThrows) {
+    auto stmt = parse_sql("SELECT * FROM no_such_table;");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// Selecting a column that does not exist in the resolved table's schema must
+// also raise PlanError (caught at plan time, not deferred to execution).
+TEST_F(PlannerTest, SelectNonexistentColumnThrows) {
+    auto stmt = parse_sql("SELECT nonexistent_col FROM users;");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// A WHERE clause combined with an explicit column list (no ORDER BY/LIMIT):
+// verify Projection -> Filter -> SeqScan nesting with no Sort/Limit present.
+TEST_F(PlannerTest, SelectProjectionOverFilterNoSortOrLimit) {
+    auto stmt = parse_sql("SELECT id, age FROM users WHERE id = 1;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Projection);
+    auto& proj = static_cast<ProjectionPlanNode&>(*plan);
+    EXPECT_EQ(proj.column_names, std::vector<std::string>({"id", "age"}));
+
+    ASSERT_EQ(proj.children.size(), 1u);
+    PlanNode* filter = proj.children[0].get();
+    ASSERT_EQ(filter->type(), PlanNodeType::Filter);
+
+    ASSERT_EQ(filter->children.size(), 1u);
+    EXPECT_EQ(filter->children[0]->type(), PlanNodeType::SeqScan);
+}
+
+// ===========================================================================
+// INSERT planning
+// ===========================================================================
+
+// No explicit column list: the Planner resolves column_names from the full
+// table schema, in declaration order.
+TEST_F(PlannerTest, InsertWithoutColumnListResolvesFullSchemaOrder) {
+    auto stmt = parse_sql("INSERT INTO users VALUES (1, 'Alice', 30);");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Insert);
+
+    auto& insert = static_cast<InsertPlanNode&>(*plan);
+    EXPECT_EQ(insert.table_name, "users");
+    EXPECT_EQ(insert.column_names, std::vector<std::string>({"id", "name", "age"}));
+    EXPECT_EQ(insert.values.size(), 3u);
+}
+
+// An explicit column list is carried through as-is (subset of the schema).
+TEST_F(PlannerTest, InsertWithExplicitColumnList) {
+    auto stmt = parse_sql("INSERT INTO users (id, name) VALUES (1, 'Bob');");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Insert);
+
+    auto& insert = static_cast<InsertPlanNode&>(*plan);
+    EXPECT_EQ(insert.column_names, std::vector<std::string>({"id", "name"}));
+    EXPECT_EQ(insert.values.size(), 2u);
+}
+
+// Omitting the column list but supplying fewer values than the table has
+// columns is a mismatch the Planner must reject.
+TEST_F(PlannerTest, InsertValueCountMismatchWithoutColumnListThrows) {
+    auto stmt = parse_sql("INSERT INTO users VALUES (1, 'Alice');");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// An explicit column list referencing a column that does not exist in the
+// table's schema must raise PlanError.
+TEST_F(PlannerTest, InsertExplicitColumnNotInSchemaThrows) {
+    auto stmt = parse_sql("INSERT INTO users (id, nonexistent_col) VALUES (1, 2);");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// Inserting into a table that does not exist must raise PlanError.
+TEST_F(PlannerTest, InsertIntoNonexistentTableThrows) {
+    auto stmt = parse_sql("INSERT INTO no_such_table VALUES (1);");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// ===========================================================================
+// UPDATE planning
+// ===========================================================================
+
+// A single assignment plus a WHERE clause: both are carried through intact.
+TEST_F(PlannerTest, UpdateWithWhereClause) {
+    auto stmt = parse_sql("UPDATE users SET name = 'Carol' WHERE id = 1;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Update);
+
+    auto& update = static_cast<UpdatePlanNode&>(*plan);
+    EXPECT_EQ(update.table_name, "users");
+    ASSERT_EQ(update.assignments.size(), 1u);
+    EXPECT_EQ(update.assignments[0].column, "name");
+    ASSERT_NE(update.where_clause, nullptr);
+}
+
+// Multiple assignments without a WHERE clause: where_clause must be nullptr
+// (update all rows), and assignments.size() reflects the SET list.
+TEST_F(PlannerTest, UpdateMultipleAssignmentsNoWhere) {
+    auto stmt = parse_sql("UPDATE users SET name = 'Carol', age = 40;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Update);
+
+    auto& update = static_cast<UpdatePlanNode&>(*plan);
+    EXPECT_EQ(update.assignments.size(), 2u);
+    EXPECT_EQ(update.where_clause, nullptr);
+}
+
+// Assigning to a column that does not exist in the schema must raise
+// PlanError.
+TEST_F(PlannerTest, UpdateAssignmentToNonexistentColumnThrows) {
+    auto stmt = parse_sql("UPDATE users SET nonexistent_col = 1;");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// Updating a table that does not exist must raise PlanError.
+TEST_F(PlannerTest, UpdateNonexistentTableThrows) {
+    auto stmt = parse_sql("UPDATE no_such_table SET name = 'x';");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// Verify the assignment's value expression survives cloning/transfer through
+// the Planner intact: for "SET age = 99", the resulting UpdatePlanNode's
+// assignment value must still be a LiteralExpr carrying the integer 99.
+TEST_F(PlannerTest, UpdateAssignmentValueExpressionPreserved) {
+    auto stmt = parse_sql("UPDATE users SET age = 99;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Update);
+    auto& update = static_cast<UpdatePlanNode&>(*plan);
+
+    ASSERT_EQ(update.assignments.size(), 1u);
+    ASSERT_NE(update.assignments[0].value, nullptr);
+    ASSERT_EQ(update.assignments[0].value->kind(), ExprKind::Literal);
+
+    auto* literal = static_cast<LiteralExpr*>(update.assignments[0].value.get());
+    ASSERT_EQ(literal->value.get_type_id(), TypeId::INTEGER);
+    EXPECT_EQ(literal->value.get_integer(), 99);
+}
+
+// ===========================================================================
+// DELETE planning
+// ===========================================================================
+
+// DELETE with no WHERE clause: where_clause must be nullptr (delete all rows).
+TEST_F(PlannerTest, DeleteWithoutWhereClause) {
+    auto stmt = parse_sql("DELETE FROM users;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Delete);
+
+    auto& del = static_cast<DeletePlanNode&>(*plan);
+    EXPECT_EQ(del.table_name, "users");
+    EXPECT_EQ(del.where_clause, nullptr);
+}
+
+// DELETE with a WHERE clause: where_clause must be non-null.
+TEST_F(PlannerTest, DeleteWithWhereClause) {
+    auto stmt = parse_sql("DELETE FROM users WHERE id = 1;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Delete);
+
+    auto& del = static_cast<DeletePlanNode&>(*plan);
+    ASSERT_NE(del.where_clause, nullptr);
+}
+
+// Deleting from a nonexistent table must raise PlanError.
+TEST_F(PlannerTest, DeleteFromNonexistentTableThrows) {
+    auto stmt = parse_sql("DELETE FROM no_such_table;");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// ===========================================================================
+// CREATE TABLE planning
+// ===========================================================================
+
+// A 2-column CREATE TABLE: table_name and the full column list are carried
+// through into the CreateTablePlanNode.
+TEST_F(PlannerTest, CreateTableTwoColumns) {
+    auto stmt = parse_sql("CREATE TABLE products (id INT, name VARCHAR(30));");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::CreateTable);
+
+    auto& create = static_cast<CreateTablePlanNode&>(*plan);
+    EXPECT_EQ(create.table_name, "products");
+    ASSERT_EQ(create.columns.size(), 2u);
+    EXPECT_EQ(create.columns[0].name, "id");
+    EXPECT_EQ(create.columns[1].name, "name");
+}
+
+// A single-column CREATE TABLE: smallest possible valid statement.
+TEST_F(PlannerTest, CreateTableSingleColumn) {
+    auto stmt = parse_sql("CREATE TABLE counters (value INT);");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::CreateTable);
+
+    auto& create = static_cast<CreateTablePlanNode&>(*plan);
+    EXPECT_EQ(create.table_name, "counters");
+    ASSERT_EQ(create.columns.size(), 1u);
+    EXPECT_EQ(create.columns[0].name, "value");
+}
+
+// A 3-column CREATE TABLE with mixed types, exercising a slightly larger
+// column list than the 2-column case above.
+TEST_F(PlannerTest, CreateTableThreeColumnsMixedTypes) {
+    auto stmt = parse_sql(
+        "CREATE TABLE orders (id INT, total DOUBLE, label VARCHAR(20));");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::CreateTable);
+
+    auto& create = static_cast<CreateTablePlanNode&>(*plan);
+    EXPECT_EQ(create.table_name, "orders");
+    ASSERT_EQ(create.columns.size(), 3u);
+    EXPECT_EQ(create.columns[0].type, TypeId::INTEGER);
+    EXPECT_EQ(create.columns[1].type, TypeId::DOUBLE);
+    EXPECT_EQ(create.columns[2].type, TypeId::VARCHAR);
+}
+
+// Duplicate column names within the same CREATE TABLE statement must raise
+// PlanError. Column name comparison is exact (case-sensitive): "id" and "id"
+// are flagged here as a literal duplicate.
+TEST_F(PlannerTest, CreateTableDuplicateColumnNameThrows) {
+    auto stmt = parse_sql("CREATE TABLE bad (id INT, id INT);");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// ===========================================================================
+// CREATE INDEX planning
+// ===========================================================================
+
+// A valid CREATE INDEX on an existing table/column resolves cleanly.
+TEST_F(PlannerTest, CreateIndexOnExistingColumn) {
+    auto stmt = parse_sql("CREATE INDEX idx1 ON users (id);");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::CreateIndex);
+
+    auto& idx = static_cast<CreateIndexPlanNode&>(*plan);
+    EXPECT_EQ(idx.index_name, "idx1");
+    EXPECT_EQ(idx.table_name, "users");
+    EXPECT_EQ(idx.column_name, "id");
+}
+
+// Indexing a column that does not exist in the table's schema must raise
+// PlanError.
+TEST_F(PlannerTest, CreateIndexOnNonexistentColumnThrows) {
+    auto stmt = parse_sql("CREATE INDEX idx2 ON users (nonexistent_col);");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// Creating an index on a table that does not exist must raise PlanError.
+TEST_F(PlannerTest, CreateIndexOnNonexistentTableThrows) {
+    auto stmt = parse_sql("CREATE INDEX idx3 ON no_such_table (id);");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// ===========================================================================
+// DROP TABLE planning
+// ===========================================================================
+
+// Dropping an existing table resolves cleanly to a DropTablePlanNode.
+TEST_F(PlannerTest, DropExistingTable) {
+    auto stmt = parse_sql("DROP TABLE users;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::DropTable);
+
+    auto& drop = static_cast<DropTablePlanNode&>(*plan);
+    EXPECT_EQ(drop.table_name, "users");
+}
+
+// Dropping a nonexistent table must raise PlanError.
+TEST_F(PlannerTest, DropNonexistentTableThrows) {
+    auto stmt = parse_sql("DROP TABLE no_such_table;");
+    ASSERT_NE(stmt, nullptr);
+
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}

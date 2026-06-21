@@ -398,6 +398,18 @@ struct IndexInfo {
     std::string table_name;
 
     /**
+     * @brief The name of the column this index is built on.
+     *
+     * Empty string means "not specified" — preserved for indexes created
+     * via the 2-argument create_index(name, table) overload used by
+     * existing Phase 1 tests, which predate column-aware indexing. New
+     * callers (the future Query Planner) should always pass a non-empty
+     * column_name so the Optimizer can match WHERE-clause predicates
+     * against this index.
+     */
+    std::string column_name;
+
+    /**
      * @brief This index's unique object identifier.
      *
      * Assigned by the Catalog when the index is created (see
@@ -589,6 +601,11 @@ public:
      *        unique across all indexes in this Catalog.
      * @param table_name   The name of the table to index. Must refer to a
      *        table that already exists in this Catalog.
+     * @param column_name  Optional name of the column this index is built on.
+     *        If non-empty, must refer to a column that exists in the table's
+     *        schema. If empty (the default), the index is created without
+     *        column tracking — this is only intended for callers that do not
+     *        need the future Query Planner's index-selection optimization.
      * @param leaf_max_size      Maximum number of entries per B+Tree leaf
      *        page before a split. Passed directly to the `BPlusTree`
      *        constructor. Defaults to 128.
@@ -598,13 +615,16 @@ public:
      * @return A non-owning pointer to the newly created `IndexInfo`, or
      *         `nullptr` if:
      *         - `index_name` is empty;
-     *         - no table named `table_name` exists in this Catalog; or
-     *         - an index named `index_name` already exists.
+     *         - no table named `table_name` exists in this Catalog;
+     *         - an index named `index_name` already exists; or
+     *         - `column_name` is non-empty but does not name an existing
+     *           column in the table's schema.
      *         In all `nullptr` cases, the Catalog's state is unchanged and
      *         no oid is consumed.
      */
     IndexInfo* create_index(const std::string& index_name,
                             const std::string& table_name,
+                            const std::string& column_name = "",
                             int leaf_max_size    = 128,
                             int internal_max_size = 128);
 
@@ -616,6 +636,22 @@ public:
      *         index named `name` exists in this Catalog.
      */
     IndexInfo* get_index(const std::string& name) const;
+
+    /**
+     * @brief Returns all indexes built on the given table.
+     *
+     * Used by the future Query Planner/Optimizer to discover candidate
+     * indexes for a table when deciding whether a WHERE-clause predicate
+     * can be satisfied by an index scan instead of a sequential scan.
+     *
+     * @param table_name The table to look up indexes for.
+     *
+     * @return A vector of non-owning pointers to every `IndexInfo` whose
+     *         `table_name` field equals @p table_name. Empty if the table
+     *         has no indexes (or does not exist). The relative order of
+     *         the returned pointers is unspecified.
+     */
+    std::vector<IndexInfo*> get_table_indexes(const std::string& table_name) const;
 
     /**
      * @brief Looks up an index by object identifier.
