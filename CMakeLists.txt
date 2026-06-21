@@ -154,14 +154,23 @@ gtest_discover_tests(table_page_test)
 gtest_discover_tests(table_heap_test)
 
 # --- Vaihe 3 / Moduuli 6: SQL Tokenizer ---
+# --- Vaihe 3 / Moduuli 7: SQL Parser (AST) ---
 add_library(minidb_parser
     src/parser/tokenizer.cpp
+    src/parser/parser.cpp
 )
 target_include_directories(minidb_parser PUBLIC src)
+target_link_libraries(minidb_parser PUBLIC minidb_table)
 
 add_executable(tokenizer_test
     tests/parser/tokenizer_test.cpp
 )
 target_link_libraries(tokenizer_test PRIVATE minidb_parser GTest::gtest_main)
 
+add_executable(parser_test
+    tests/parser/parser_test.cpp
+)
+target_link_libraries(parser_test PRIVATE minidb_parser GTest::gtest_main)
+
 gtest_discover_tests(tokenizer_test)
+gtest_discover_tests(parser_test)

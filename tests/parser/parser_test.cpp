@@ -1,0 +1,613 @@
+/**
+ * @file parser_test.cpp
+ * @brief Unit tests for the MiniDB recursive-descent SQL Parser (Module 7).
+ *
+ * Coverage: SELECT (projection, DISTINCT, WHERE expression precedence,
+ * ORDER BY, LIMIT/OFFSET, qualified column refs, literal kinds), INSERT,
+ * UPDATE, DELETE, CREATE TABLE (column definitions and type keywords),
+ * DROP TABLE, CREATE INDEX, and error/edge cases (ParseError, empty input,
+ * line/col tracking, single-statement consumption).
+ *
+ * Every test tokenizes a SQL string with Tokenizer, feeds the result to
+ * Parser::parse(), and asserts on the resulting AST shape using the
+ * kind() + static_cast dispatch pattern documented in ast.hpp.
+ */
+
+#include <gtest/gtest.h>
+
+#include "parser/ast.hpp"
+#include "parser/parse_error.hpp"
+#include "parser/parser.hpp"
+#include "parser/tokenizer.hpp"
+
+namespace minidb {
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief Tokenizes and parses @p sql in one step.
+ *
+ * WHY a helper: every test needs a fresh Tokenizer + Parser pair and the
+ * same two-line boilerplate, so factoring it out keeps each TEST() focused
+ * on the assertions that matter for that case.
+ *
+ * @param sql  SQL source string.
+ * @return     The parsed Stmt (may be nullptr for empty/whitespace input).
+ */
+std::unique_ptr<Stmt> parse_sql(const std::string& sql) {
+    Tokenizer tokenizer;
+    Parser parser;
+    auto tokens = tokenizer.tokenize(sql);
+    return parser.parse(tokens);
+}
+
+/**
+ * @brief Asserts that parsing @p sql throws ParseError.
+ *
+ * WHY a helper: EXPECT_THROW alone cannot inspect the exception's line/col
+ * fields, but most error tests only care that a ParseError was raised at
+ * all, so this keeps those call sites terse.
+ *
+ * @param sql  SQL source string expected to be rejected by the parser.
+ */
+void expect_parse_error(const std::string& sql) {
+    Tokenizer tokenizer;
+    Parser parser;
+    auto tokens = tokenizer.tokenize(sql);
+    EXPECT_THROW(parser.parse(tokens), ParseError);
+}
+
+// ===========================================================================
+// SELECT statements
+// ===========================================================================
+
+TEST(ParserSelect, StarProjection) {
+    auto stmt = parse_sql("SELECT * FROM t;");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::Select);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_TRUE(sel.select_star);
+    EXPECT_EQ(sel.table, "t");
+    EXPECT_TRUE(sel.columns.empty());
+    EXPECT_FALSE(sel.distinct);
+    EXPECT_EQ(sel.where_clause, nullptr);
+}
+
+TEST(ParserSelect, ExplicitColumnList) {
+    auto stmt = parse_sql("SELECT a, b, c FROM t;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_FALSE(sel.select_star);
+    ASSERT_EQ(sel.columns.size(), 3u);
+    EXPECT_EQ(sel.columns[0], "a");
+    EXPECT_EQ(sel.columns[1], "b");
+    EXPECT_EQ(sel.columns[2], "c");
+}
+
+TEST(ParserSelect, DistinctModifier) {
+    auto stmt = parse_sql("SELECT DISTINCT a FROM t;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_TRUE(sel.distinct);
+    EXPECT_FALSE(sel.select_star);
+    ASSERT_EQ(sel.columns.size(), 1u);
+    EXPECT_EQ(sel.columns[0], "a");
+}
+
+TEST(ParserSelect, WhereEqualityComparison) {
+    auto stmt = parse_sql("SELECT * FROM t WHERE id = 1;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_NE(sel.where_clause, nullptr);
+    ASSERT_EQ(sel.where_clause->kind(), ExprKind::Binary);
+    auto& bin = static_cast<BinaryExpr&>(*sel.where_clause);
+    EXPECT_EQ(bin.op, BinaryOp::Eq);
+
+    ASSERT_EQ(bin.left->kind(), ExprKind::ColumnRef);
+    auto& col = static_cast<ColumnRefExpr&>(*bin.left);
+    EXPECT_EQ(col.column_name, "id");
+    EXPECT_TRUE(col.table_name.empty());
+
+    ASSERT_EQ(bin.right->kind(), ExprKind::Literal);
+    auto& lit = static_cast<LiteralExpr&>(*bin.right);
+    EXPECT_EQ(lit.value.get_type_id(), TypeId::INTEGER);
+    EXPECT_EQ(lit.value.get_integer(), 1);
+}
+
+TEST(ParserSelect, WhereAndHasHigherPrecedenceTopLevel) {
+    // "a > 5 AND b < 10" must parse with AND as the root node and the two
+    // comparisons as its children, proving AND binds tighter than the
+    // (absent) OR but still combines two full comparison sub-expressions.
+    auto stmt = parse_sql("SELECT * FROM t WHERE a > 5 AND b < 10;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.where_clause->kind(), ExprKind::Binary);
+    auto& top = static_cast<BinaryExpr&>(*sel.where_clause);
+    EXPECT_EQ(top.op, BinaryOp::And);
+
+    ASSERT_EQ(top.left->kind(), ExprKind::Binary);
+    auto& lhs = static_cast<BinaryExpr&>(*top.left);
+    EXPECT_EQ(lhs.op, BinaryOp::Gt);
+
+    ASSERT_EQ(top.right->kind(), ExprKind::Binary);
+    auto& rhs = static_cast<BinaryExpr&>(*top.right);
+    EXPECT_EQ(rhs.op, BinaryOp::Lt);
+}
+
+TEST(ParserSelect, WhereOrAtTopLevel) {
+    auto stmt = parse_sql("SELECT * FROM t WHERE a = 1 OR b = 2;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.where_clause->kind(), ExprKind::Binary);
+    auto& top = static_cast<BinaryExpr&>(*sel.where_clause);
+    EXPECT_EQ(top.op, BinaryOp::Or);
+    EXPECT_EQ(top.left->kind(), ExprKind::Binary);
+    EXPECT_EQ(top.right->kind(), ExprKind::Binary);
+}
+
+TEST(ParserSelect, WhereNotWrapsComparison) {
+    auto stmt = parse_sql("SELECT * FROM t WHERE NOT a = 1;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.where_clause->kind(), ExprKind::Unary);
+    auto& un = static_cast<UnaryExpr&>(*sel.where_clause);
+    EXPECT_EQ(un.op, UnaryOp::Not);
+    ASSERT_EQ(un.operand->kind(), ExprKind::Binary);
+    auto& inner = static_cast<BinaryExpr&>(*un.operand);
+    EXPECT_EQ(inner.op, BinaryOp::Eq);
+}
+
+TEST(ParserSelect, OrderBySingleColumnDefaultsAscending) {
+    auto stmt = parse_sql("SELECT * FROM t ORDER BY a;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.order_by.size(), 1u);
+    EXPECT_EQ(sel.order_by[0].column, "a");
+    EXPECT_TRUE(sel.order_by[0].ascending);
+}
+
+TEST(ParserSelect, OrderByMultipleColumnsWithExplicitDirection) {
+    auto stmt = parse_sql("SELECT * FROM t ORDER BY a DESC, b ASC;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.order_by.size(), 2u);
+    EXPECT_EQ(sel.order_by[0].column, "a");
+    EXPECT_FALSE(sel.order_by[0].ascending);
+    EXPECT_EQ(sel.order_by[1].column, "b");
+    EXPECT_TRUE(sel.order_by[1].ascending);
+}
+
+TEST(ParserSelect, LimitWithoutOffset) {
+    auto stmt = parse_sql("SELECT * FROM t LIMIT 10;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_EQ(sel.limit, 10);
+    EXPECT_EQ(sel.offset, -1);
+}
+
+TEST(ParserSelect, LimitWithOffset) {
+    auto stmt = parse_sql("SELECT * FROM t LIMIT 10 OFFSET 5;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_EQ(sel.limit, 10);
+    EXPECT_EQ(sel.offset, 5);
+}
+
+TEST(ParserSelect, NoLimitClauseDefaultsToMinusOne) {
+    auto stmt = parse_sql("SELECT * FROM t;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_EQ(sel.limit, -1);
+    EXPECT_EQ(sel.offset, -1);
+}
+
+TEST(ParserSelect, QualifiedColumnReferenceInWhere) {
+    auto stmt = parse_sql("SELECT * FROM t WHERE t.id = 1;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    auto& bin = static_cast<BinaryExpr&>(*sel.where_clause);
+    auto& col = static_cast<ColumnRefExpr&>(*bin.left);
+    EXPECT_EQ(col.table_name, "t");
+    EXPECT_EQ(col.column_name, "id");
+}
+
+TEST(ParserSelect, NegativeIntegerLiteral) {
+    auto stmt = parse_sql("SELECT * FROM t WHERE a = -5;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    auto& bin = static_cast<BinaryExpr&>(*sel.where_clause);
+    auto& lit = static_cast<LiteralExpr&>(*bin.right);
+    EXPECT_EQ(lit.value.get_type_id(), TypeId::INTEGER);
+    EXPECT_EQ(lit.value.get_integer(), -5);
+}
+
+TEST(ParserSelect, DoubleLiteral) {
+    auto stmt = parse_sql("SELECT * FROM t WHERE a = 3.14;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    auto& bin = static_cast<BinaryExpr&>(*sel.where_clause);
+    auto& lit = static_cast<LiteralExpr&>(*bin.right);
+    EXPECT_EQ(lit.value.get_type_id(), TypeId::DOUBLE);
+    EXPECT_DOUBLE_EQ(lit.value.get_double(), 3.14);
+}
+
+TEST(ParserSelect, StringLiteralQuotesStripped) {
+    auto stmt = parse_sql("SELECT * FROM t WHERE name = 'hello';");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    auto& bin = static_cast<BinaryExpr&>(*sel.where_clause);
+    auto& lit = static_cast<LiteralExpr&>(*bin.right);
+    EXPECT_EQ(lit.value.get_type_id(), TypeId::VARCHAR);
+    // The tokenizer already strips the surrounding single quotes, so the
+    // literal's content must be exactly "hello" with no quote characters.
+    EXPECT_EQ(lit.value.get_varchar(), "hello");
+}
+
+TEST(ParserSelect, BooleanLiteralTrue) {
+    auto stmt = parse_sql("SELECT * FROM t WHERE active = TRUE;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    auto& bin = static_cast<BinaryExpr&>(*sel.where_clause);
+    auto& lit = static_cast<LiteralExpr&>(*bin.right);
+    EXPECT_EQ(lit.value.get_type_id(), TypeId::BOOLEAN);
+    EXPECT_TRUE(lit.value.get_boolean());
+}
+
+TEST(ParserSelect, BooleanLiteralFalse) {
+    auto stmt = parse_sql("SELECT * FROM t WHERE active = FALSE;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    auto& bin = static_cast<BinaryExpr&>(*sel.where_clause);
+    auto& lit = static_cast<LiteralExpr&>(*bin.right);
+    EXPECT_EQ(lit.value.get_type_id(), TypeId::BOOLEAN);
+    EXPECT_FALSE(lit.value.get_boolean());
+}
+
+TEST(ParserSelect, NullLiteral) {
+    auto stmt = parse_sql("SELECT * FROM t WHERE x = NULL;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    auto& bin = static_cast<BinaryExpr&>(*sel.where_clause);
+    auto& lit = static_cast<LiteralExpr&>(*bin.right);
+    EXPECT_TRUE(lit.value.is_null());
+}
+
+TEST(ParserSelect, ParenthesesOverridePrecedence) {
+    // Without parens, "a = 1 AND b = 2 OR c = 3" would parse as
+    // (a=1 AND b=2) OR c=3 anyway since AND binds tighter than OR by
+    // default. This test instead verifies the explicit grouping
+    // "(a = 1 AND b = 2) OR c = 3" produces exactly that shape, proving
+    // parenthesised sub-expressions are honoured by parse_term().
+    auto stmt = parse_sql("SELECT * FROM t WHERE (a = 1 AND b = 2) OR c = 3;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.where_clause->kind(), ExprKind::Binary);
+    auto& top = static_cast<BinaryExpr&>(*sel.where_clause);
+    EXPECT_EQ(top.op, BinaryOp::Or);
+
+    ASSERT_EQ(top.left->kind(), ExprKind::Binary);
+    auto& grouped = static_cast<BinaryExpr&>(*top.left);
+    EXPECT_EQ(grouped.op, BinaryOp::And);
+
+    ASSERT_EQ(top.right->kind(), ExprKind::Binary);
+    auto& rhs = static_cast<BinaryExpr&>(*top.right);
+    EXPECT_EQ(rhs.op, BinaryOp::Eq);
+}
+
+TEST(ParserSelectError, MissingFromThrows) {
+    expect_parse_error("SELECT * users;");
+}
+
+TEST(ParserSelectEmpty, WhitespaceOnlyReturnsNullptr) {
+    auto stmt = parse_sql("   ");
+    EXPECT_EQ(stmt, nullptr);
+}
+
+TEST(ParserSelectEmpty, EmptyStringReturnsNullptr) {
+    auto stmt = parse_sql("");
+    EXPECT_EQ(stmt, nullptr);
+}
+
+// ===========================================================================
+// INSERT statements
+// ===========================================================================
+
+TEST(ParserInsert, NoColumnListThreeValues) {
+    auto stmt = parse_sql("INSERT INTO t VALUES (1, 'a', 3.14);");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::Insert);
+    auto& ins = static_cast<InsertStatement&>(*stmt);
+    EXPECT_EQ(ins.table, "t");
+    EXPECT_TRUE(ins.columns.empty());
+    ASSERT_EQ(ins.values.size(), 3u);
+
+    auto& v0 = static_cast<LiteralExpr&>(*ins.values[0]);
+    EXPECT_EQ(v0.value.get_type_id(), TypeId::INTEGER);
+    EXPECT_EQ(v0.value.get_integer(), 1);
+
+    auto& v1 = static_cast<LiteralExpr&>(*ins.values[1]);
+    EXPECT_EQ(v1.value.get_type_id(), TypeId::VARCHAR);
+    EXPECT_EQ(v1.value.get_varchar(), "a");
+
+    auto& v2 = static_cast<LiteralExpr&>(*ins.values[2]);
+    EXPECT_EQ(v2.value.get_type_id(), TypeId::DOUBLE);
+    EXPECT_DOUBLE_EQ(v2.value.get_double(), 3.14);
+}
+
+TEST(ParserInsert, ExplicitColumnList) {
+    auto stmt = parse_sql("INSERT INTO t (a, b) VALUES (1, 2);");
+    auto& ins = static_cast<InsertStatement&>(*stmt);
+    ASSERT_EQ(ins.columns.size(), 2u);
+    EXPECT_EQ(ins.columns[0], "a");
+    EXPECT_EQ(ins.columns[1], "b");
+    ASSERT_EQ(ins.values.size(), 2u);
+}
+
+TEST(ParserInsertError, MissingValuesKeywordThrows) {
+    expect_parse_error("INSERT INTO t (1, 2);");
+}
+
+TEST(ParserInsertError, MismatchedParensThrows) {
+    expect_parse_error("INSERT INTO t VALUES (1, 2;");
+}
+
+TEST(ParserInsertError, MissingIntoThrows) {
+    expect_parse_error("INSERT t VALUES (1);");
+}
+
+// ===========================================================================
+// UPDATE statements
+// ===========================================================================
+
+TEST(ParserUpdate, SingleAssignmentNoWhere) {
+    auto stmt = parse_sql("UPDATE t SET a = 1;");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::Update);
+    auto& upd = static_cast<UpdateStatement&>(*stmt);
+    EXPECT_EQ(upd.table, "t");
+    ASSERT_EQ(upd.assignments.size(), 1u);
+    EXPECT_EQ(upd.assignments[0].column, "a");
+    EXPECT_EQ(upd.where_clause, nullptr);
+}
+
+TEST(ParserUpdate, TwoAssignmentsWithWhere) {
+    auto stmt = parse_sql("UPDATE t SET a = 1, b = 2 WHERE id = 5;");
+    auto& upd = static_cast<UpdateStatement&>(*stmt);
+    ASSERT_EQ(upd.assignments.size(), 2u);
+    EXPECT_EQ(upd.assignments[0].column, "a");
+    EXPECT_EQ(upd.assignments[1].column, "b");
+    ASSERT_NE(upd.where_clause, nullptr);
+    auto& bin = static_cast<BinaryExpr&>(*upd.where_clause);
+    EXPECT_EQ(bin.op, BinaryOp::Eq);
+}
+
+TEST(ParserUpdate, AssignmentValueIsLiteralExpr) {
+    auto stmt = parse_sql("UPDATE t SET a = 42;");
+    auto& upd = static_cast<UpdateStatement&>(*stmt);
+    ASSERT_EQ(upd.assignments[0].value->kind(), ExprKind::Literal);
+    auto& lit = static_cast<LiteralExpr&>(*upd.assignments[0].value);
+    EXPECT_EQ(lit.value.get_integer(), 42);
+}
+
+TEST(ParserUpdateError, MissingSetThrows) {
+    expect_parse_error("UPDATE t a = 1;");
+}
+
+TEST(ParserUpdateError, MissingTableNameThrows) {
+    expect_parse_error("UPDATE SET a = 1;");
+}
+
+// ===========================================================================
+// DELETE statements
+// ===========================================================================
+
+TEST(ParserDelete, NoWhereClause) {
+    auto stmt = parse_sql("DELETE FROM t;");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::Delete);
+    auto& del = static_cast<DeleteStatement&>(*stmt);
+    EXPECT_EQ(del.table, "t");
+    EXPECT_EQ(del.where_clause, nullptr);
+}
+
+TEST(ParserDelete, WithWhereClause) {
+    auto stmt = parse_sql("DELETE FROM t WHERE id = 1;");
+    auto& del = static_cast<DeleteStatement&>(*stmt);
+    ASSERT_NE(del.where_clause, nullptr);
+    auto& bin = static_cast<BinaryExpr&>(*del.where_clause);
+    EXPECT_EQ(bin.op, BinaryOp::Eq);
+    auto& col = static_cast<ColumnRefExpr&>(*bin.left);
+    EXPECT_EQ(col.column_name, "id");
+}
+
+TEST(ParserDeleteError, MissingFromThrows) {
+    expect_parse_error("DELETE t WHERE id = 1;");
+}
+
+// ===========================================================================
+// CREATE TABLE statements
+// ===========================================================================
+
+TEST(ParserCreateTable, TwoColumnsDefaults) {
+    auto stmt = parse_sql("CREATE TABLE t (id INT, name VARCHAR(50));");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::CreateTable);
+    auto& ct = static_cast<CreateTableStatement&>(*stmt);
+    EXPECT_EQ(ct.table, "t");
+    ASSERT_EQ(ct.columns.size(), 2u);
+
+    const auto& id_col = ct.columns[0];
+    EXPECT_EQ(id_col.name, "id");
+    EXPECT_EQ(id_col.type, TypeId::INTEGER);
+    EXPECT_TRUE(id_col.nullable);
+    EXPECT_FALSE(id_col.primary_key);
+
+    const auto& name_col = ct.columns[1];
+    EXPECT_EQ(name_col.name, "name");
+    EXPECT_EQ(name_col.type, TypeId::VARCHAR);
+    EXPECT_EQ(name_col.length, 50u);
+    EXPECT_TRUE(name_col.nullable);
+    EXPECT_FALSE(name_col.primary_key);
+}
+
+TEST(ParserCreateTable, PrimaryKeyAndNotNull) {
+    auto stmt = parse_sql(
+        "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL);");
+    auto& ct = static_cast<CreateTableStatement&>(*stmt);
+    ASSERT_EQ(ct.columns.size(), 2u);
+
+    EXPECT_TRUE(ct.columns[0].primary_key);
+    // PRIMARY KEY does not by itself force the parser to also set nullable
+    // false unless NOT NULL is written explicitly, but the column under
+    // test never declares NOT NULL, so the default (true) must hold.
+    EXPECT_TRUE(ct.columns[0].nullable);
+
+    EXPECT_FALSE(ct.columns[1].primary_key);
+    EXPECT_FALSE(ct.columns[1].nullable);
+}
+
+TEST(ParserCreateTable, AllTypeKeywordsMapCorrectly) {
+    auto stmt = parse_sql(
+        "CREATE TABLE t (a BIGINT, b FLOAT, c DOUBLE, d BOOLEAN, e "
+        "TIMESTAMP);");
+    auto& ct = static_cast<CreateTableStatement&>(*stmt);
+    ASSERT_EQ(ct.columns.size(), 5u);
+    EXPECT_EQ(ct.columns[0].type, TypeId::BIGINT);
+    EXPECT_EQ(ct.columns[1].type, TypeId::FLOAT);
+    EXPECT_EQ(ct.columns[2].type, TypeId::DOUBLE);
+    EXPECT_EQ(ct.columns[3].type, TypeId::BOOLEAN);
+    EXPECT_EQ(ct.columns[4].type, TypeId::TIMESTAMP);
+}
+
+TEST(ParserCreateTable, IntegerKeywordSynonymMapsToInteger) {
+    // INT_KW and INTEGER_KW must both map to TypeId::INTEGER per the
+    // parser.hpp keyword table.
+    auto stmt = parse_sql("CREATE TABLE t (a INTEGER);");
+    auto& ct = static_cast<CreateTableStatement&>(*stmt);
+    ASSERT_EQ(ct.columns.size(), 1u);
+    EXPECT_EQ(ct.columns[0].type, TypeId::INTEGER);
+}
+
+TEST(ParserCreateTable, BoolKeywordSynonymMapsToBoolean) {
+    auto stmt = parse_sql("CREATE TABLE t (a BOOL);");
+    auto& ct = static_cast<CreateTableStatement&>(*stmt);
+    EXPECT_EQ(ct.columns[0].type, TypeId::BOOLEAN);
+}
+
+TEST(ParserCreateTableError, VarcharWithoutLengthThrows) {
+    expect_parse_error("CREATE TABLE t (name VARCHAR);");
+}
+
+TEST(ParserCreateTableError, MissingClosingParenThrows) {
+    expect_parse_error("CREATE TABLE t (id INT;");
+}
+
+TEST(ParserCreateTableError, MissingTableNameThrows) {
+    expect_parse_error("CREATE TABLE (id INT);");
+}
+
+// ===========================================================================
+// DROP TABLE statements
+// ===========================================================================
+
+TEST(ParserDropTable, BasicDrop) {
+    auto stmt = parse_sql("DROP TABLE t;");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::DropTable);
+    auto& drop = static_cast<DropTableStatement&>(*stmt);
+    EXPECT_EQ(drop.table, "t");
+}
+
+TEST(ParserDropTableError, MissingTableKeywordThrows) {
+    expect_parse_error("DROP t;");
+}
+
+// ===========================================================================
+// CREATE INDEX statements
+// ===========================================================================
+
+TEST(ParserCreateIndex, BasicCreateIndex) {
+    auto stmt = parse_sql("CREATE INDEX idx1 ON t (col);");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::CreateIndex);
+    auto& ci = static_cast<CreateIndexStatement&>(*stmt);
+    EXPECT_EQ(ci.index_name, "idx1");
+    EXPECT_EQ(ci.table, "t");
+    EXPECT_EQ(ci.column, "col");
+}
+
+TEST(ParserCreateIndexError, MissingOnThrows) {
+    expect_parse_error("CREATE INDEX idx1 t (col);");
+}
+
+// ===========================================================================
+// Error / edge cases
+// ===========================================================================
+
+TEST(ParserErrorEdge, InvalidLeadingTokenThrows) {
+    expect_parse_error("FOOBAR something;");
+}
+
+TEST(ParserErrorEdge, ParseErrorCarriesLineAndColumn) {
+    // Line 1 is a valid, complete statement; line 2 starts with an
+    // identifier where a keyword is required, so the error must be
+    // reported on line 2, not line 1.
+    const std::string sql =
+        "SELECT * FROM t;\n"
+        "GARBAGE TOKENS HERE;";
+
+    Tokenizer tokenizer;
+    Parser parser;
+
+    // The first parse() call only consumes the first statement and must
+    // succeed without throwing.
+    auto tokens_first = tokenizer.tokenize("SELECT * FROM t;");
+    EXPECT_NO_THROW(parser.parse(tokens_first));
+
+    // Tokenizing and parsing the second line in isolation must fail with a
+    // ParseError positioned at line 1 (since it is tokenized standalone).
+    auto tokens_second = tokenizer.tokenize("GARBAGE TOKENS HERE;");
+    try {
+        parser.parse(tokens_second);
+        FAIL() << "expected ParseError to be thrown";
+    } catch (const ParseError& e) {
+        EXPECT_EQ(e.line, 1u);
+        EXPECT_GE(e.col, 1u);
+    }
+
+    // Now verify line tracking across an actual multi-line buffer: the
+    // invalid token sits on line 2, so the reported error line must be 2.
+    auto tokens_multiline = tokenizer.tokenize(sql);
+    // tokens_multiline still represents both lines concatenated; since
+    // parser.parse() only consumes the first statement (up to and
+    // including its trailing semicolon), parsing succeeds here and the
+    // leftover "GARBAGE..." tokens are simply never visited. To exercise
+    // the line/col reporting for the second statement specifically, we
+    // tokenize it standalone with its original surrounding newline so the
+    // tokenizer's line counter reflects line 2.
+    auto tokens_line2_only = tokenizer.tokenize("\nGARBAGE TOKENS HERE;");
+    try {
+        parser.parse(tokens_line2_only);
+        FAIL() << "expected ParseError to be thrown";
+    } catch (const ParseError& e) {
+        EXPECT_EQ(e.line, 2u);
+    }
+}
+
+TEST(ParserErrorEdge, TwoStatementsOnlyFirstIsParsed) {
+    // parser.parse() must stop after the first statement's trailing
+    // semicolon and must not throw because of the second, malformed
+    // statement that follows in the same token stream.
+    auto stmt = parse_sql("SELECT * FROM t; DROP TABLE;");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::Select);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_EQ(sel.table, "t");
+}
+
+TEST(ParserErrorEdge, TwoValidStatementsFirstOneReturned) {
+    auto stmt = parse_sql("INSERT INTO t VALUES (1); DELETE FROM t;");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::Insert);
+    auto& ins = static_cast<InsertStatement&>(*stmt);
+    EXPECT_EQ(ins.table, "t");
+}
+
+TEST(ParserErrorEdge, TrailingGarbageAfterValidStatementIgnored) {
+    // A semicolon-terminated valid statement followed by unrelated noise
+    // must still parse successfully, since parse() stops at the first
+    // SEMICOLON (or EOF) and never inspects what comes after.
+    auto stmt = parse_sql("DROP TABLE t; this is not valid sql at all !!!");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::DropTable);
+}
+
+TEST(ParserErrorEdge, UnknownTypeKeywordInColumnDefThrows) {
+    expect_parse_error("CREATE TABLE t (id NOTATYPE);");
+}
+
+}  // namespace minidb

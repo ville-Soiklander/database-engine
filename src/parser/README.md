@@ -68,6 +68,93 @@ These rules follow directly from the `Tokenizer::tokenize()` contract:
   string returns a vector containing only EOF_TOKEN.
 - **`tokenize()` never throws.**
 
+## Module 7: SQL Parser
+
+### Purpose
+
+Module 7 takes the flat token stream produced by Module 6 (Tokenizer) and
+builds a typed Abstract Syntax Tree (AST).  The root of the tree is a
+heap-allocated `Stmt` node that the query planner and executor consume.
+The parser is a hand-written recursive-descent implementation that follows
+the BNF grammar documented in `parser.hpp`.
+
+### Files
+
+| File | Status |
+|---|---|
+| `parse_error.hpp` | [x] header done |
+| `ast.hpp` | [x] header done |
+| `parser.hpp` | [x] header done |
+| `parser.cpp` | [ ] todo |
+| `parser_test.cpp` | [ ] todo |
+
+### AST Node Inventory
+
+#### Expression nodes (ExprKind)
+
+| ExprKind | Concrete struct | Description |
+|---|---|---|
+| `Literal` | `LiteralExpr` | Constant value: int, float, string, bool, or NULL |
+| `ColumnRef` | `ColumnRefExpr` | Reference to a column, optionally table-qualified |
+| `Binary` | `BinaryExpr` | Binary operation: comparison (=, <>, <, >, <=, >=) or logic (AND, OR) |
+| `Unary` | `UnaryExpr` | Unary NOT operation on a boolean sub-expression |
+
+#### Statement nodes (StmtKind)
+
+| StmtKind | Concrete struct | SQL form |
+|---|---|---|
+| `Select` | `SelectStatement` | `SELECT [DISTINCT] (* | cols) FROM tbl [WHERE] [ORDER BY] [LIMIT] [OFFSET]` |
+| `Insert` | `InsertStatement` | `INSERT INTO tbl [(cols)] VALUES (vals)` |
+| `Update` | `UpdateStatement` | `UPDATE tbl SET col=val [, ...] [WHERE]` |
+| `Delete` | `DeleteStatement` | `DELETE FROM tbl [WHERE]` |
+| `CreateTable` | `CreateTableStatement` | `CREATE TABLE tbl (col_defs)` |
+| `DropTable` | `DropTableStatement` | `DROP TABLE tbl` |
+| `CreateIndex` | `CreateIndexStatement` | `CREATE INDEX name ON tbl (col)` |
+
+### Key Design Decisions
+
+#### WHY kind() + static_cast over dynamic_cast
+
+`kind()` returns a plain integer discriminator (O(1)) so the executor can
+dispatch on statement or expression type in a single comparison or switch.
+`dynamic_cast` walks the runtime type-info hierarchy (O(depth)), requires
+RTTI to be enabled, and is measurably slower in micro-benchmark loops where
+the same expression tree is evaluated once per row.  Because each concrete
+type appears at most once per dispatch chain, static_cast after a kind()
+check is fully safe and has no additional overhead.
+
+#### WHY unique_ptr<Expr> children
+
+AST nodes have exactly one owner: the tree itself.  `unique_ptr` models this
+ownership precisely, documents the transfer-on-construction pattern (move
+semantics), and handles deep-deletion of an arbitrarily nested expression
+tree automatically when the root goes out of scope.  Shared ownership
+(`shared_ptr`) would add a reference-count increment/decrement per node
+visit, which is unnecessary overhead since the AST is never shared.
+
+#### WHY Assignment is move-only
+
+`Assignment` contains a `unique_ptr<Expr>` for the right-hand side.
+`unique_ptr` is non-copyable by design; marking the copy operations as
+`= delete` on `Assignment` makes this constraint explicit at the struct
+level so the compiler produces a clear error at copy call sites rather than
+a cryptic link error deep in a template instantiation.  `std::vector<Assignment>`
+uses move semantics when growing its buffer, so the move-only constraint
+causes no practical inconvenience.
+
+#### WHY parser is stateless per call (pos_ reset at start of parse())
+
+Resetting `pos_` to 0 at the start of each `parse()` call means the same
+`Parser` instance can be reused for successive SQL statements (e.g. inside
+a REPL loop) without constructing a new `Parser` on every call.  The
+alternative — making pos_ a local variable and passing it by reference through
+every helper — would require every private method to carry an extra parameter,
+adding noise to a grammar that already has many small methods.  Making pos_ a
+member and resetting it at entry is the standard practice for hand-written
+recursive-descent parsers.
+
+---
+
 ## Key Design Decisions
 
 ### INVALID tokens instead of exceptions

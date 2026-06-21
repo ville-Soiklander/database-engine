@@ -1,0 +1,558 @@
+#pragma once
+
+#include <cstddef>
+#include <memory>
+#include <vector>
+
+#include "parser/ast.hpp"
+#include "parser/parse_error.hpp"
+#include "parser/tokenizer.hpp"
+
+/**
+ * @file parser.hpp
+ * @brief Recursive-descent SQL parser that converts a token stream to an AST.
+ *
+ * ## Overview
+ *
+ * The Parser (Module 7) sits immediately after the Tokenizer (Module 6) in
+ * the MiniDB SQL execution pipeline.  It consumes the flat vector of Token
+ * objects produced by Tokenizer::tokenize() and returns a heap-allocated Stmt
+ * node representing the first complete SQL statement found in the stream.
+ *
+ * ## Expression grammar (BNF)
+ *
+ * @code
+ * expr       = or_expr
+ * or_expr    = and_expr  ( OR  and_expr  )*
+ * and_expr   = not_expr  ( AND not_expr  )*
+ * not_expr   = NOT not_expr
+ *            | comparison
+ * comparison = term ( op term )?
+ * op         = '=' | '<>' | '!=' | '<' | '>' | '<=' | '>='
+ * term       = '(' expr ')'
+ *            | integer_literal
+ *            | float_literal
+ *            | string_literal
+ *            | TRUE | FALSE | NULL
+ *            | '-' integer_literal      (unary minus → negative int)
+ *            | '-' float_literal        (unary minus → negative float)
+ *            | IDENTIFIER ['.' IDENTIFIER]   (column ref, optional table prefix)
+ * @endcode
+ *
+ * ## Statement grammar (informal)
+ *
+ * @code
+ * statement = select_stmt
+ *           | insert_stmt
+ *           | update_stmt
+ *           | delete_stmt
+ *           | create_stmt
+ *           | drop_stmt
+ *
+ * select_stmt = SELECT [DISTINCT] select_list FROM IDENTIFIER
+ *               [WHERE expr]
+ *               [ORDER BY order_list]
+ *               [LIMIT integer [OFFSET integer]]
+ *               [';']
+ *
+ * select_list = '*' | IDENTIFIER (',' IDENTIFIER)*
+ *
+ * insert_stmt = INSERT INTO IDENTIFIER ['(' column_list ')']
+ *               VALUES '(' expr_list ')'
+ *               [';']
+ *
+ * update_stmt = UPDATE IDENTIFIER SET assignment (',' assignment)*
+ *               [WHERE expr] [';']
+ *
+ * delete_stmt = DELETE FROM IDENTIFIER [WHERE expr] [';']
+ *
+ * create_stmt = CREATE TABLE IDENTIFIER '(' column_def_list ')' [';']
+ *             | CREATE INDEX IDENTIFIER ON IDENTIFIER '(' IDENTIFIER ')' [';']
+ *
+ * drop_stmt   = DROP TABLE IDENTIFIER [';']
+ *
+ * column_def  = IDENTIFIER type_kw ['(' integer ')']
+ *               [NOT NULL] [PRIMARY KEY]
+ *
+ * type_kw     = INT | INTEGER | BIGINT | FLOAT | DOUBLE
+ *             | VARCHAR | BOOLEAN | BOOL | TIMESTAMP
+ *
+ * assignment  = IDENTIFIER '=' expr
+ *
+ * order_list  = IDENTIFIER [ASC | DESC] (',' IDENTIFIER [ASC | DESC])*
+ *
+ * column_list = IDENTIFIER (',' IDENTIFIER)*
+ *
+ * expr_list   = expr (',' expr)*
+ * @endcode
+ *
+ * ## Error handling
+ *
+ * The parser throws ParseError on any syntax violation.  ParseError carries
+ * the line and column of the offending token so that a REPL or CLI can
+ * display user-friendly diagnostics.  The caller catches ParseError; no
+ * partial AST node is ever returned.
+ *
+ * ## Thread safety
+ *
+ * Parser holds mutable state (pos_ and tokens_) that is reset at the
+ * beginning of each parse() call.  A single Parser instance must NOT be
+ * called concurrently from multiple threads.  It IS safe to call parse()
+ * sequentially on the same instance for multiple SQL statements.
+ *
+ * ## Usage example
+ *
+ * @code
+ *   minidb::Tokenizer tokenizer;
+ *   minidb::Parser    parser;
+ *
+ *   auto tokens = tokenizer.tokenize("SELECT * FROM users WHERE id = 1;");
+ *   try {
+ *       auto stmt = parser.parse(tokens);
+ *       if (stmt && stmt->kind() == minidb::StmtKind::Select) {
+ *           auto& sel = static_cast<minidb::SelectStatement&>(*stmt);
+ *           // sel.table == "users", sel.select_star == true
+ *       }
+ *   } catch (const minidb::ParseError& e) {
+ *       std::cerr << "Parse error at line " << e.line
+ *                 << " col " << e.col << ": " << e.what() << "\n";
+ *   }
+ * @endcode
+ */
+
+namespace minidb {
+
+/**
+ * @brief Recursive-descent SQL parser for MiniDB's SQL subset.
+ *
+ * Converts a flat token stream (produced by Tokenizer) into a typed
+ * Statement AST node.  The parser is stateless between calls: each call to
+ * parse() resets pos_ and tokens_ before beginning, making Parser safe to
+ * reuse across multiple SQL statements.
+ *
+ * See the @file docblock for the full BNF grammar and usage examples.
+ */
+class Parser {
+public:
+    /**
+     * @brief Parses the first complete SQL statement from @p tokens.
+     *
+     * Consumes tokens starting at the beginning of @p tokens.  A trailing
+     * SEMICOLON token is consumed if present.  Parsing stops at the first
+     * EOF_TOKEN, which must exist — Tokenizer::tokenize() always appends one.
+     *
+     * If the token stream begins immediately with an EOF_TOKEN (i.e. the
+     * input was empty or contained only whitespace/comments), nullptr is
+     * returned to indicate an empty statement rather than throwing.
+     *
+     * @param tokens  Token stream from Tokenizer::tokenize().  Must end with
+     *                at least one EOF_TOKEN token.
+     *
+     * @return A heap-allocated Stmt node, or nullptr if @p tokens contains
+     *         only an EOF_TOKEN (empty / whitespace-only input).  The return
+     *         value is never nullptr for non-empty SQL input.
+     *
+     * @throws ParseError if the token stream contains a syntax error, such as
+     *         an unexpected token, a missing required keyword, or a
+     *         malformed column definition.
+     */
+    std::unique_ptr<Stmt> parse(const std::vector<Token>& tokens);
+
+private:
+    // -----------------------------------------------------------------------
+    // Parser state for the current parse() call
+    // -----------------------------------------------------------------------
+
+    /**
+     * @brief Current index into *tokens_.
+     *
+     * Reset to 0 at the start of each parse() call.  Incremented by
+     * consume_any() and by the typed consume() overloads.
+     */
+    std::size_t pos_{0};
+
+    /**
+     * @brief Non-owning pointer to the token vector for the current parse() call.
+     *
+     * Points into the vector passed by the caller; the caller retains
+     * ownership.  Set to nullptr between calls.
+     */
+    const std::vector<Token>* tokens_{nullptr};
+
+    // -----------------------------------------------------------------------
+    // Low-level token access helpers
+    // -----------------------------------------------------------------------
+
+    /**
+     * @brief Returns the current token without consuming it.
+     *
+     * The current position (pos_) is not advanced.  Safe to call at any
+     * point, including when pos_ points at the terminal EOF_TOKEN.
+     *
+     * @return Const reference to the token at index pos_ in *tokens_.
+     */
+    const Token& peek() const;
+
+    /**
+     * @brief Returns the type of the current token without consuming it.
+     *
+     * Convenience wrapper around peek().type so call sites avoid the
+     * two-level member access.
+     *
+     * @return The TokenType of the token at the current position.
+     */
+    TokenType peek_type() const;
+
+    /**
+     * @brief Consumes the current token and returns it, asserting its type.
+     *
+     * Advances pos_ by one.  If the current token's type does not match
+     * @p expected, throws ParseError at the current token's position.
+     *
+     * @param expected  The required token type.
+     *
+     * @return Const reference to the consumed token (before advancing pos_).
+     *
+     * @throws ParseError if peek_type() != @p expected.
+     */
+    const Token& consume(TokenType expected);
+
+    /**
+     * @brief Consumes the current token unconditionally and returns it.
+     *
+     * Advances pos_ by one without any type check.  Used when the caller
+     * has already verified the token type via peek() or a switch statement.
+     *
+     * @return Const reference to the token at the position before advancing.
+     */
+    const Token& consume_any();
+
+    /**
+     * @brief Conditionally consumes the current token if it matches @p type.
+     *
+     * Advances pos_ by one only when the current token's type equals @p type.
+     * Does nothing if the types differ.
+     *
+     * @param type  The token type to match.
+     *
+     * @return true if a token was consumed (types matched); false otherwise.
+     */
+    bool try_consume(TokenType type);
+
+    /**
+     * @brief Consumes an IDENTIFIER token and returns its string value.
+     *
+     * Convenience wrapper that calls consume(TokenType::IDENTIFIER) and
+     * returns the consumed token's value field.
+     *
+     * @return The identifier string as written in the SQL source.
+     *
+     * @throws ParseError if the current token is not TokenType::IDENTIFIER.
+     */
+    std::string consume_identifier();
+
+    /**
+     * @brief Consumes an INTEGER_LITERAL token and returns its value as int64_t.
+     *
+     * Parses the token's value string with std::stoll.  The parser is
+     * responsible for detecting overflow and emitting a ParseError if the
+     * literal exceeds the int64_t range.
+     *
+     * @return The integer literal value as a signed 64-bit integer.
+     *
+     * @throws ParseError if the current token is not TokenType::INTEGER_LITERAL.
+     */
+    int64_t consume_integer_literal();
+
+    /**
+     * @brief Throws a ParseError positioned at the current token.
+     *
+     * Extracts the line and column from peek() and constructs a ParseError
+     * with @p msg as the message.  Declared [[noreturn]] so the compiler
+     * knows this path never returns, enabling better warnings (e.g. for
+     * switch statements with a throw_error default case).
+     *
+     * @param msg  Human-readable description of what was expected.
+     *
+     * @throws ParseError always.
+     */
+    [[noreturn]] void throw_error(const std::string& msg) const;
+
+    // -----------------------------------------------------------------------
+    // Top-level statement parsers
+    // -----------------------------------------------------------------------
+
+    /**
+     * @brief Parses a SELECT statement starting after the SELECT keyword.
+     *
+     * Handles the DISTINCT modifier, the projection list (star or column
+     * names), FROM clause, optional WHERE clause, optional ORDER BY clause,
+     * and optional LIMIT / OFFSET clause.
+     *
+     * @return Heap-allocated SelectStatement node.
+     *
+     * @throws ParseError on any syntax violation.
+     */
+    std::unique_ptr<SelectStatement> parse_select();
+
+    /**
+     * @brief Parses an INSERT statement starting after the INSERT keyword.
+     *
+     * Consumes INTO, the table name, an optional parenthesised column list,
+     * the VALUES keyword, and the parenthesised expression list.
+     *
+     * @return Heap-allocated InsertStatement node.
+     *
+     * @throws ParseError on any syntax violation.
+     */
+    std::unique_ptr<InsertStatement> parse_insert();
+
+    /**
+     * @brief Parses an UPDATE statement starting after the UPDATE keyword.
+     *
+     * Consumes the table name, SET keyword, one or more comma-separated
+     * assignments, and an optional WHERE clause.
+     *
+     * @return Heap-allocated UpdateStatement node.
+     *
+     * @throws ParseError on any syntax violation.
+     */
+    std::unique_ptr<UpdateStatement> parse_update();
+
+    /**
+     * @brief Parses a DELETE statement starting after the DELETE keyword.
+     *
+     * Consumes the FROM keyword, the table name, and an optional WHERE clause.
+     *
+     * @return Heap-allocated DeleteStatement node.
+     *
+     * @throws ParseError on any syntax violation.
+     */
+    std::unique_ptr<DeleteStatement> parse_delete();
+
+    /**
+     * @brief Parses a CREATE statement, dispatching on the next keyword.
+     *
+     * Consumes the keyword after CREATE to determine whether to call
+     * parse_create_table() (TABLE keyword) or parse_create_index()
+     * (INDEX keyword).  Throws ParseError for any other keyword.
+     *
+     * @return Heap-allocated CreateTableStatement or CreateIndexStatement node.
+     *
+     * @throws ParseError if the keyword after CREATE is neither TABLE nor INDEX.
+     */
+    std::unique_ptr<Stmt> parse_create();
+
+    /**
+     * @brief Parses a CREATE TABLE statement starting after "CREATE TABLE".
+     *
+     * Consumes the table name and a parenthesised, comma-separated list of
+     * column definitions.  Each definition is parsed by parse_column_def().
+     *
+     * @return Heap-allocated CreateTableStatement node.
+     *
+     * @throws ParseError on any syntax violation.
+     */
+    std::unique_ptr<CreateTableStatement> parse_create_table();
+
+    /**
+     * @brief Parses a CREATE INDEX statement starting after "CREATE INDEX".
+     *
+     * Consumes the index name, ON keyword, table name, and the
+     * parenthesised single column name.
+     *
+     * @return Heap-allocated CreateIndexStatement node.
+     *
+     * @throws ParseError on any syntax violation.
+     */
+    std::unique_ptr<CreateIndexStatement> parse_create_index();
+
+    /**
+     * @brief Parses a DROP TABLE statement starting after the DROP keyword.
+     *
+     * Consumes the TABLE keyword and the table name.
+     *
+     * @return Heap-allocated DropTableStatement node.
+     *
+     * @throws ParseError on any syntax violation.
+     */
+    std::unique_ptr<DropTableStatement> parse_drop();
+
+    // -----------------------------------------------------------------------
+    // Clause and definition parsers
+    // -----------------------------------------------------------------------
+
+    /**
+     * @brief Parses a comma-separated list of column name identifiers.
+     *
+     * Expects the current token to be an IDENTIFIER.  Continues consuming
+     * COMMA + IDENTIFIER pairs until no COMMA follows.  Used for the
+     * optional column list in INSERT and for the SELECT projection list.
+     *
+     * @return Vector of column name strings in order of appearance.
+     *
+     * @throws ParseError if any expected IDENTIFIER is missing.
+     */
+    std::vector<std::string> parse_column_name_list();
+
+    /**
+     * @brief Parses a single column definition for CREATE TABLE.
+     *
+     * Parses: IDENTIFIER type_kw ['(' integer ')'] [NOT NULL] [PRIMARY KEY]
+     *
+     * Sets ColumnDef::nullable to false if NOT NULL is present (default true),
+     * and sets ColumnDef::primary_key to true if PRIMARY KEY is present
+     * (default false).
+     *
+     * @return Populated ColumnDef struct.
+     *
+     * @throws ParseError if the column name or type keyword is missing or
+     *         if VARCHAR is not followed by a parenthesised length.
+     */
+    ColumnDef parse_column_def();
+
+    /**
+     * @brief Parses a SQL type keyword and maps it to a TypeId.
+     *
+     * Consumes one of the type keyword tokens (INT_KW, INTEGER_KW, BIGINT_KW,
+     * FLOAT_KW, DOUBLE_KW, VARCHAR_KW, BOOLEAN_KW, BOOL_KW, TIMESTAMP_KW)
+     * and returns the corresponding TypeId enumerator.
+     *
+     * | Token        | TypeId            |
+     * |--------------|-------------------|
+     * | INT_KW       | TypeId::INTEGER   |
+     * | INTEGER_KW   | TypeId::INTEGER   |
+     * | BIGINT_KW    | TypeId::BIGINT    |
+     * | FLOAT_KW     | TypeId::FLOAT     |
+     * | DOUBLE_KW    | TypeId::DOUBLE    |
+     * | VARCHAR_KW   | TypeId::VARCHAR   |
+     * | BOOLEAN_KW   | TypeId::BOOLEAN   |
+     * | BOOL_KW      | TypeId::BOOLEAN   |
+     * | TIMESTAMP_KW | TypeId::TIMESTAMP |
+     *
+     * @return The TypeId corresponding to the consumed keyword.
+     *
+     * @throws ParseError if the current token is not a recognised type keyword.
+     */
+    TypeId parse_type_id();
+
+    /**
+     * @brief Parses a single SET assignment: IDENTIFIER '=' expr.
+     *
+     * Used by parse_update() to consume each comma-separated assignment
+     * in the SET clause.
+     *
+     * @return Populated Assignment struct (move-only due to unique_ptr<Expr>).
+     *
+     * @throws ParseError if the IDENTIFIER or '=' is missing, or if the
+     *         value expression is syntactically invalid.
+     */
+    Assignment parse_assignment();
+
+    /**
+     * @brief Parses a comma-separated ORDER BY column list.
+     *
+     * Each element is: IDENTIFIER [ASC | DESC]
+     * The direction defaults to ascending (true) if omitted.
+     *
+     * @return Vector of OrderByClause structs in order of appearance.
+     *
+     * @throws ParseError if an expected column name identifier is missing.
+     */
+    std::vector<OrderByClause> parse_order_by_list();
+
+    // -----------------------------------------------------------------------
+    // Expression parsers (recursive descent, Pratt-style precedence)
+    // -----------------------------------------------------------------------
+
+    /**
+     * @brief Entry point for expression parsing; delegates to parse_or_expr().
+     *
+     * All callers that need to parse an expression (WHERE clause, SET value,
+     * VALUES element) call this method, which handles the lowest-precedence
+     * operator level (OR) and recurses upward through the grammar.
+     *
+     * @return Heap-allocated Expr node representing the full expression.
+     *
+     * @throws ParseError if no valid expression can be parsed at the current
+     *         position.
+     */
+    std::unique_ptr<Expr> parse_expr();
+
+    /**
+     * @brief Parses an OR expression: and_expr (OR and_expr)*.
+     *
+     * OR has the lowest precedence of any operator in the MiniDB grammar.
+     * Produces a left-associative chain of BinaryExpr(BinaryOp::Or) nodes
+     * when multiple OR operators are present.
+     *
+     * @return Heap-allocated Expr node (BinaryExpr or whatever parse_and_expr returns).
+     *
+     * @throws ParseError if parse_and_expr() fails.
+     */
+    std::unique_ptr<Expr> parse_or_expr();
+
+    /**
+     * @brief Parses an AND expression: not_expr (AND not_expr)*.
+     *
+     * AND has higher precedence than OR.  Produces a left-associative chain
+     * of BinaryExpr(BinaryOp::And) nodes when multiple AND operators appear.
+     *
+     * @return Heap-allocated Expr node.
+     *
+     * @throws ParseError if parse_not_expr() fails.
+     */
+    std::unique_ptr<Expr> parse_and_expr();
+
+    /**
+     * @brief Parses a NOT expression: NOT not_expr | comparison.
+     *
+     * NOT has higher precedence than AND.  When NOT is present, wraps the
+     * following not_expr in a UnaryExpr(UnaryOp::Not).  Multiple successive
+     * NOT keywords are handled by recursion (right-associative).
+     *
+     * @return Heap-allocated Expr node.
+     *
+     * @throws ParseError if parse_comparison() fails.
+     */
+    std::unique_ptr<Expr> parse_not_expr();
+
+    /**
+     * @brief Parses a comparison: term [op term].
+     *
+     * Comparison operators (=, <>, !=, <, >, <=, >=) have higher precedence
+     * than NOT.  At most one comparison operator is consumed; chained
+     * comparisons (a < b < c) must use explicit AND.
+     *
+     * @return Heap-allocated Expr node (BinaryExpr if an operator is present,
+     *         otherwise whatever parse_term() returns).
+     *
+     * @throws ParseError if parse_term() fails.
+     */
+    std::unique_ptr<Expr> parse_comparison();
+
+    /**
+     * @brief Parses a primary (leaf) expression: literals, column refs, or
+     *        a parenthesised sub-expression.
+     *
+     * Handles:
+     * - '(' expr ')' — grouped sub-expression
+     * - integer_literal, float_literal, string_literal
+     * - TRUE_KW, FALSE_KW — boolean literals
+     * - NULL_KW — SQL NULL literal
+     * - '-' integer_literal / '-' float_literal — unary minus (negative literal)
+     * - IDENTIFIER ['.' IDENTIFIER] — column reference with optional table prefix
+     *
+     * WHY fold unary minus into LiteralExpr here rather than using UnaryExpr:
+     * the executor only needs to evaluate the value, not reconstruct the sign.
+     * Storing a negative Value directly avoids an extra allocation and an
+     * extra dispatch step at execution time.
+     *
+     * @return Heap-allocated Expr node.
+     *
+     * @throws ParseError if none of the above patterns match the current token.
+     */
+    std::unique_ptr<Expr> parse_term();
+};
+
+}  // namespace minidb
