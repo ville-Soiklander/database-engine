@@ -393,4 +393,14 @@ std::vector<IndexInfo*> Catalog::get_table_indexes(const std::string& table_name
     return result;
 }
 
+/** @brief Returns the names of every table currently in this Catalog. See catalog.hpp::Catalog::get_table_names for the full contract. */
+std::vector<std::string> Catalog::get_table_names() const {
+    std::vector<std::string> result;
+    result.reserve(tables_.size());
+    for (const auto& [name, info] : tables_) {
+        result.push_back(name);
+    }
+    return result;
+}
+
 }  // namespace minidb

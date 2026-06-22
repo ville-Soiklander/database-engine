@@ -659,6 +659,18 @@ public:
     std::vector<IndexInfo*> get_table_indexes(const std::string& table_name) const;
 
     /**
+     * @brief Returns the names of every table currently in this Catalog.
+     *
+     * Added for the REPL/CLI's `.tables` meta-command (Module 11), which
+     * needs to list every table without already knowing their names.
+     *
+     * @return Every key of `tables_`. Empty if no table has been created
+     *         yet. The relative order is unspecified (iteration order of
+     *         an `unordered_map`).
+     */
+    std::vector<std::string> get_table_names() const;
+
+    /**
      * @brief Looks up an index by object identifier.
      *
      * @param oid The index's `index_oid_t`, as assigned by `create_index`

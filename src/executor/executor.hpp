@@ -1,6 +1,9 @@
 #pragma once
 #include "buffer/buffer_pool_manager.hpp"
 #include "catalog/catalog.hpp"
+#include "concurrency/lock_manager.hpp"
+#include "concurrency/log_manager.hpp"
+#include "concurrency/transaction.hpp"
 #include "storage/tuple.hpp"
 
 namespace minidb {
@@ -12,12 +15,27 @@ namespace minidb {
  * needs a single ExecutorContext* parameter instead of separately
  * threading a Catalog* and a BufferPoolManager* through the whole
  * executor tree.
+ *
+ * WHY txn/lock_manager/log_manager are optional (default nullptr): every
+ * executor that locks or logs checks `ctx_->txn != nullptr` first, so an
+ * ExecutorContext built the way every pre-existing test in this project
+ * builds one - setting only catalog and bpm - continues to run exactly as
+ * it did before this round's Module 9/10 integration: no locking, no
+ * logging. Only ExecutorEngine, when constructed with a
+ * TransactionManager*, populates these three fields (once per statement,
+ * via begin()) - see executor_engine.hpp.
  */
 struct ExecutorContext {
     /** Used to resolve table/index names to TableInfo/IndexInfo. Not owned. */
     Catalog* catalog;
     /** Used to construct TableHeap instances and fetch/unpin pages. Not owned. */
     BufferPoolManager* bpm;
+    /** The transaction the current statement runs under, or nullptr if no transaction support is wired up. Not owned. */
+    Transaction* txn = nullptr;
+    /** Used to acquire/release row locks when txn is non-null. Not owned. */
+    LockManager* lock_manager = nullptr;
+    /** Used to append WAL records when txn is non-null. Not owned. */
+    LogManager* log_manager = nullptr;
 };
 
 /**

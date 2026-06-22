@@ -211,40 +211,12 @@ target_link_libraries(optimizer_test PRIVATE minidb_planner GTest::gtest_main)
 gtest_discover_tests(planner_test)
 gtest_discover_tests(optimizer_test)
 
-# --- Vaihe 4 / Moduuli 9: Executor (Volcano Model) ---
-add_library(minidb_executor
-    src/executor/expr_evaluator.cpp
-    src/executor/seq_scan_executor.cpp
-    src/executor/index_scan_executor.cpp
-    src/executor/filter_executor.cpp
-    src/executor/projection_executor.cpp
-    src/executor/sort_executor.cpp
-    src/executor/limit_executor.cpp
-    src/executor/insert_executor.cpp
-    src/executor/update_executor.cpp
-    src/executor/delete_executor.cpp
-    src/executor/create_table_executor.cpp
-    src/executor/create_index_executor.cpp
-    src/executor/drop_table_executor.cpp
-    src/executor/executor_engine.cpp
-)
-target_include_directories(minidb_executor PUBLIC src)
-target_link_libraries(minidb_executor PUBLIC minidb_planner minidb_table)
-
-add_executable(query_executor_test
-    tests/executor/expr_evaluator_and_query_executor_test.cpp
-)
-target_link_libraries(query_executor_test PRIVATE minidb_executor GTest::gtest_main)
-
-add_executable(dml_ddl_executor_test
-    tests/executor/dml_ddl_executor_and_engine_test.cpp
-)
-target_link_libraries(dml_ddl_executor_test PRIVATE minidb_executor GTest::gtest_main)
-
-gtest_discover_tests(query_executor_test)
-gtest_discover_tests(dml_ddl_executor_test)
-
 # --- Vaihe 4 / Moduuli 10: Transaction Manager & WAL ---
+# WHY this block now sits BEFORE Module 9's: minidb_executor (below) needs to
+# link minidb_concurrency so ExecutorContext can carry a live Transaction/
+# LockManager/LogManager (Module 9-10 integration), and CMake resolves
+# target_link_libraries() against targets that must already exist earlier in
+# this same file's top-to-bottom script order.
 find_package(Threads REQUIRED)
 
 add_library(minidb_concurrency
@@ -269,3 +241,65 @@ target_link_libraries(lock_manager_transaction_manager_test PRIVATE minidb_concu
 
 gtest_discover_tests(log_manager_transaction_test)
 gtest_discover_tests(lock_manager_transaction_manager_test)
+
+# --- Vaihe 4 / Moduuli 9: Executor (Volcano Model) ---
+# Links minidb_concurrency (in addition to minidb_planner + minidb_table) so
+# that ExecutorContext (executor.hpp) can carry an optional Transaction*/
+# LockManager*/LogManager* for this round's Executor-TransactionManager
+# integration - see executor.hpp's WHY comment on ExecutorContext.
+add_library(minidb_executor
+    src/executor/expr_evaluator.cpp
+    src/executor/seq_scan_executor.cpp
+    src/executor/index_scan_executor.cpp
+    src/executor/filter_executor.cpp
+    src/executor/projection_executor.cpp
+    src/executor/sort_executor.cpp
+    src/executor/limit_executor.cpp
+    src/executor/insert_executor.cpp
+    src/executor/update_executor.cpp
+    src/executor/delete_executor.cpp
+    src/executor/create_table_executor.cpp
+    src/executor/create_index_executor.cpp
+    src/executor/drop_table_executor.cpp
+    src/executor/executor_engine.cpp
+)
+target_include_directories(minidb_executor PUBLIC src)
+target_link_libraries(minidb_executor PUBLIC minidb_planner minidb_table minidb_concurrency)
+
+add_executable(query_executor_test
+    tests/executor/expr_evaluator_and_query_executor_test.cpp
+)
+target_link_libraries(query_executor_test PRIVATE minidb_executor GTest::gtest_main)
+
+add_executable(dml_ddl_executor_test
+    tests/executor/dml_ddl_executor_and_engine_test.cpp
+)
+target_link_libraries(dml_ddl_executor_test PRIVATE minidb_executor GTest::gtest_main)
+
+gtest_discover_tests(query_executor_test)
+gtest_discover_tests(dml_ddl_executor_test)
+
+# --- Executor <-> TransactionManager integration tests (Module 9-10) ---
+add_executable(executor_transaction_integration_test
+    tests/concurrency/executor_transaction_integration_test.cpp
+)
+target_link_libraries(executor_transaction_integration_test PRIVATE minidb_executor GTest::gtest_main Threads::Threads)
+
+gtest_discover_tests(executor_transaction_integration_test)
+
+# --- Vaihe 6 / Moduuli 11: REPL / CLI ---
+add_library(minidb_shell
+    src/shell/repl.cpp
+)
+target_include_directories(minidb_shell PUBLIC src)
+target_link_libraries(minidb_shell PUBLIC minidb_executor minidb_concurrency)
+
+add_executable(minidb src/main.cpp)
+target_link_libraries(minidb PRIVATE minidb_shell)
+
+add_executable(repl_logic_test
+    tests/shell/repl_logic_test.cpp
+)
+target_link_libraries(repl_logic_test PRIVATE minidb_shell GTest::gtest_main)
+
+gtest_discover_tests(repl_logic_test)

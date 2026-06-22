@@ -65,6 +65,31 @@ public:
     TransactionManager(LogManager* log_manager, LockManager* lock_manager);
 
     /**
+     * @brief Returns the LogManager this TransactionManager appends to.
+     *
+     * Added so that a caller holding only a TransactionManager* (e.g.
+     * ExecutorEngine, see executor_engine.cpp's run()) can still reach the
+     * same LogManager every Transaction's WAL records must be appended to,
+     * without needing its own separately-passed-in LogManager* that could
+     * accidentally point at a different instance.
+     *
+     * @return The non-owning LogManager* passed to the constructor.
+     */
+    LogManager* get_log_manager() const;
+
+    /**
+     * @brief Returns the LockManager this TransactionManager releases locks through.
+     *
+     * Same rationale as get_log_manager(): lets ExecutorEngine wire up
+     * ExecutorContext::lock_manager from the one TransactionManager* it is
+     * already given, guaranteeing it is the same LockManager instance that
+     * commit()/abort() will later release locks through.
+     *
+     * @return The non-owning LockManager* passed to the constructor.
+     */
+    LockManager* get_lock_manager() const;
+
+    /**
      * @brief Starts a new transaction.
      *
      * Assigns a fresh txn_id, creates a Transaction in TxnState::Growing,

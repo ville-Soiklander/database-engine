@@ -22,7 +22,17 @@ void SeqScanExecutor::init() {
 bool SeqScanExecutor::next(Tuple* tuple) {
     while (iter_.has_value() && !iter_->is_end()) {
         Tuple candidate = **iter_;
+        RID rid = iter_->get_rid();
         ++(*iter_);
+
+        // WHY: under strict 2PL every row this statement reads must be locked
+        // for the duration of the surrounding transaction, regardless of
+        // whether the predicate below ends up rejecting it - see
+        // TransactionManager::commit()'s release-all-at-once policy in
+        // concurrency/transaction_manager.hpp.
+        if (ctx_->txn != nullptr) {
+            ctx_->lock_manager->lock_shared(ctx_->txn, rid);
+        }
 
         if (plan_->predicate == nullptr) {
             *tuple = candidate;

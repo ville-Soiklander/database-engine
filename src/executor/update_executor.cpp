@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "concurrency/log_record.hpp"
+#include "concurrency/transaction.hpp"
 #include "executor/execution_error.hpp"
 #include "executor/expr_evaluator.hpp"
 #include "storage/table_heap.hpp"
@@ -78,6 +80,17 @@ bool UpdateExecutor::next(Tuple* /*tuple*/) {
             }
         }
 
+        // WHY locked here (after the WHERE match, before any mutation):
+        // rows that don't match are never locked at all by this executor -
+        // SeqScan/IndexScan are responsible for shared-locking rows they
+        // merely read; this executor only needs an exclusive lock on rows
+        // it is actually about to overwrite.
+        if (ctx_->txn != nullptr) {
+            ctx_->lock_manager->lock_exclusive(ctx_->txn, rid);
+        }
+
+        Tuple old_tuple_copy = row;
+
         // Start from the row's current values, then apply each assignment
         // on top — this lets assignments reference the row's pre-update
         // values (e.g. SET balance = balance + 1) via the same row context.
@@ -113,6 +126,18 @@ bool UpdateExecutor::next(Tuple* /*tuple*/) {
         // positions are unaffected by this call.
         if (!table_heap.update_tuple(new_tuple, rid)) {
             throw ExecutionError("failed to update row (in-place update requires unchanged row size)");
+        }
+
+        if (ctx_->txn != nullptr) {
+            LogRecord record;
+            record.txn_id = ctx_->txn->get_txn_id();
+            record.type = LogRecordType::Update;
+            record.rid = rid;
+            record.old_tuple = old_tuple_copy;
+            record.new_tuple = new_tuple;
+            ctx_->log_manager->append_log(record);
+
+            ctx_->txn->add_write_record(WriteRecord{rid, LogRecordType::Update, old_tuple_copy, plan_->table_name});
         }
 
         // Refresh every index on this table: remove the old key and insert

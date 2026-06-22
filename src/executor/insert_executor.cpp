@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "concurrency/log_record.hpp"
+#include "concurrency/transaction.hpp"
 #include "executor/execution_error.hpp"
 #include "executor/expr_evaluator.hpp"
 #include "storage/table_heap.hpp"
@@ -134,6 +136,23 @@ bool InsertExecutor::next(Tuple* /*tuple*/) {
     if (!table_heap.insert_tuple(new_tuple, &rid)) {
         throw ExecutionError("failed to insert row into table '" + plan_->table_name +
                               "' (out of buffer pool space, or row too large for one page)");
+    }
+
+    // WHY locked here (right after insert_tuple succeeds): the row did not
+    // exist before this call, so there is nothing to lock beforehand - this
+    // claims the brand-new rid exclusively so no other transaction can read
+    // or write it before this transaction commits.
+    if (ctx_->txn != nullptr) {
+        ctx_->lock_manager->lock_exclusive(ctx_->txn, rid);
+
+        LogRecord record;
+        record.txn_id = ctx_->txn->get_txn_id();
+        record.type = LogRecordType::Insert;
+        record.rid = rid;
+        record.new_tuple = new_tuple;
+        ctx_->log_manager->append_log(record);
+
+        ctx_->txn->add_write_record(WriteRecord{rid, LogRecordType::Insert, Tuple{}, plan_->table_name});
     }
 
     // Maintain every index defined on this table: for each one, resolve its

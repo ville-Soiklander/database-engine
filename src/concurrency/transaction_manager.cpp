@@ -12,6 +12,14 @@ namespace minidb {
 TransactionManager::TransactionManager(LogManager* log_manager, LockManager* lock_manager)
     : log_manager_(log_manager), lock_manager_(lock_manager) {}
 
+LogManager* TransactionManager::get_log_manager() const {
+    return log_manager_;
+}
+
+LockManager* TransactionManager::get_lock_manager() const {
+    return lock_manager_;
+}
+
 Transaction* TransactionManager::begin() {
     std::lock_guard<std::mutex> lock(latch_);
 

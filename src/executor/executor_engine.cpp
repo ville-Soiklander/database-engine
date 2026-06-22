@@ -20,8 +20,8 @@
 
 namespace minidb {
 
-ExecutorEngine::ExecutorEngine(Catalog* catalog, BufferPoolManager* bpm)
-    : ctx_{catalog, bpm} {}
+ExecutorEngine::ExecutorEngine(Catalog* catalog, BufferPoolManager* bpm, TransactionManager* txn_manager)
+    : ctx_{catalog, bpm}, txn_manager_(txn_manager) {}
 
 std::unique_ptr<Executor> ExecutorEngine::create_executor(const PlanNode* plan) {
     switch (plan->type()) {
@@ -62,27 +62,76 @@ std::unique_ptr<Executor> ExecutorEngine::create_executor(const PlanNode* plan) 
     throw ExecutionError("internal error: unknown PlanNodeType");
 }
 
-std::vector<Tuple> ExecutorEngine::execute(const std::string& sql) {
+std::pair<std::vector<Tuple>, Schema> ExecutorEngine::run(const std::string& sql) {
     Tokenizer tokenizer;
     std::vector<Token> tokens = tokenizer.tokenize(sql);
     Parser parser;
     std::unique_ptr<Stmt> stmt = parser.parse(tokens);
     if (stmt == nullptr) {
-        return {};
+        return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
     }
     Planner planner(ctx_.catalog);
     std::unique_ptr<PlanNode> plan = planner.plan(*stmt);
     Optimizer optimizer(ctx_.catalog);
     plan = optimizer.optimize(std::move(plan));
+    Schema result_schema = plan->output_schema;
 
-    std::unique_ptr<Executor> exec = create_executor(plan.get());
-    exec->init();
-    std::vector<Tuple> results;
-    Tuple t;
-    while (exec->next(&t)) {
-        results.push_back(t);
+    // WHY the transaction wraps only executor construction/iteration (not
+    // tokenizing/parsing/planning above): a malformed statement should
+    // never even reach begin() - there is nothing to commit or abort for
+    // a statement that was rejected before producing a plan.
+    Transaction* txn = nullptr;
+    if (txn_manager_ != nullptr) {
+        txn = txn_manager_->begin();
+        ctx_.txn = txn;
+        // WHY pulled from txn_manager_ rather than stored separately on
+        // this class: guarantees every executor locks/logs through the
+        // exact same LockManager/LogManager instance that
+        // txn_manager_->commit()/abort() will later release locks through
+        // and flush - there is no way for these to drift out of sync with
+        // a second, independently-passed-in pointer.
+        ctx_.lock_manager = txn_manager_->get_lock_manager();
+        ctx_.log_manager = txn_manager_->get_log_manager();
     }
-    return results;
+
+    std::vector<Tuple> results;
+    try {
+        std::unique_ptr<Executor> exec = create_executor(plan.get());
+        exec->init();
+        Tuple t;
+        while (exec->next(&t)) {
+            results.push_back(t);
+        }
+    } catch (...) {
+        // See TransactionManager::abort()'s own documented limitation:
+        // this releases txn's locks and logs an Abort record, but does
+        // NOT undo any row mutations already performed by this statement
+        // before it threw - real undo-on-abort needs a future
+        // RecoveryManager-style replay of txn's write set.
+        if (txn != nullptr) {
+            txn_manager_->abort(txn);
+            ctx_.txn = nullptr;
+            ctx_.lock_manager = nullptr;
+            ctx_.log_manager = nullptr;
+        }
+        throw;
+    }
+
+    if (txn != nullptr) {
+        txn_manager_->commit(txn);
+        ctx_.txn = nullptr;
+        ctx_.lock_manager = nullptr;
+        ctx_.log_manager = nullptr;
+    }
+    return {std::move(results), std::move(result_schema)};
+}
+
+std::vector<Tuple> ExecutorEngine::execute(const std::string& sql) {
+    return run(sql).first;
+}
+
+std::pair<std::vector<Tuple>, Schema> ExecutorEngine::execute_with_schema(const std::string& sql) {
+    return run(sql);
 }
 
 }  // namespace minidb

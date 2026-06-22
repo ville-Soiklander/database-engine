@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "concurrency/log_record.hpp"
+#include "concurrency/transaction.hpp"
 #include "executor/execution_error.hpp"
 #include "executor/expr_evaluator.hpp"
 #include "storage/table_heap.hpp"
@@ -84,8 +86,29 @@ bool DeleteExecutor::next(Tuple* /*tuple*/) {
         for (uint32_t i = 0; i < schema.get_column_count(); ++i) {
             old_values.push_back(row.get_value(&schema, i));
         }
+        Tuple old_tuple_copy = row;
+
+        // WHY locked here (after the WHERE match, before any mutation):
+        // rows that don't match are never locked at all by this executor -
+        // SeqScan/IndexScan are responsible for shared-locking rows they
+        // merely read; this executor only needs an exclusive lock on rows
+        // it is actually about to delete.
+        if (ctx_->txn != nullptr) {
+            ctx_->lock_manager->lock_exclusive(ctx_->txn, rid);
+        }
 
         table_heap.mark_delete(rid);
+
+        if (ctx_->txn != nullptr) {
+            LogRecord record;
+            record.txn_id = ctx_->txn->get_txn_id();
+            record.type = LogRecordType::Delete;
+            record.rid = rid;
+            record.old_tuple = old_tuple_copy;
+            ctx_->log_manager->append_log(record);
+
+            ctx_->txn->add_write_record(WriteRecord{rid, LogRecordType::Delete, old_tuple_copy, plan_->table_name});
+        }
 
         // Remove this row's entry from every index defined on the table.
         for (IndexInfo* idx : indexes) {
