@@ -354,6 +354,21 @@ public:
      */
     size_t get_pool_size() const;
 
+    /**
+     * @brief Returns the total number of pages in the underlying database file.
+     *
+     * Forwards to `disk_manager_->get_num_pages()`. Added so that a Catalog
+     * can tell, at construction time, whether it is opening a brand-new
+     * database file (only the meta page exists, `get_num_pages() == 1`) or
+     * an existing one with a system catalog page already on disk - see
+     * `Catalog`'s constructor docs for how this drives its load-vs-
+     * initialize decision.
+     *
+     * @return The total number of pages in the database file (at least 1,
+     *         since the meta page always exists).
+     */
+    page_id_t get_num_pages() const;
+
 private:
     /**
      * @brief Size of the buffer pool (number of frames) - constant for

@@ -1,5 +1,6 @@
 #include "catalog/catalog.hpp"
 
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -20,6 +21,134 @@
  */
 
 namespace minidb {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// On-disk table-metadata serialization helpers (anonymous namespace: these
+// are implementation details private to this translation unit, shared
+// between persist_catalog() and load_catalog() so the byte layout is defined
+// in exactly one place and cannot drift between the write side and the read
+// side).
+//
+// Byte layout of one serialized table entry (see catalog.hpp's "Table
+// metadata persistence" docs for the page-level chaining this is packed
+// into):
+//
+//   oid             (uint32_t)
+//   first_page_id   (int32_t / page_id_t)
+//   name_len        (uint32_t) + name_len raw chars (no null terminator)
+//   column_count    (uint32_t)
+//   column_count * {
+//     col_name_len  (uint32_t) + col_name_len raw chars
+//     type          (uint8_t)  - raw TypeId enum value
+//     length        (uint32_t) - Column::length (0 for non-VARCHAR)
+//     nullable      (uint8_t)  - 0 or 1
+//     primary_key   (uint8_t)  - 0 or 1
+//   }
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief Appends a length-prefixed string to a byte buffer.
+ *
+ * WHY length-prefixed rather than null-terminated: table/column names are
+ * arbitrary user-supplied strings and must round-trip exactly, including any
+ * embedded byte values - a length prefix avoids ever having to worry about
+ * an embedded '\0' truncating the stored name.
+ *
+ * @param buf The buffer to append to. Grown via repeated `push_back`.
+ * @param str The string to serialize.
+ */
+void append_string(std::vector<char>& buf, const std::string& str) {
+    const uint32_t len = static_cast<uint32_t>(str.size());
+    const char* len_bytes = reinterpret_cast<const char*>(&len);
+    buf.insert(buf.end(), len_bytes, len_bytes + sizeof(uint32_t));
+    buf.insert(buf.end(), str.data(), str.data() + str.size());
+}
+
+/**
+ * @brief Appends one serialized `Column` to a byte buffer.
+ *
+ * Layout: see the file-level comment above. `type` is written as its raw
+ * `uint8_t` underlying value (TypeId is `enum class TypeId : uint8_t`).
+ *
+ * @param buf The buffer to append to.
+ * @param column The column to serialize.
+ */
+void append_column(std::vector<char>& buf, const Column& column) {
+    append_string(buf, column.name);
+
+    const uint8_t type_byte = static_cast<uint8_t>(column.type);
+    buf.push_back(static_cast<char>(type_byte));
+
+    const uint32_t length = column.length;
+    const char* length_bytes = reinterpret_cast<const char*>(&length);
+    buf.insert(buf.end(), length_bytes, length_bytes + sizeof(uint32_t));
+
+    buf.push_back(static_cast<char>(column.nullable ? 1 : 0));
+    buf.push_back(static_cast<char>(column.primary_key ? 1 : 0));
+}
+
+/**
+ * @brief Serializes one complete table entry (oid, first_page_id, name,
+ *        schema) into a standalone byte blob.
+ *
+ * Returning a self-contained `std::vector<char>` per table (rather than
+ * appending directly into one shared flat buffer) is what lets
+ * `persist_catalog()` pack whole entries onto successive pages without ever
+ * having to split a table's entry mid-way through by raw byte position -
+ * each blob's size is known up front via `.size()`.
+ *
+ * @param info The table to serialize.
+ * @return The table's serialized bytes, in the format documented above.
+ */
+std::vector<char> serialize_table_entry(const TableInfo& info) {
+    std::vector<char> entry;
+
+    const uint32_t oid = info.oid;
+    const char* oid_bytes = reinterpret_cast<const char*>(&oid);
+    entry.insert(entry.end(), oid_bytes, oid_bytes + sizeof(uint32_t));
+
+    const int32_t first_page_id = info.first_page_id;
+    const char* fpid_bytes = reinterpret_cast<const char*>(&first_page_id);
+    entry.insert(entry.end(), fpid_bytes, fpid_bytes + sizeof(int32_t));
+
+    append_string(entry, info.name);
+
+    const uint32_t column_count = info.schema.get_column_count();
+    const char* count_bytes = reinterpret_cast<const char*>(&column_count);
+    entry.insert(entry.end(), count_bytes, count_bytes + sizeof(uint32_t));
+
+    for (uint32_t i = 0; i < column_count; ++i) {
+        append_column(entry, info.schema.get_column(i));
+    }
+
+    return entry;
+}
+
+/**
+ * @brief Reads a length-prefixed string out of a page's raw bytes.
+ *
+ * Mirror image of `append_string()`. Advances `offset` past the bytes it
+ * consumed (the length prefix plus the string's own bytes), so callers can
+ * chain multiple `read_string`/field reads in sequence.
+ *
+ * @param data Pointer to the page's raw byte buffer (`Page::data`).
+ * @param offset In/out byte offset within `data` to read from; advanced past
+ *        the consumed bytes on return.
+ * @return The deserialized string.
+ */
+std::string read_string(const char* data, uint32_t* offset) {
+    uint32_t len = 0;
+    std::memcpy(&len, data + *offset, sizeof(uint32_t));
+    *offset += sizeof(uint32_t);
+
+    std::string result(data + *offset, len);
+    *offset += len;
+    return result;
+}
+
+}  // namespace
 
 Column::Column(std::string name, TypeId type, bool nullable, bool primary_key)
     : name(std::move(name)), type(type), length(0), nullable(nullable), primary_key(primary_key) {
@@ -150,7 +279,19 @@ const Column& Schema::get_column(uint32_t col_idx) const {
     return columns.at(col_idx);
 }
 
-Catalog::Catalog(BufferPoolManager* bpm) : tables_(), table_oids_(), next_table_oid_(0), bpm_(bpm) {}
+Catalog::Catalog(BufferPoolManager* bpm) : tables_(), table_oids_(), next_table_oid_(0), bpm_(bpm) {
+    // WHY <= 1 means "brand-new file": page 0 is always the DiskManager meta
+    // page. If that is the only page that exists yet, this constructor call
+    // is the very first thing to allocate a page on this BufferPoolManager -
+    // see the class-level "Table metadata persistence" docs for the
+    // invariant this relies on (Catalog must be constructed, and therefore
+    // must initialize page 1, before any table/index is created).
+    if (bpm_->get_num_pages() <= 1) {
+        initialize_empty_catalog();
+    } else {
+        load_catalog();
+    }
+}
 
 TableInfo* Catalog::create_table(const std::string& name, const Schema& schema) {
     // Failure mode 1: an empty name could never be referenced by a future
@@ -220,6 +361,13 @@ TableInfo* Catalog::create_table(const std::string& name, const Schema& schema) 
     // TablePage header to be durable, as documented on create_table.
     bpm_->unpin_page(first_page_id, /*is_dirty=*/true);
 
+    // Persist the new table-set to the on-disk system catalog (page 1+) so
+    // that a future process restart (and RecoveryManager::recover(), which
+    // depends on the Catalog already knowing about this table) sees it. Only
+    // reached on the success path - none of the failure modes above change
+    // tables_, so none of them should rewrite the on-disk catalog.
+    persist_catalog();
+
     return result;
 }
 
@@ -256,6 +404,11 @@ void Catalog::drop_table(const std::string& name) {
 
     table_oids_.erase(oid);
     tables_.erase(it);
+
+    // Rewrite the on-disk system catalog now that tables_ no longer contains
+    // this table - only reached when a table actually existed and was
+    // removed (the early return above handles the no-op case).
+    persist_catalog();
 }
 
 /** @brief Creates a new B+Tree index. See catalog.hpp::Catalog::create_index for the full contract. */
@@ -401,6 +554,280 @@ std::vector<std::string> Catalog::get_table_names() const {
         result.push_back(name);
     }
     return result;
+}
+
+/**
+ * @brief Loads every table's metadata from the on-disk system catalog. See
+ *        catalog.hpp::Catalog::load_catalog for the full contract.
+ */
+void Catalog::load_catalog() {
+    // Tracks the highest oid seen across every loaded table, so that
+    // next_table_oid_ can be set to one past it after the full load - this
+    // guarantees the next create_table() call assigns a fresh oid that was
+    // never used by any table that existed before this restart.
+    bool any_table_loaded = false;
+    table_oid_t max_oid = 0;
+
+    page_id_t page_id = kCatalogPageId;
+
+    while (true) {
+        Page* page = bpm_->fetch_page(page_id);
+        const char* data = page->data;
+        uint32_t offset = 0;
+
+        int32_t next_page_id = 0;
+        std::memcpy(&next_page_id, data + offset, sizeof(int32_t));
+        offset += sizeof(int32_t);
+
+        uint32_t table_count_on_this_page = 0;
+        std::memcpy(&table_count_on_this_page, data + offset, sizeof(uint32_t));
+        offset += sizeof(uint32_t);
+
+        for (uint32_t i = 0; i < table_count_on_this_page; ++i) {
+            uint32_t oid = 0;
+            std::memcpy(&oid, data + offset, sizeof(uint32_t));
+            offset += sizeof(uint32_t);
+
+            int32_t first_page_id = 0;
+            std::memcpy(&first_page_id, data + offset, sizeof(int32_t));
+            offset += sizeof(int32_t);
+
+            const std::string name = read_string(data, &offset);
+
+            uint32_t column_count = 0;
+            std::memcpy(&column_count, data + offset, sizeof(uint32_t));
+            offset += sizeof(uint32_t);
+
+            std::vector<Column> columns;
+            columns.reserve(column_count);
+            for (uint32_t c = 0; c < column_count; ++c) {
+                const std::string col_name = read_string(data, &offset);
+
+                uint8_t type_byte = 0;
+                std::memcpy(&type_byte, data + offset, sizeof(uint8_t));
+                offset += sizeof(uint8_t);
+                const TypeId type = static_cast<TypeId>(type_byte);
+
+                uint32_t length = 0;
+                std::memcpy(&length, data + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+
+                uint8_t nullable_byte = 0;
+                std::memcpy(&nullable_byte, data + offset, sizeof(uint8_t));
+                offset += sizeof(uint8_t);
+
+                uint8_t primary_key_byte = 0;
+                std::memcpy(&primary_key_byte, data + offset, sizeof(uint8_t));
+                offset += sizeof(uint8_t);
+
+                const bool nullable = (nullable_byte != 0);
+                const bool primary_key = (primary_key_byte != 0);
+
+                // WHY the explicit type-read drives constructor choice
+                // rather than re-deriving it: VARCHAR is the only TypeId
+                // whose Column constructor signature differs (it takes
+                // `length` instead of `type`), so the on-disk `type` byte
+                // must be branched on directly to reconstruct the Column
+                // exactly as it was serialized.
+                if (type == TypeId::VARCHAR) {
+                    columns.emplace_back(col_name, length, nullable, primary_key);
+                } else {
+                    columns.emplace_back(col_name, type, nullable, primary_key);
+                }
+            }
+
+            // TableInfo has no user-declared constructor (an aggregate),
+            // so brace-initialization in declared field order
+            // (name, schema, first_page_id, oid) constructs it directly.
+            auto table_info = std::make_unique<TableInfo>(TableInfo{
+                name, Schema(std::move(columns)), first_page_id, oid});
+            TableInfo* raw = table_info.get();
+
+            tables_[name] = std::move(table_info);
+            table_oids_[oid] = raw;
+
+            if (!any_table_loaded || oid > max_oid) {
+                max_oid = oid;
+                any_table_loaded = true;
+            }
+        }
+
+        // Load never modifies the page - unpin as clean.
+        bpm_->unpin_page(page_id, /*is_dirty=*/false);
+
+        if (next_page_id == INVALID_PAGE_ID) {
+            break;
+        }
+        page_id = next_page_id;
+    }
+
+    // The next table created after a restart must receive an oid that was
+    // never used by any table loaded above - one past the maximum seen, or
+    // 0 if no table was loaded at all (a freshly-emptied or never-populated
+    // catalog).
+    next_table_oid_ = any_table_loaded ? (max_oid + 1) : 0;
+}
+
+/**
+ * @brief Serializes every table in tables_ and rewrites the on-disk system
+ *        catalog. See catalog.hpp::Catalog::persist_catalog for the full
+ *        contract.
+ */
+void Catalog::persist_catalog() {
+    // Step 1: serialize every table into its own self-contained byte blob.
+    // Keeping each table's bytes as a separate vector (rather than one flat
+    // buffer) is what lets the packing loop below place whole entries onto
+    // pages without ever splitting one mid-way through by raw byte offset.
+    std::vector<std::vector<char>> entries;
+    entries.reserve(tables_.size());
+    for (const auto& [name, info] : tables_) {
+        entries.push_back(serialize_table_entry(*info));
+    }
+
+    // Bytes available for table entries on one page, after reserving space
+    // for this catalog page's own header (next_page_id + table_count).
+    constexpr uint32_t kPageHeaderSize = sizeof(int32_t) + sizeof(uint32_t);
+    constexpr uint32_t kAvailablePerPage =
+        static_cast<uint32_t>(PAGE_SIZE) - kPageHeaderSize;
+
+    // Step 2: greedily pack whole entry blobs into successive pages. Each
+    // element of page_entry_indices is the list of indices (into `entries`)
+    // assigned to that page, in order.
+    std::vector<std::vector<size_t>> page_entry_indices;
+    page_entry_indices.emplace_back();
+    uint32_t current_page_bytes = 0;
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const uint32_t entry_size = static_cast<uint32_t>(entries[i].size());
+
+        // If this entry does not fit in the current page's remaining space,
+        // start a new page for it - a table entry is never split across two
+        // pages. (An entry larger than an entire page's available space
+        // cannot happen in practice given kMaxVarcharLength's bound on
+        // column length relative to PAGE_SIZE, but even then this loop
+        // simply gives that entry its own, overflowing page rather than
+        // corrupting the format.)
+        if (!page_entry_indices.back().empty() &&
+            current_page_bytes + entry_size > kAvailablePerPage) {
+            page_entry_indices.emplace_back();
+            current_page_bytes = 0;
+        }
+
+        page_entry_indices.back().push_back(i);
+        current_page_bytes += entry_size;
+    }
+
+    // Step 3: write each page in the chain. kCatalogPageId always already
+    // exists (it is allocated once, either by initialize_empty_catalog() at
+    // construction time or by an earlier persist_catalog() call), so it is
+    // always fetched, never newly allocated. Any further pages needed this
+    // call may either already exist (a previously-chained page from an
+    // earlier, larger persist_catalog() call) or need fresh allocation.
+    const size_t num_pages_needed = page_entry_indices.size();
+
+    // WHY "is_freshly_allocated" must be tracked explicitly rather than
+    // inferred by reading a page's existing next_page_id bytes: a page
+    // obtained via bpm_->new_page() has its data zero-filled (see
+    // BufferPoolManager::new_page()), so a freshly allocated page's first
+    // 4 bytes read back as int32_t 0 - NOT INVALID_PAGE_ID (-1). Page_id 0
+    // happens to be the disk meta page, so naively trusting those
+    // zero-filled bytes as "this page already chains to page 0" would be
+    // both wrong and dangerous (page 0 must never be touched here). Only a
+    // page that was genuinely written by a *previous* persist_catalog()
+    // call (i.e. kCatalogPageId itself, or a page reached by following a
+    // chain read from such a previously-written page) has trustworthy
+    // header bytes to read back.
+    page_id_t current_page_id = kCatalogPageId;
+    bool current_page_is_fresh = false;  // kCatalogPageId always pre-exists.
+
+    for (size_t p = 0; p < num_pages_needed; ++p) {
+        Page* page = bpm_->fetch_page(current_page_id);
+        char* data = page->data;
+        uint32_t offset = 0;
+
+        const bool has_next_page = (p + 1 < num_pages_needed);
+        page_id_t next_page_id_to_use = INVALID_PAGE_ID;
+        bool next_page_is_fresh = false;
+
+        if (has_next_page) {
+            // Reuse the next already-chained page_id if the CURRENT page's
+            // on-disk bytes are trustworthy (i.e. it is not itself a page
+            // we just allocated this call, whose bytes are zero-filled
+            // garbage, not a real header) and that chain actually points
+            // somewhere. Otherwise allocate a brand-new page now so we know
+            // its page_id to write into this page's next_page_id field.
+            int32_t existing_next = INVALID_PAGE_ID;
+            if (!current_page_is_fresh) {
+                std::memcpy(&existing_next, data, sizeof(int32_t));
+            }
+
+            if (existing_next != INVALID_PAGE_ID) {
+                next_page_id_to_use = existing_next;
+            } else {
+                Page* new_pg = bpm_->new_page();
+                // WHY no null-check here: persist_catalog() is only called
+                // after create_table()/drop_table() already successfully
+                // mutated tables_ - by that point the caller has already
+                // proven the buffer pool has spare capacity (create_table's
+                // own new_page() call for the table's first heap page just
+                // succeeded), and a catalog with N tables needs at most a
+                // handful of pages, several orders of magnitude less than
+                // the page churn a real workload would already be driving.
+                next_page_id_to_use = new_pg->page_id;
+                next_page_is_fresh = true;
+                bpm_->unpin_page(next_page_id_to_use, /*is_dirty=*/false);
+            }
+        }
+
+        const int32_t next_page_id_to_write =
+            has_next_page ? next_page_id_to_use : INVALID_PAGE_ID;
+        std::memcpy(data + offset, &next_page_id_to_write, sizeof(int32_t));
+        offset += sizeof(int32_t);
+
+        const uint32_t table_count_on_this_page =
+            static_cast<uint32_t>(page_entry_indices[p].size());
+        std::memcpy(data + offset, &table_count_on_this_page, sizeof(uint32_t));
+        offset += sizeof(uint32_t);
+
+        for (size_t idx : page_entry_indices[p]) {
+            const std::vector<char>& entry = entries[idx];
+            std::memcpy(data + offset, entry.data(), entry.size());
+            offset += static_cast<uint32_t>(entry.size());
+        }
+
+        bpm_->unpin_page(current_page_id, /*is_dirty=*/true);
+
+        if (has_next_page) {
+            current_page_id = next_page_id_to_use;
+            current_page_is_fresh = next_page_is_fresh;
+        }
+    }
+
+    // NOTE: if this call needed fewer pages than a previous persist_catalog()
+    // call chained, any now-orphaned trailing page is left untouched on
+    // disk. The last page written above always has next_page_id ==
+    // INVALID_PAGE_ID, so load_catalog() will never follow the chain that
+    // far and will never read that stale page's leftover content - see the
+    // class-level "Table metadata persistence" docs' shrinking edge case.
+}
+
+/**
+ * @brief Writes an empty (zero-table) system catalog. See
+ *        catalog.hpp::Catalog::initialize_empty_catalog for the full
+ *        contract.
+ */
+void Catalog::initialize_empty_catalog() {
+    // tables_ is still empty at construction time, so persist_catalog()'s
+    // general packing logic naturally produces exactly one page (zero
+    // entries to pack still yields one page_entry_indices group, the
+    // initial empty one) with table_count_on_this_page = 0 and
+    // next_page_id = INVALID_PAGE_ID - i.e. fetch_page(kCatalogPageId) here
+    // requires that page to already exist. Since page 1 has never been
+    // allocated yet on a brand-new file, allocate it explicitly first.
+    Page* page = bpm_->new_page();
+    bpm_->unpin_page(page->page_id, /*is_dirty=*/false);
+
+    persist_catalog();
 }
 
 }  // namespace minidb

@@ -104,6 +104,7 @@ bool DeleteExecutor::next(Tuple* /*tuple*/) {
             record.txn_id = ctx_->txn->get_txn_id();
             record.type = LogRecordType::Delete;
             record.rid = rid;
+            record.table_name = plan_->table_name;
             record.old_tuple = old_tuple_copy;
             ctx_->log_manager->append_log(record);
 

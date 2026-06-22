@@ -557,3 +557,229 @@ TEST_F(ExecutorTxnIntegrationTest, ThrowingDeleteFromMissingTableDoesNotBlockSub
     std::vector<Tuple> rows = engine_->execute("SELECT * FROM accounts WHERE id = 17;");
     EXPECT_TRUE(rows.empty());
 }
+
+// ===========================================================================
+// 9. Implicit-transaction abort UNDOES a partial write made before the throw
+//
+// WHY this section exists / what mechanism was used:
+//
+// The existing "throwing statement does not block subsequent statements"
+// tests above (e.g. ThrowingInsertIntoMissingTableDoesNotBlockSubsequentStatements)
+// all throw via a PlanError raised by the Planner, BEFORE
+// txn_manager_->begin() is ever called - there is nothing to undo in those
+// cases, so they cannot prove ExecutorEngine::run()'s catch block actually
+// calls undo_transaction_writes() for an implicit transaction (as opposed
+// to just releasing locks, which is all the PRE-existing behavior did).
+//
+// After investigating every DML executor (InsertExecutor, UpdateExecutor,
+// DeleteExecutor) for a genuine "succeeds partway, then throws" path
+// reachable through the normal SQL pipeline:
+//   - UpdateExecutor/DeleteExecutor's only throw conditions
+//     (unknown column, unknown table, value_to_index_key's type check,
+//     compare_values' NULL/VARCHAR-mismatch check) are all uniform across
+//     every row of a multi-row UPDATE/DELETE - the SAME column, with the
+//     SAME declared type, is checked identically for every row, so a
+//     multi-row statement that would eventually throw always throws on the
+//     FIRST row, before any write happens. There is no per-row-varying
+//     failure mode in this codebase's current executors (no NULL bitmap on
+//     disk - see Value::deserialize_from/Tuple::get_value - and no CHECK
+//     constraints), so a multi-row "row 1 succeeds, row 2 throws" scenario
+//     is not constructible.
+//   - InsertExecutor, however, DOES have a genuine multi-step sequence
+//     where a later step can throw after an earlier step already mutated
+//     state, with NO hand-built PlanNode needed: it (1) physically writes
+//     the new row via table_heap.insert_tuple() (succeeds), (2) acquires
+//     the row's exclusive lock, appends a WAL Insert record, and calls
+//     txn->add_write_record() (all succeed), and ONLY THEN (3) loops over
+//     every index defined on the table and calls value_to_index_key() to
+//     maintain it - which throws ExecutionError if an index was created on
+//     a VARCHAR column (Phase 1's B+Tree only supports INTEGER/BIGINT
+//     keys - see insert_executor.cpp's value_to_index_key()). Nothing in
+//     the Planner or Catalog::create_index() rejects indexing a VARCHAR
+//     column up front, so this throw is genuinely reachable via a plain
+//     CREATE INDEX + INSERT through engine_->execute() - no hand-built
+//     PlanNode/bypass is needed for this scenario.
+// ===========================================================================
+
+/**
+ * @brief An INSERT into a table with a VARCHAR-indexed column throws after
+ *        the row has already been physically written, and the implicit
+ *        transaction's catch-block undo removes that partial write so the
+ *        row is NOT visible afterward.
+ *
+ * Without this round's undo_transaction_writes() fix, the row would remain
+ * in the table (only locks/log/write-set bookkeeping existed before, never
+ * an actual TableHeap undo) even though the statement that inserted it
+ * reported failure via a thrown exception - a classic "phantom row from a
+ * failed statement" bug.
+ */
+TEST_F(ExecutorTxnIntegrationTest, ThrowingInsertWithVarcharIndexUndoesThePartiallyWrittenRow) {
+    ASSERT_NE(catalog_->create_table("items", Schema(std::vector<Column>{
+                  Column{"id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true},
+                  Column{"label", /*length=*/20, /*nullable=*/true, /*primary_key=*/false},
+              })),
+              nullptr);
+
+    // Nothing in this codebase rejects indexing a VARCHAR column at CREATE
+    // INDEX time - only value_to_index_key() (called later, at INSERT/
+    // UPDATE time) rejects it.
+    ASSERT_TRUE(engine_->execute("CREATE INDEX idx_label ON items (label);").empty());
+
+    EXPECT_THROW(engine_->execute("INSERT INTO items (id, label) VALUES (1, 'hello');"), ExecutionError);
+
+    // The row's table-heap write happened before the throw, but the
+    // implicit transaction's catch block must have undone it.
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM items;");
+    EXPECT_TRUE(rows.empty())
+        << "the partially-written row from the throwing INSERT must have been undone, not left behind";
+}
+
+/**
+ * @brief Same throwing-INSERT-with-VARCHAR-index scenario, but verifies the
+ *        row's exclusive lock was also released (not just the row undone) -
+ *        a subsequent INSERT of a DIFFERENT row with the same id must not
+ *        block or throw a lock-related error.
+ *
+ * WHY this matters beyond the "row is gone" check above: undoing the write
+ * without releasing the lock (or vice versa) would each independently leave
+ * the engine in a bad state for later statements - this confirms
+ * txn_manager_->abort() (called AFTER undo_transaction_writes() in run()'s
+ * catch block) still runs and releases every lock the implicit transaction
+ * acquired, exactly as it did before this round's undo fix.
+ */
+TEST_F(ExecutorTxnIntegrationTest, ThrowingInsertWithVarcharIndexStillReleasesItsLock) {
+    ASSERT_NE(catalog_->create_table("items2", Schema(std::vector<Column>{
+                  Column{"id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true},
+                  Column{"label", /*length=*/20, /*nullable=*/true, /*primary_key=*/false},
+              })),
+              nullptr);
+    ASSERT_TRUE(engine_->execute("CREATE INDEX idx_label2 ON items2 (label);").empty());
+
+    EXPECT_THROW(engine_->execute("INSERT INTO items2 (id, label) VALUES (1, 'x');"), ExecutionError);
+
+    // A second attempt reusing the SAME id must reach (and fail inside) the
+    // same throwing index-maintenance step again - proving the first
+    // attempt's lock on rid id=1 was released, not left held forever.
+    EXPECT_THROW(engine_->execute("INSERT INTO items2 (id, label) VALUES (1, 'y');"), ExecutionError);
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM items2;");
+    EXPECT_TRUE(rows.empty());
+}
+
+/**
+ * @brief The WAL still contains the Insert record for a row whose write was
+ *        later undone by the implicit-transaction catch block.
+ *
+ * undo_transaction_writes() only reverses the row's effect on the actual
+ * table/index data (see undo_write_record()'s docs) - it does not and
+ * cannot retroactively erase an already-appended WAL record (the WAL is
+ * append-only by design). This test documents that the WAL file still
+ * grows from the failed statement's Insert record (appended before the
+ * index-maintenance throw), distinguishing "the row's live effect was
+ * undone" from "the WAL is rewritten", which this round's fix does not do
+ * and is not expected to do.
+ */
+TEST_F(ExecutorTxnIntegrationTest, WalStillRecordsInsertEvenWhenItsWriteIsLaterUndone) {
+    ASSERT_NE(catalog_->create_table("items3", Schema(std::vector<Column>{
+                  Column{"id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true},
+                  Column{"label", /*length=*/20, /*nullable=*/true, /*primary_key=*/false},
+              })),
+              nullptr);
+    ASSERT_TRUE(engine_->execute("CREATE INDEX idx_label3 ON items3 (label);").empty());
+
+    const auto size_before = std::filesystem::file_size(wal_path_);
+    EXPECT_THROW(engine_->execute("INSERT INTO items3 (id, label) VALUES (1, 'z');"), ExecutionError);
+
+    // The throwing statement's Insert (and the implicit transaction's
+    // Abort) records were appended via append_log() - but append_log()
+    // only buffers in memory; only flush() makes records durable, and
+    // abort() (unlike commit()) never calls flush(). Force everything
+    // pending to disk here, the same way a later commit naturally would,
+    // so this assertion checks "are the records durably present", not
+    // file growth that happens to occur for some unrelated reason.
+    LogRecord probe;
+    probe.type = LogRecordType::Checkpoint;
+    lsn_t probe_lsn = log_manager_->append_log(probe);
+    log_manager_->flush(probe_lsn);
+
+    const auto size_after = std::filesystem::file_size(wal_path_);
+
+    EXPECT_GT(size_after, size_before)
+        << "the Insert record (and the implicit txn's Abort record) were appended before the undo ran, "
+           "even though append_log() alone does not make them durable until flush()ed";
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM items3;");
+    EXPECT_TRUE(rows.empty());
+}
+
+/**
+ * @brief A statement that throws AFTER a partial write inside its own
+ *        implicit transaction still does not block an unrelated, later
+ *        statement against a DIFFERENT table.
+ *
+ * Mirrors this file's existing "does not block subsequent statements"
+ * tests (section 6), but specifically for the new partial-write-then-throw
+ * scenario this section introduces, confirming the undo+abort sequence in
+ * run()'s catch block leaves the engine just as usable afterward as the
+ * pre-existing no-write-yet throw cases did.
+ */
+TEST_F(ExecutorTxnIntegrationTest, ThrowingInsertWithVarcharIndexDoesNotBlockUnrelatedSubsequentStatements) {
+    ASSERT_NE(catalog_->create_table("items4", Schema(std::vector<Column>{
+                  Column{"id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true},
+                  Column{"label", /*length=*/20, /*nullable=*/true, /*primary_key=*/false},
+              })),
+              nullptr);
+    ASSERT_TRUE(engine_->execute("CREATE INDEX idx_label4 ON items4 (label);").empty());
+
+    EXPECT_THROW(engine_->execute("INSERT INTO items4 (id, label) VALUES (1, 'w');"), ExecutionError);
+
+    // An unrelated statement against the fixture's "accounts" table (no
+    // VARCHAR index involved) must succeed normally afterward.
+    EXPECT_NO_THROW(engine_->execute("INSERT INTO accounts (id, balance) VALUES (18, 5);"));
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM accounts WHERE id = 18;");
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&catalog_->get_table("accounts")->schema, 1).get_integer(), 5);
+}
+
+/**
+ * @brief An UPDATE against a table with a VARCHAR-indexed column throws
+ *        after the row's table write/WAL/write-set bookkeeping already
+ *        happened, and the implicit transaction's undo restores the row's
+ *        ORIGINAL content - not just "the row still exists", but exactly
+ *        its pre-statement value.
+ *
+ * Same root mechanism as ThrowingInsertWithVarcharIndexUndoesThePartiallyWrittenRow
+ * (UpdateExecutor::next() unconditionally calls value_to_index_key() for
+ * every index on the table - see update_executor.cpp lines computing
+ * old_key/new_key - regardless of whether the indexed column was actually
+ * assigned by this UPDATE), confirming the same undo path also covers
+ * UpdateExecutor's write kind (LogRecordType::Update), not just Insert.
+ */
+TEST_F(ExecutorTxnIntegrationTest, ThrowingUpdateWithVarcharIndexRestoresOriginalRowContent) {
+    ASSERT_NE(catalog_->create_table("items5", Schema(std::vector<Column>{
+                  Column{"id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true},
+                  Column{"label", /*length=*/20, /*nullable=*/true, /*primary_key=*/false},
+              })),
+              nullptr);
+
+    // Insert the row BEFORE the VARCHAR index exists, so this initial
+    // INSERT's own index-maintenance loop (which only iterates over
+    // ctx_->catalog->get_table_indexes() AT THAT TIME) never touches the
+    // not-yet-created index and succeeds normally.
+    ASSERT_TRUE(engine_->execute("INSERT INTO items5 (id, label) VALUES (1, 'original');").empty());
+
+    ASSERT_TRUE(engine_->execute("CREATE INDEX idx_label5 ON items5 (label);").empty());
+
+    // This UPDATE's assignment never even mentions "label", but
+    // UpdateExecutor still recomputes value_to_index_key() for every index
+    // on the table - including idx_label5 - before checking whether the
+    // key actually changed, so it throws regardless.
+    EXPECT_THROW(engine_->execute("UPDATE items5 SET id = 1;"), ExecutionError);
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM items5;");
+    ASSERT_EQ(rows.size(), 1u)
+        << "the row must still exist (UPDATE never deletes), with its undo having restored old_tuple";
+    TableInfo* table = catalog_->get_table("items5");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 1);
+    EXPECT_EQ(rows[0].get_value(&table->schema, 1).get_varchar(), "original")
+        << "the UPDATE's in-place write must have been undone, restoring the pre-statement label";
+}

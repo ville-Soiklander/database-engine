@@ -22,6 +22,13 @@ LogManager::LogManager(const std::string& log_file_path)
 }
 
 LogManager::~LogManager() {
+    // Flush whatever is still buffered before closing - see this
+    // destructor's docs in log_manager.hpp for why an ordinary shutdown
+    // must not silently lose unflushed records. flush() takes latch_
+    // itself, so it is called outside of any lock held here.
+    if (!log_buffer_.empty()) {
+        flush(log_buffer_.back().lsn);
+    }
     if (log_file_.is_open()) {
         log_file_.close();
     }
@@ -100,6 +107,13 @@ void LogManager::write_record_to_disk(const LogRecord& record) {
     log_file_.write(reinterpret_cast<const char*>(&record.rid.page_id), sizeof(record.rid.page_id));
     log_file_.write(reinterpret_cast<const char*>(&record.rid.slot_num), sizeof(record.rid.slot_num));
 
+    // table_name: length-prefixed raw chars, no null terminator needed.
+    uint32_t name_len = static_cast<uint32_t>(record.table_name.size());
+    log_file_.write(reinterpret_cast<const char*>(&name_len), sizeof(name_len));
+    if (name_len > 0) {
+        log_file_.write(record.table_name.data(), name_len);
+    }
+
     // old_tuple: length-prefixed raw bytes. Writing the length even when it
     // is zero keeps every record's layout self-describing/parseable without
     // needing to know the record's type up front.
@@ -115,6 +129,79 @@ void LogManager::write_record_to_disk(const LogRecord& record) {
     if (new_len > 0) {
         log_file_.write(record.new_tuple.get_data(), new_len);
     }
+}
+
+std::vector<LogRecord> LogManager::read_all_records() {
+    std::lock_guard<std::mutex> lock(latch_);
+
+    std::vector<LogRecord> records;
+
+    // Clear any error/eof flags left over from a previous read or from the
+    // write side's seekp(end) calls before repositioning the get-pointer to
+    // the very start of the file - read and write positions are tracked
+    // independently by std::fstream, but a prior failed read can leave
+    // failbit/eofbit set, which would make every subsequent read silently
+    // no-op without this.
+    log_file_.clear();
+    log_file_.seekg(0, std::ios::beg);
+
+    while (true) {
+        LogRecord record;
+
+        // Each record's fixed-size header. A failed read of the very first
+        // field (lsn) at the current position means we have reached the end
+        // of the file - not an error, just the normal loop exit condition.
+        log_file_.read(reinterpret_cast<char*>(&record.lsn), sizeof(record.lsn));
+        if (log_file_.eof()) {
+            break;
+        }
+        log_file_.read(reinterpret_cast<char*>(&record.txn_id), sizeof(record.txn_id));
+        log_file_.read(reinterpret_cast<char*>(&record.type), sizeof(record.type));
+        log_file_.read(reinterpret_cast<char*>(&record.prev_lsn), sizeof(record.prev_lsn));
+        log_file_.read(reinterpret_cast<char*>(&record.rid.page_id), sizeof(record.rid.page_id));
+        log_file_.read(reinterpret_cast<char*>(&record.rid.slot_num), sizeof(record.rid.slot_num));
+
+        uint32_t name_len = 0;
+        log_file_.read(reinterpret_cast<char*>(&name_len), sizeof(name_len));
+        if (name_len > 0) {
+            std::string name(name_len, '\0');
+            log_file_.read(name.data(), name_len);
+            record.table_name = std::move(name);
+        }
+
+        uint32_t old_len = 0;
+        log_file_.read(reinterpret_cast<char*>(&old_len), sizeof(old_len));
+        if (old_len > 0) {
+            std::vector<char> bytes(old_len);
+            log_file_.read(bytes.data(), old_len);
+            record.old_tuple.from_raw(bytes.data(), old_len);
+        }
+
+        uint32_t new_len = 0;
+        log_file_.read(reinterpret_cast<char*>(&new_len), sizeof(new_len));
+        if (new_len > 0) {
+            std::vector<char> bytes(new_len);
+            log_file_.read(bytes.data(), new_len);
+            record.new_tuple.from_raw(bytes.data(), new_len);
+        }
+
+        records.push_back(std::move(record));
+    }
+
+    // WHY clear() before returning: the loop above always exits by reading
+    // past the end of the file, which leaves eofbit/failbit set on
+    // log_file_. A std::fstream with failbit set silently no-ops EVERY
+    // subsequent operation - including the seekp()/write() calls
+    // write_record_to_disk() performs - until explicitly cleared. Without
+    // this, any append_log()/flush() call made on this same LogManager
+    // instance after a read_all_records() call (e.g. RecoveryManager's
+    // analysis_pass(), called once at startup before the application logs
+    // a single new record) would silently stop persisting anything for
+    // the rest of the process's lifetime, even though every call site
+    // looks like it succeeded.
+    log_file_.clear();
+
+    return records;
 }
 
 }  // namespace minidb

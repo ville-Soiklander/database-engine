@@ -172,23 +172,35 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::run(const std::string& sql
             results.push_back(t);
         }
     } catch (...) {
-        // See TransactionManager::abort()'s own documented limitation:
-        // this releases txn's locks and logs an Abort record, but does
-        // NOT undo any row mutations already performed by this statement
-        // before it threw - real undo-on-abort needs a future
-        // RecoveryManager-style replay of txn's write set.
-        //
-        // WHY only the implicit transaction is aborted here: a statement
-        // that throws while an explicit transaction is open leaves that
-        // transaction open, in a "failed" state - this project does not
-        // track a separate failed sub-state, so the caller must explicitly
-        // COMMIT or ROLLBACK it (ROLLBACK will undo every write the
-        // transaction made so far, including this statement's, via
-        // handle_rollback()/undo_write_record()). Aborting active_txn_
-        // here out from under the caller would silently release its locks
-        // and contradict the "only an explicit COMMIT/ROLLBACK closes it"
-        // contract documented on this class.
+        // WHY only the implicit transaction is undone+aborted here: a
+        // statement that throws while an explicit transaction is open
+        // leaves that transaction open, in a "failed" state - this project
+        // does not track a separate failed sub-state, so the caller must
+        // explicitly COMMIT or ROLLBACK it (ROLLBACK will undo every write
+        // the transaction made so far, including this statement's).
+        // Undoing/aborting active_txn_ here out from under the caller
+        // would silently release its locks and contradict the "only an
+        // explicit COMMIT/ROLLBACK closes it" contract documented on this
+        // class.
         if (is_implicit_txn) {
+            // WHY undo is wrapped in its own try/catch: undo_transaction_writes()
+            // must never be allowed to prevent abort() from running below.
+            // abort() is what releases txn's locks - if undo throws (e.g.
+            // an unexpected secondary failure) and that exception were left
+            // to propagate past this point uncaught, txn would never be
+            // aborted, its locks would never be released, and any later
+            // statement touching the same row would block forever. The
+            // original statement's exception (caught by this catch(...))
+            // is always the one rethrown - a secondary undo failure is
+            // deliberately discarded rather than replacing it, since the
+            // caller asked about the ORIGINAL failure, not a best-effort
+            // cleanup step's own trouble.
+            try {
+                undo_transaction_writes(txn);
+            } catch (...) {
+                // Intentionally swallowed - see the WHY above. abort() must
+                // still run unconditionally next.
+            }
             txn_manager_->abort(txn);
             ctx_.txn = nullptr;
             ctx_.lock_manager = nullptr;
@@ -231,10 +243,33 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_rollback() {
     if (active_txn_ == nullptr) {
         throw ExecutionError("no transaction is in progress; nothing to ROLLBACK");
     }
+    // Undo every write before aborting, while this transaction's exclusive
+    // locks are still held - see this method's docs in executor_engine.hpp
+    // for why the undo happens before abort().
+    //
+    // WHY abort() always runs, even if undo throws: abort() is what
+    // releases active_txn_'s locks - skipping it here would leak those
+    // locks forever (any later statement touching the same rows would
+    // block indefinitely). Unlike run()'s catch block (which discards a
+    // secondary undo failure to preserve the ORIGINAL statement's
+    // exception), ROLLBACK has no "original" exception to protect - undo
+    // failing IS the noteworthy event here, so it is rethrown after the
+    // locks are safely released.
+    try {
+        undo_transaction_writes(active_txn_);
+    } catch (...) {
+        txn_manager_->abort(active_txn_);
+        active_txn_ = nullptr;
+        throw;
+    }
+    txn_manager_->abort(active_txn_);
+    active_txn_ = nullptr;
+    return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
+}
+
+void ExecutorEngine::undo_transaction_writes(Transaction* txn) {
     // Undo every write in REVERSE order (the most recent write must be
-    // undone first, in case an earlier write touched the same row) while
-    // this transaction's exclusive locks are still held - see this method's
-    // docs in executor_engine.hpp for why the undo happens before abort().
+    // undone first, in case an earlier write touched the same row).
     //
     // WHY rid_remap: this storage engine never reuses a deleted slot's
     // index (TablePage::insert_tuple always appends a new slot), so
@@ -249,13 +284,10 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_rollback() {
     // subsequent undo step in the loop redirects to the row's current
     // physical location.
     std::unordered_map<RID, RID> rid_remap;
-    const std::vector<WriteRecord>& write_set = active_txn_->get_write_set();
+    const std::vector<WriteRecord>& write_set = txn->get_write_set();
     for (auto it = write_set.rbegin(); it != write_set.rend(); ++it) {
         undo_write_record(*it, rid_remap);
     }
-    txn_manager_->abort(active_txn_);
-    active_txn_ = nullptr;
-    return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
 }
 
 void ExecutorEngine::undo_write_record(const WriteRecord& record, std::unordered_map<RID, RID>& rid_remap) {
@@ -304,7 +336,20 @@ void ExecutorEngine::undo_write_record(const WriteRecord& record, std::unordered
                             break;
                         }
                     }
-                    if (found) {
+                    // WHY also gate on the column's type here: if the
+                    // original INSERT's own index-maintenance loop already
+                    // threw partway through (e.g. an index exists on a
+                    // VARCHAR column, which value_to_index_key() rejects -
+                    // Phase 1's B+Tree only supports INTEGER/BIGINT keys),
+                    // that index never received an entry for this row in
+                    // the first place. Undo must not call
+                    // value_to_index_key() on it either - doing so would
+                    // throw a SECOND time, this time from inside undo
+                    // itself, which would abort undo_transaction_writes()
+                    // partway through and skip the abort()/lock-release
+                    // step that must always run (see run()'s catch block).
+                    if (found && (schema.get_column(col_idx).type == TypeId::INTEGER ||
+                                  schema.get_column(col_idx).type == TypeId::BIGINT)) {
                         int64_t key = value_to_index_key(current_tuple.get_value(&schema, col_idx));
                         idx->index->remove(key);
                     }
@@ -333,7 +378,10 @@ void ExecutorEngine::undo_write_record(const WriteRecord& record, std::unordered
                             break;
                         }
                     }
-                    if (found) {
+                    // See the matching comment in the Insert case above for
+                    // why the type check is required here too.
+                    if (found && (schema.get_column(col_idx).type == TypeId::INTEGER ||
+                                  schema.get_column(col_idx).type == TypeId::BIGINT)) {
                         int64_t key = value_to_index_key(record.old_tuple.get_value(&schema, col_idx));
                         idx->index->insert(key, new_rid);
                     }
@@ -367,7 +415,10 @@ void ExecutorEngine::undo_write_record(const WriteRecord& record, std::unordered
                             break;
                         }
                     }
-                    if (found) {
+                    // See the matching comment in the Insert case above for
+                    // why the type check is required here too.
+                    if (found && (schema.get_column(col_idx).type == TypeId::INTEGER ||
+                                  schema.get_column(col_idx).type == TypeId::BIGINT)) {
                         int64_t current_key = value_to_index_key(current_tuple.get_value(&schema, col_idx));
                         int64_t restored_key = value_to_index_key(record.old_tuple.get_value(&schema, col_idx));
                         if (current_key != restored_key) {

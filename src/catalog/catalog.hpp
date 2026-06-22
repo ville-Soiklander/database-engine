@@ -473,17 +473,70 @@ struct IndexInfo {
  * single-threaded SQL execution model. (Contrast with
  * `BufferPoolManager`, which is internally thread-safe because multiple
  * pages may be fetched concurrently by independent operations.)
+ *
+ * ## Table metadata persistence (page 1 convention)
+ *
+ * Every table's `name`/`schema`/`first_page_id`/`oid` is durably written to
+ * page **1** of the database file (and, if it does not fit on one page,
+ * chained additional pages via a `next_page_id` header field, mirroring
+ * `TablePage`'s own chaining convention) - this is what lets a Catalog
+ * constructed against a *reopened* database file (e.g. after
+ * `RecoveryManager::recover()` runs at startup) know which tables exist at
+ * all, instead of starting from a permanently empty, amnesiac state. The
+ * constructor decides whether to load this existing metadata or initialize
+ * an empty catalog by checking `bpm->get_num_pages()`:
+ *
+ *  - `<= 1` (only the meta page exists - a brand-new database file): this
+ *    is the FIRST page-allocating action the constructor takes, which
+ *    deterministically allocates page_id 1 (page 0 is the DiskManager meta
+ *    page; nothing else has called `bpm->new_page()` yet). An empty
+ *    catalog is written to it.
+ *  - `> 1` (an existing database file): page 1 is read and every table's
+ *    metadata is deserialized back into `tables_`/`table_oids_`/
+ *    `next_table_oid_`.
+ *
+ * **Invariant this relies on**: a `Catalog` must be the first thing to call
+ * `bpm->new_page()` against a given `BufferPoolManager` - constructing a
+ * `Catalog` after something else has already allocated pages on a brand
+ * new file would not get page_id 1 for its catalog page, breaking this
+ * convention. Every constructor in this codebase already satisfies this
+ * (Catalog is always constructed immediately after BufferPoolManager,
+ * before any table/index is created).
+ *
+ * `create_table()` and `drop_table()` each rewrite the *entire* serialized
+ * catalog (all tables, not just the one that changed) back to page 1 (and
+ * its chained continuation pages) after updating `tables_`. This is
+ * deliberately simple rather than incremental: catalogs are small (a
+ * handful to a few dozen tables, not millions of rows), so a full rewrite
+ * per DDL statement is cheap and avoids ever having to reason about
+ * partial/incremental on-disk updates.
+ *
+ * **Indexes are NOT persisted this round.** `IndexInfo`/`BPlusTree` are
+ * unaffected - `create_index()` still works exactly as before, but an
+ * index's existence and content live only in memory and do not survive a
+ * restart (its `BPlusTree` would need a way to reopen an existing root
+ * page rather than always starting empty, which is a separate, larger
+ * change to the Phase 1 index module). A reopened database therefore knows
+ * about all its tables and their rows, but no indexes - any indexes a
+ * workload depends on must be recreated via `CREATE INDEX` after restart.
  */
 class Catalog {
 public:
     /**
-     * @brief Creates a new, empty Catalog backed by the given buffer pool.
+     * @brief Creates a Catalog backed by the given buffer pool, loading
+     *        existing table metadata if any exists.
+     *
+     * See this class's "Table metadata persistence" docs above for the
+     * full load-vs-initialize decision this constructor makes based on
+     * `bpm->get_num_pages()`.
      *
      * @param bpm Pointer to the `BufferPoolManager` used by
      *        `create_table` to allocate each new table's first heap page
-     *        (via `bpm_->new_page()`). Not owned - the caller is
-     *        responsible for the `BufferPoolManager`'s lifecycle, and it
-     *        must remain alive for the entire lifetime of this `Catalog`.
+     *        (via `bpm_->new_page()`), and by this constructor itself to
+     *        read or initialize the system catalog page. Not owned - the
+     *        caller is responsible for the `BufferPoolManager`'s
+     *        lifecycle, and it must remain alive for the entire lifetime
+     *        of this `Catalog`.
      */
     explicit Catalog(BufferPoolManager* bpm);
 
@@ -696,6 +749,50 @@ public:
     void drop_index(const std::string& name);
 
 private:
+    /**
+     * @brief Reserved page_id of the system catalog page (see this class's
+     *        "Table metadata persistence" docs).
+     */
+    static constexpr page_id_t kCatalogPageId = 1;
+
+    /**
+     * @brief Loads every table's metadata from the on-disk system catalog
+     *        (starting at `kCatalogPageId`) into `tables_`/`table_oids_`/
+     *        `next_table_oid_`.
+     *
+     * Called once, from the constructor, when `bpm_->get_num_pages() > 1`
+     * (an existing database file). Follows the catalog page's
+     * `next_page_id` chain (mirroring `TablePage`) if the metadata spans
+     * more than one page.
+     */
+    void load_catalog();
+
+    /**
+     * @brief Serializes every table currently in `tables_` and rewrites
+     *        the on-disk system catalog (starting at `kCatalogPageId`).
+     *
+     * Called by `create_table()` and `drop_table()` after they update
+     * `tables_`, so the on-disk catalog never reflects a state older than
+     * the in-memory one. Always rewrites everything (see this class's
+     * "Table metadata persistence" docs for why this is an acceptable,
+     * deliberately simple choice at this project's scale) - allocates
+     * additional chained pages via `bpm_->new_page()` if the current set
+     * of tables no longer fits on the pages already chained from
+     * `kCatalogPageId`.
+     */
+    void persist_catalog();
+
+    /**
+     * @brief Writes an empty (zero-table) system catalog to `kCatalogPageId`.
+     *
+     * Called once, from the constructor, when `bpm_->get_num_pages() <= 1`
+     * (a brand-new database file) - equivalent to calling
+     * `persist_catalog()` immediately after construction with `tables_`
+     * still empty, but kept as a separate, explicitly-named step so the
+     * constructor's load-vs-initialize branch reads clearly.
+     */
+    void initialize_empty_catalog();
+
     /**
      * @brief Owning storage for all tables, keyed by table name.
      *

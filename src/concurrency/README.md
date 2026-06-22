@@ -58,12 +58,19 @@ caller/workload to design against):
   undo passes over the WAL). This module produces and persists
   `LogRecord`s; nothing in this round reads them back. `Checkpoint` exists
   in `LogRecordType` only as a placeholder for this future module.
-- **Executor integration (Module 9)**. `TransactionManager::abort()` can
-  only release locks and append an Abort `LogRecord` - it cannot undo any
-  table mutation, because that would require calling back into
+- **Executor integration (Module 9)**. `TransactionManager::abort()` itself
+  can only release locks and append an Abort `LogRecord` - it cannot undo
+  any table mutation, because that would require calling back into
   Catalog/TableHeap, which this module deliberately does not depend on
   (see the WHY below). `Transaction::write_set_` is bookkeeping that a
-  future integration will replay in reverse.
+  higher layer replays in reverse. As of the explicit-transaction round,
+  `ExecutorEngine` (Module 9) is that higher layer: it always replays
+  `write_set_` in reverse (via `undo_transaction_writes()`/
+  `undo_write_record()`) before calling `TransactionManager::abort()`,
+  for both an explicit ROLLBACK and a statement that throws inside its
+  own implicit per-statement transaction. `TransactionManager::abort()`
+  itself is unchanged - the undo now always happens one layer up, in the
+  caller, before `abort()` is ever invoked.
 - **Deadlock detection/prevention**. `LockManager::lock_shared()`/
   `lock_exclusive()` block indefinitely; a circular wait between
   transactions will hang forever. See the WHY below.
@@ -88,7 +95,7 @@ shared `DiskManager` would couple this module's lifecycle to the Buffer
 Pool's for no benefit - LogManager's own file ownership is simpler and
 keeps Module 10 dependency-free of Module 2.)
 
-### WHY abort() cannot undo table writes yet
+### WHY TransactionManager::abort() itself still cannot undo table writes
 
 Undoing a write means calling back into the table layer: re-inserting
 `old_tuple` for an undone Delete/Update, or deleting the row at `rid` for
@@ -98,11 +105,15 @@ Manager, Log Manager, Buffer Pool", which notably does **not** include
 Catalog. This is by design: it lets the transaction/locking/logging
 foundation be built and tested in complete isolation from the
 Catalog/Executor work happening in parallel. `Transaction::write_set_`
-(a `std::vector<WriteRecord>`) and the `Abort` `LogRecord` are deliberately
-designed so that *when* Catalog/Executor integration is added later,
-`abort()` will have everything it needs (RID, table name, pre-image
-tuple, in chronological order to reverse) to actually perform the undo -
-this round just cannot call that code yet.
+(a `std::vector<WriteRecord>`) was deliberately designed so that *when*
+Catalog/Executor integration was added later, the integration would have
+everything it needs (RID, table name, pre-image tuple, in chronological
+order to reverse) to actually perform the undo - that integration is now
+`ExecutorEngine::undo_transaction_writes()`/`undo_write_record()` (see
+above), which calls `TransactionManager::abort()` only after the undo is
+complete. `TransactionManager::abort()` itself remains exactly as
+dependency-free as before - it still only releases locks and logs an
+Abort record - the undo step was added one layer up, not here.
 
 ### WHY there is no deadlock detection in this round
 

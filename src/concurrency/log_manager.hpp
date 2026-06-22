@@ -71,7 +71,21 @@ public:
      */
     explicit LogManager(const std::string& log_file_path);
 
-    /** @brief Closes the underlying log file. */
+    /**
+     * @brief Flushes every still-buffered record, then closes the underlying log file.
+     *
+     * WHY this flushes before closing: append_log() only buffers a record
+     * in memory until a flush() call covers its LSN - flush() is currently
+     * only ever called by TransactionManager::commit(). A record belonging
+     * to a transaction that never commits (still active, or aborted - see
+     * TransactionManager::abort(), which does not flush) would otherwise
+     * never reach disk, even on an ordinary, non-crash shutdown. Since a
+     * future RecoveryManager's analysis pass depends on every Begin/Abort/
+     * Insert/Delete/Update record actually being present in the WAL file
+     * to correctly identify "loser" transactions, this destructor flushes
+     * unconditionally rather than silently discarding whatever is still
+     * buffered.
+     */
     ~LogManager();
 
     /**
@@ -114,6 +128,21 @@ public:
      */
     void flush(lsn_t up_to_lsn);
 
+    /**
+     * @brief Reads every record durably written to the WAL file, in LSN order.
+     *
+     * Added for a future RecoveryManager's analysis/undo passes, which run
+     * after a crash when no in-memory log_buffer_ survives - only what
+     * write_record_to_disk() actually persisted is available. Does NOT
+     * include any record still sitting in log_buffer_ unflushed at the
+     * time of the call (by definition, those never reached disk and so
+     * could not have survived a real crash either).
+     *
+     * @return Every on-disk record, deserialized in the exact field order
+     *         write_record_to_disk() wrote them, oldest (lowest LSN) first.
+     */
+    std::vector<LogRecord> read_all_records();
+
 private:
     /// Path to the WAL file this LogManager owns.
     std::string log_file_path_;
@@ -151,11 +180,15 @@ private:
      *    - prev_lsn (lsn_t)
      *    - rid.page_id (page_id_t)
      *    - rid.slot_num (uint32_t)
-     * 2. old_tuple, written as its byte length (uint32_t, via
+     * 2. table_name, written as its byte length (uint32_t) followed by that
+     *    many raw chars (no null terminator - the length prefix is
+     *    sufficient to read it back). Zero length for Begin/Commit/Abort/
+     *    Checkpoint records, which carry no table_name.
+     * 3. old_tuple, written as its byte length (uint32_t, via
      *    Tuple::get_length()) followed by that many raw bytes (via
      *    Tuple::get_data()). Zero length for a default/empty Tuple - no
      *    Schema is needed to write or re-read raw tuple bytes this way.
-     * 3. new_tuple, written in the same length-prefixed form as old_tuple.
+     * 4. new_tuple, written in the same length-prefixed form as old_tuple.
      *
      * @param record The record to serialize and append to log_file_.
      */

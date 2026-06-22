@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -329,6 +330,410 @@ TEST_F(LogManagerTest, DestructorWithUnflushedRecordsDoesNotCrash) {
 
     // Reaching this point without a crash/abort is the test's assertion.
     SUCCEED();
+}
+
+// ===========================================================================
+// LogManager::read_all_records()
+// ===========================================================================
+
+/**
+ * @brief read_all_records() on a freshly constructed (empty) log file
+ *        returns an empty vector.
+ *
+ * No append_log()/flush() calls have happened yet, so there is nothing on
+ * disk to read back.
+ */
+TEST_F(LogManagerTest, ReadAllRecordsOnEmptyLogReturnsEmptyVector) {
+    LogManager lm(log_path_.string());
+
+    std::vector<LogRecord> records = lm.read_all_records();
+    EXPECT_TRUE(records.empty());
+}
+
+/**
+ * @brief append_log()/flush() still durably write to disk after an earlier
+ *        read_all_records() call on the same LogManager instance.
+ *
+ * Regression test for a real bug: read_all_records()'s loop always exits by
+ * reading past the end of the file, which leaves eofbit/failbit set on the
+ * underlying std::fstream. A stream with failbit set silently no-ops every
+ * later operation - including the seekp()/write() calls write_record_to_disk()
+ * performs - until explicitly cleared. Before the fix, calling
+ * read_all_records() even once (e.g. RecoveryManager::analysis_pass(), which
+ * runs at startup before any new statement is logged) permanently broke
+ * every later append_log()/flush() on that same LogManager for the rest of
+ * the process - records still got buffered and "flushed" without any
+ * exception, but the bytes never reached disk. This was invisible to every
+ * other test in this file (none of them write through the SAME instance
+ * after reading), and only surfaced via a real REPL session bridging a
+ * restart (RecoveryManager calls read_all_records() once at construction,
+ * then the long-lived REPL keeps using the same LogManager for the rest of
+ * the session).
+ */
+TEST_F(LogManagerTest, AppendAndFlushStillWorkAfterAnEarlierReadAllRecordsCall) {
+    LogManager lm(log_path_.string());
+
+    // Read first, on an empty log - this is exactly what reaches EOF and
+    // (before the fix) left the stream permanently broken for writes.
+    EXPECT_TRUE(lm.read_all_records().empty());
+
+    LogRecord record;
+    record.type = LogRecordType::Begin;
+    record.txn_id = 7;
+    lsn_t lsn = lm.append_log(record);
+    lm.flush(lsn);
+
+    const auto size_after_write = std::filesystem::file_size(log_path_);
+    EXPECT_GT(size_after_write, 0u) << "flush() after an earlier read_all_records() call must still "
+                                        "persist real bytes to disk, not silently no-op";
+
+    // Confirm the record is genuinely durable (not just "file grew" for some
+    // unrelated reason) by reading it back through a SEPARATE LogManager
+    // instance pointed at the same file.
+    LogManager reopened(log_path_.string());
+    std::vector<LogRecord> records = reopened.read_all_records();
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_EQ(records[0].txn_id, 7);
+    EXPECT_EQ(records[0].type, LogRecordType::Begin);
+}
+
+/**
+ * @brief A second read_all_records() call, interleaved with writes, also
+ *        does not break subsequent writes.
+ *
+ * Same regression as above, but exercises read -> write -> read -> write in
+ * sequence on one instance, confirming the fix (clear() at the end of
+ * read_all_records()) holds across repeated read/write interleaving, not
+ * just a single read followed by writes.
+ */
+TEST_F(LogManagerTest, RepeatedReadAllRecordsInterleavedWithWritesAllPersist) {
+    LogManager lm(log_path_.string());
+
+    EXPECT_TRUE(lm.read_all_records().empty());
+
+    LogRecord first;
+    first.type = LogRecordType::Begin;
+    first.txn_id = 1;
+    lm.flush(lm.append_log(first));
+
+    ASSERT_EQ(lm.read_all_records().size(), 1u);
+
+    LogRecord second;
+    second.type = LogRecordType::Commit;
+    second.txn_id = 1;
+    lm.flush(lm.append_log(second));
+
+    std::vector<LogRecord> records = lm.read_all_records();
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_EQ(records[0].type, LogRecordType::Begin);
+    EXPECT_EQ(records[1].type, LogRecordType::Commit);
+}
+
+/**
+ * @brief read_all_records() round-trips every field of several different
+ *        LogRecordType records exactly, after flush() forces them to disk.
+ *
+ * Builds one record per LogRecordType that carries meaningful rid/table_name/
+ * tuple data (Begin, Commit, Insert, Delete, Update), each with distinct
+ * lsn/txn_id/rid/table_name content, flushes them all, then re-reads and
+ * checks every field - including old_tuple/new_tuple content, verified both
+ * by raw byte comparison (get_length()/get_data()) and by re-extracting
+ * column Values with the same Schema used to build them.
+ */
+TEST_F(LogManagerTest, ReadAllRecordsRoundTripsEveryFieldForMixedRecordTypes) {
+    LogManager lm(log_path_.string());
+
+    // Two-column schema (INTEGER, VARCHAR) so old_tuple/new_tuple exercise
+    // both a fixed-size and a variable-content column.
+    Schema schema(std::vector<Column>{
+        Column("id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true),
+        Column("name", /*length=*/16, /*nullable=*/true, /*primary_key=*/false),
+    });
+
+    LogRecord begin_rec;
+    begin_rec.txn_id = 100;
+    begin_rec.type = LogRecordType::Begin;
+    begin_rec.prev_lsn = INVALID_LSN;
+    const lsn_t begin_lsn = lm.append_log(begin_rec);
+
+    Tuple insert_new(std::vector<Value>{Value(int32_t{1}), Value(std::string("alice"))}, &schema);
+    LogRecord insert_rec;
+    insert_rec.txn_id = 100;
+    insert_rec.type = LogRecordType::Insert;
+    insert_rec.prev_lsn = begin_lsn;
+    insert_rec.rid = RID{7, 3};
+    insert_rec.table_name = "accounts";
+    insert_rec.new_tuple = insert_new;
+    const lsn_t insert_lsn = lm.append_log(insert_rec);
+
+    Tuple delete_old(std::vector<Value>{Value(int32_t{2}), Value(std::string("bob"))}, &schema);
+    LogRecord delete_rec;
+    delete_rec.txn_id = 100;
+    delete_rec.type = LogRecordType::Delete;
+    delete_rec.prev_lsn = insert_lsn;
+    delete_rec.rid = RID{8, 4};
+    delete_rec.table_name = "users";
+    delete_rec.old_tuple = delete_old;
+    const lsn_t delete_lsn = lm.append_log(delete_rec);
+
+    Tuple update_old(std::vector<Value>{Value(int32_t{3}), Value(std::string("carl"))}, &schema);
+    Tuple update_new(std::vector<Value>{Value(int32_t{3}), Value(std::string("carla"))}, &schema);
+    LogRecord update_rec;
+    update_rec.txn_id = 100;
+    update_rec.type = LogRecordType::Update;
+    update_rec.prev_lsn = delete_lsn;
+    update_rec.rid = RID{9, 5};
+    update_rec.table_name = "profiles";
+    update_rec.old_tuple = update_old;
+    update_rec.new_tuple = update_new;
+    const lsn_t update_lsn = lm.append_log(update_rec);
+
+    LogRecord commit_rec;
+    commit_rec.txn_id = 100;
+    commit_rec.type = LogRecordType::Commit;
+    commit_rec.prev_lsn = update_lsn;
+    const lsn_t commit_lsn = lm.append_log(commit_rec);
+
+    lm.flush(commit_lsn);
+
+    std::vector<LogRecord> records = lm.read_all_records();
+    ASSERT_EQ(records.size(), 5u);
+
+    // --- Begin ---
+    EXPECT_EQ(records[0].lsn, begin_lsn);
+    EXPECT_EQ(records[0].txn_id, 100);
+    EXPECT_EQ(records[0].type, LogRecordType::Begin);
+    EXPECT_EQ(records[0].prev_lsn, INVALID_LSN);
+    EXPECT_EQ(records[0].rid.page_id, RID{}.page_id);
+    EXPECT_TRUE(records[0].table_name.empty());
+
+    // --- Insert ---
+    const LogRecord& r_insert = records[1];
+    EXPECT_EQ(r_insert.lsn, insert_lsn);
+    EXPECT_EQ(r_insert.txn_id, 100);
+    EXPECT_EQ(r_insert.type, LogRecordType::Insert);
+    EXPECT_EQ(r_insert.prev_lsn, begin_lsn);
+    EXPECT_EQ(r_insert.rid.page_id, 7);
+    EXPECT_EQ(r_insert.rid.slot_num, 3u);
+    EXPECT_EQ(r_insert.table_name, "accounts");
+    ASSERT_EQ(r_insert.new_tuple.get_length(), insert_new.get_length());
+    EXPECT_EQ(std::memcmp(r_insert.new_tuple.get_data(), insert_new.get_data(), insert_new.get_length()), 0);
+    EXPECT_EQ(r_insert.new_tuple.get_value(&schema, 0).get_integer(), 1);
+    EXPECT_EQ(r_insert.new_tuple.get_value(&schema, 1).get_varchar(), "alice");
+
+    // --- Delete ---
+    const LogRecord& r_delete = records[2];
+    EXPECT_EQ(r_delete.lsn, delete_lsn);
+    EXPECT_EQ(r_delete.type, LogRecordType::Delete);
+    EXPECT_EQ(r_delete.prev_lsn, insert_lsn);
+    EXPECT_EQ(r_delete.rid.page_id, 8);
+    EXPECT_EQ(r_delete.rid.slot_num, 4u);
+    EXPECT_EQ(r_delete.table_name, "users");
+    ASSERT_EQ(r_delete.old_tuple.get_length(), delete_old.get_length());
+    EXPECT_EQ(std::memcmp(r_delete.old_tuple.get_data(), delete_old.get_data(), delete_old.get_length()), 0);
+    EXPECT_EQ(r_delete.old_tuple.get_value(&schema, 0).get_integer(), 2);
+    EXPECT_EQ(r_delete.old_tuple.get_value(&schema, 1).get_varchar(), "bob");
+
+    // --- Update ---
+    const LogRecord& r_update = records[3];
+    EXPECT_EQ(r_update.lsn, update_lsn);
+    EXPECT_EQ(r_update.type, LogRecordType::Update);
+    EXPECT_EQ(r_update.prev_lsn, delete_lsn);
+    EXPECT_EQ(r_update.rid.page_id, 9);
+    EXPECT_EQ(r_update.rid.slot_num, 5u);
+    EXPECT_EQ(r_update.table_name, "profiles");
+    ASSERT_EQ(r_update.old_tuple.get_length(), update_old.get_length());
+    EXPECT_EQ(std::memcmp(r_update.old_tuple.get_data(), update_old.get_data(), update_old.get_length()), 0);
+    ASSERT_EQ(r_update.new_tuple.get_length(), update_new.get_length());
+    EXPECT_EQ(std::memcmp(r_update.new_tuple.get_data(), update_new.get_data(), update_new.get_length()), 0);
+    EXPECT_EQ(r_update.old_tuple.get_value(&schema, 1).get_varchar(), "carl");
+    EXPECT_EQ(r_update.new_tuple.get_value(&schema, 1).get_varchar(), "carla");
+
+    // --- Commit ---
+    const LogRecord& r_commit = records[4];
+    EXPECT_EQ(r_commit.lsn, commit_lsn);
+    EXPECT_EQ(r_commit.type, LogRecordType::Commit);
+    EXPECT_EQ(r_commit.prev_lsn, update_lsn);
+    EXPECT_TRUE(r_commit.table_name.empty());
+}
+
+/**
+ * @brief read_all_records() does not include records still sitting in
+ *        log_buffer_ that were never flushed.
+ *
+ * Flushes one record first (so the file is non-empty), then appends several
+ * more WITHOUT flushing them - read_all_records() must report only the
+ * already-flushed record, proving it reads exclusively from disk, not from
+ * the in-memory buffer.
+ */
+TEST_F(LogManagerTest, ReadAllRecordsExcludesUnflushedBufferedRecords) {
+    LogManager lm(log_path_.string());
+
+    LogRecord flushed_rec;
+    flushed_rec.txn_id = 1;
+    flushed_rec.type = LogRecordType::Begin;
+    const lsn_t flushed_lsn = lm.append_log(flushed_rec);
+    lm.flush(flushed_lsn);
+
+    // These three are appended but never flushed.
+    for (int i = 0; i < 3; ++i) {
+        LogRecord unflushed_rec;
+        unflushed_rec.txn_id = 1;
+        unflushed_rec.type = LogRecordType::Insert;
+        unflushed_rec.rid = RID{i, 0};
+        lm.append_log(unflushed_rec);
+    }
+
+    std::vector<LogRecord> records = lm.read_all_records();
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_EQ(records[0].lsn, flushed_lsn);
+    EXPECT_EQ(records[0].type, LogRecordType::Begin);
+}
+
+/**
+ * @brief A record with an empty table_name (e.g. Begin/Commit/Abort) does not
+ *        corrupt the read of the NEXT record after it.
+ *
+ * Writes Begin (empty table_name) immediately followed by an Insert (
+ * non-empty table_name) and flushes both, then confirms read_all_records()
+ * recovers both correctly - in particular that the Insert's table_name and
+ * rid were not shifted by an off-by-one in the zero-length-prefix path.
+ */
+TEST_F(LogManagerTest, RecordWithEmptyTableNameDoesNotCorruptNextRecord) {
+    LogManager lm(log_path_.string());
+
+    LogRecord begin_rec;
+    begin_rec.txn_id = 1;
+    begin_rec.type = LogRecordType::Begin;
+    const lsn_t begin_lsn = lm.append_log(begin_rec);
+
+    LogRecord insert_rec;
+    insert_rec.txn_id = 1;
+    insert_rec.type = LogRecordType::Insert;
+    insert_rec.rid = RID{42, 9};
+    insert_rec.table_name = "widgets";
+    const lsn_t insert_lsn = lm.append_log(insert_rec);
+
+    lm.flush(insert_lsn);
+
+    std::vector<LogRecord> records = lm.read_all_records();
+    ASSERT_EQ(records.size(), 2u);
+
+    EXPECT_EQ(records[0].lsn, begin_lsn);
+    EXPECT_TRUE(records[0].table_name.empty());
+
+    EXPECT_EQ(records[1].lsn, insert_lsn);
+    EXPECT_EQ(records[1].table_name, "widgets");
+    EXPECT_EQ(records[1].rid.page_id, 42);
+    EXPECT_EQ(records[1].rid.slot_num, 9u);
+}
+
+/**
+ * @brief The destructor flushes every still-buffered record (not just the
+ *        most recent one) before closing the file.
+ *
+ * Appends two records and deliberately never calls flush(); destroying the
+ * LogManager (via an explicit nested scope) must flush both per this
+ * round's new destructor behavior (see log_manager.hpp's docblock). A fresh
+ * LogManager re-opened against the SAME file path must then see both
+ * records via read_all_records() - proving neither was silently dropped.
+ */
+TEST_F(LogManagerTest, DestructorFlushesAllUnflushedRecordsNotJustLatest) {
+    lsn_t lsn1 = INVALID_LSN;
+    lsn_t lsn2 = INVALID_LSN;
+    {
+        LogManager lm(log_path_.string());
+
+        LogRecord rec1;
+        rec1.txn_id = 21;
+        rec1.type = LogRecordType::Begin;
+        lsn1 = lm.append_log(rec1);
+
+        LogRecord rec2;
+        rec2.txn_id = 21;
+        rec2.type = LogRecordType::Insert;
+        rec2.rid = RID{3, 1};
+        rec2.table_name = "orders";
+        lsn2 = lm.append_log(rec2);
+
+        // Intentionally no flush() call - the destructor (end of this
+        // scope) must flush both records on its own.
+    }
+
+    // Re-open a NEW LogManager against the same file to read back what the
+    // destructor above actually persisted.
+    LogManager reopened(log_path_.string());
+    std::vector<LogRecord> records = reopened.read_all_records();
+
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_EQ(records[0].lsn, lsn1);
+    EXPECT_EQ(records[0].type, LogRecordType::Begin);
+    EXPECT_EQ(records[1].lsn, lsn2);
+    EXPECT_EQ(records[1].type, LogRecordType::Insert);
+    EXPECT_EQ(records[1].table_name, "orders");
+    EXPECT_EQ(records[1].rid.page_id, 3);
+    EXPECT_EQ(records[1].rid.slot_num, 1u);
+}
+
+/**
+ * @brief A fresh LogManager constructed over a file that already has
+ *        durable records does NOT resume LSN numbering from where the
+ *        previous LogManager left off - next_lsn_ always starts at 0 for a
+ *        newly constructed instance, regardless of file content.
+ *
+ * WHY this test exists (documenting actual, not assumed, behavior): per
+ * log_manager.cpp's constructor, next_lsn_ is a freshly default-initialized
+ * std::atomic<lsn_t>{0} member with no logic that inspects the just-opened
+ * file to compute a resume point. This means a second LogManager re-opened
+ * against a file already containing records 0..N will re-assign LSNs
+ * starting at 0 again, colliding with the previous instance's numbering.
+ * There is no RecoveryManager yet to need a correct resume point (that is
+ * explicitly future work - see log_manager.hpp), so this test exists only
+ * to pin down the CURRENT behavior and fail loudly if it silently changes
+ * (e.g. if a future patch adds resume logic without updating this test).
+ */
+TEST_F(LogManagerTest, ReopenedLogManagerRestartsLsnNumberingFromZero) {
+    lsn_t first_instance_lsn2 = INVALID_LSN;
+    {
+        LogManager lm(log_path_.string());
+
+        LogRecord rec1;
+        rec1.txn_id = 1;
+        rec1.type = LogRecordType::Begin;
+        const lsn_t lsn1 = lm.append_log(rec1);
+
+        LogRecord rec2;
+        rec2.txn_id = 1;
+        rec2.type = LogRecordType::Commit;
+        first_instance_lsn2 = lm.append_log(rec2);
+
+        lm.flush(first_instance_lsn2);
+        EXPECT_LT(lsn1, first_instance_lsn2);
+    }
+
+    // Re-open a NEW LogManager against the same (non-empty) file.
+    LogManager reopened(log_path_.string());
+
+    LogRecord rec3;
+    rec3.txn_id = 2;
+    rec3.type = LogRecordType::Begin;
+    const lsn_t lsn3 = reopened.append_log(rec3);
+
+    // Document the ACTUAL behavior: the new instance's first assigned LSN
+    // is 0 again (the same starting point as any brand-new LogManager),
+    // not first_instance_lsn2 + 1. If this ever changes (e.g. a future
+    // RecoveryManager-driven fix scans the file to resume numbering), this
+    // assertion should be updated deliberately rather than silently broken.
+    EXPECT_EQ(lsn3, 0);
+
+    // Flushing and reading back must still work normally after the reopen,
+    // appending after whatever was already in the file rather than
+    // overwriting it.
+    reopened.flush(lsn3);
+    std::vector<LogRecord> records = reopened.read_all_records();
+    ASSERT_EQ(records.size(), 3u);
+    EXPECT_EQ(records[2].lsn, lsn3);
+    EXPECT_EQ(records[2].txn_id, 2);
 }
 
 // ===========================================================================

@@ -59,155 +59,147 @@ if __name__ == "__main__":
 
     rivit = [
         "## Summary",
-        "This session implemented Phase 6 / Module 11 (REPL/CLI) and, "
-        "in parallel, the Executor-TransactionManager integration that "
-        "was explicitly deferred from the previous session (Modules "
-        "9-10). The REPL is an interactive read-SQL-execute-print loop "
-        "(src/shell/repl.hpp/cpp, src/main.cpp) that owns the full "
-        "module stack for one open database file - DiskManager -> "
-        "BufferPoolManager -> Catalog -> LogManager -> LockManager -> "
-        "TransactionManager -> ExecutorEngine - and supports five "
-        "meta-commands (.tables/.schema/.indexes/.help/.quit) plus "
-        "ordinary SQL. The integration wires SeqScan/IndexScan to take "
-        "shared row locks and Insert/Update/Delete to take exclusive "
-        "locks, append WAL records, and record write-set entries, all "
-        "gated behind an optional Transaction* so every pre-existing "
-        "test (which never sets it) is unaffected. ExecutorEngine now "
-        "optionally takes a TransactionManager* and wraps every "
-        "statement in its own implicit begin()/commit()/abort(), since "
-        "the SQL grammar has no explicit BEGIN/COMMIT yet. Both halves "
-        "were built by 4 parallel Wave-2 agents against a small Wave-0/"
-        "1 prerequisite (ExecutorContext extension, ExecutorEngine's "
-        "execute_with_schema(), the frozen repl.hpp). Final result: "
-        "513/513 tests pass.",
+        "This session added ARIES-style crash recovery (RecoveryManager, "
+        "undo-only - no redo pass) on top of the previous session's "
+        "explicit BEGIN/COMMIT/ROLLBACK support, plus a fundamental "
+        "gap discovered and closed along the way: the Catalog's table "
+        "metadata was purely in-memory and never survived a restart, "
+        "which would have made recovery untestable against a real "
+        "database file. Also fixed a long-standing gap where "
+        "ExecutorEngine's implicit per-statement abort never undid a "
+        "partially-written statement's own changes. A manual end-to-end "
+        "smoke test of the built minidb.exe then surfaced a real, "
+        "previously invisible bug in the underlying WAL write path "
+        "(see 'Critical bug fix' below) that no automated test had "
+        "caught, despite 582/582 tests passing beforehand.",
         "",
-        "## Files created - Module 11 (REPL/CLI)",
-        "- src/shell/repl.hpp - REPL class: owns the full dependency "
-        "chain (the original suunnitelma sketch showed only an "
-        "ExecutorEngine member, which cannot work standalone since "
-        "ExecutorEngine borrows non-owning pointers); run() reads "
-        "lines, buffers until a trailing ';', routes '.'-prefixed "
-        "lines to meta-commands immediately",
-        "- src/shell/repl.cpp - full implementation: execute_and_print "
-        "catches ParseError/PlanError/ExecutionError and prints a "
-        "one-line message instead of crashing the session; print_table "
-        "renders a header + Value::to_string() per cell + row count",
-        "- src/shell/README.md - module overview",
-        "- src/main.cpp - entry point; takes db_path from argv[1] with "
-        "a relative default (\"minidb.db\"), never a hardcoded "
-        "user-specific path",
-        "- tests/shell/repl_logic_test.cpp - 19 tests (construction "
-        "against fresh/reopened temp files, trim() and "
-        "type_to_string() helper coverage)",
-        "",
-        "## Files created - Executor-TransactionManager integration",
-        "- tests/concurrency/executor_transaction_integration_test.cpp "
-        "- 23 tests covering auto-commit-per-statement, WAL file "
-        "growth, insert/update/delete visibility across statements, "
-        "a thrown statement not blocking subsequent ones, two "
-        "ExecutorEngine instances updating different rows concurrently "
-        "without blocking, and backward compatibility with no "
-        "TransactionManager at all",
+        "## Files created",
+        "- src/concurrency/recovery_manager.hpp/.cpp - RecoveryManager: "
+        "analysis_pass() classifies every txn_id in the WAL as a winner "
+        "(has a Commit record) or loser (does not); undo_pass() replays "
+        "each loser's writes in reverse, deleting Inserts, restoring "
+        "Updates' old_tuple, and re-inserting Deletes' old_tuple - the "
+        "same logic ExecutorEngine already used for ROLLBACK and "
+        "implicit abort, reused here for a fresh-process recovery pass",
+        "- tests/concurrency/recovery_test.cpp - 12 tests simulating a "
+        "real crash via non-RAII raw pointers (deliberately skipping "
+        "BufferPoolManager/LogManager destructors at the 'crash point', "
+        "then reopening fresh instances against the same files)",
         "",
         "## Files modified",
-        "- src/executor/executor.hpp - ExecutorContext gained optional "
-        "Transaction*/LockManager*/LogManager* fields, all defaulting "
-        "to nullptr",
-        "- src/executor/executor_engine.hpp/cpp - new optional "
-        "TransactionManager* constructor parameter; new "
-        "execute_with_schema() (added for the REPL's column headers); "
-        "run() begins/commits/aborts a Transaction around each "
-        "statement when a TransactionManager is configured",
-        "- src/executor/seq_scan_executor.cpp, index_scan_executor.cpp "
-        "- take a shared lock on every row read, when ctx_->txn is set",
-        "- src/executor/insert_executor.cpp, update_executor.cpp, "
-        "delete_executor.cpp - take an exclusive lock, append a WAL "
-        "record, and record a write-set entry around their mutation, "
-        "when ctx_->txn is set",
-        "- src/concurrency/transaction_manager.hpp/cpp - added "
-        "get_lock_manager()/get_log_manager() accessors (see bug fix "
-        "below)",
-        "- src/catalog/catalog.hpp/cpp - added get_table_names() for "
-        "the REPL's .tables command",
-        "- CMakeLists.txt - new minidb_shell library + minidb "
-        "executable + repl_logic_test + "
-        "executor_transaction_integration_test; reordered Module 10's "
-        "block before Module 9's so minidb_executor can link "
-        "minidb_concurrency",
+        "- src/concurrency/log_record.hpp/.cpp - LogRecord gained a "
+        "table_name field, needed so recovery knows which table a "
+        "loser's write belongs to without any other state",
+        "- src/concurrency/log_manager.hpp/.cpp - destructor now flushes "
+        "any still-buffered records before closing; new "
+        "read_all_records() for analysis_pass() to scan the whole WAL",
+        "- src/executor/insert_executor.cpp/update_executor.cpp/"
+        "delete_executor.cpp - each now stamps record.table_name",
+        "- src/executor/executor_engine.hpp/.cpp - run()'s catch block "
+        "and handle_rollback() now always undo a transaction's writes "
+        "before aborting it, even for an implicit single-statement "
+        "transaction that throws partway through (previously only "
+        "explicit ROLLBACK undid anything)",
+        "- src/catalog/catalog.hpp/.cpp - new table-metadata persistence: "
+        "page_id 1 is reserved as the system catalog page; the "
+        "constructor loads existing metadata if the database file "
+        "already has pages, or initializes an empty catalog page "
+        "otherwise; create_table()/drop_table() rewrite the whole "
+        "catalog (chained across pages if needed) on every change. "
+        "Indexes are explicitly NOT persisted in this round.",
+        "- src/buffer/buffer_pool_manager.hpp/.cpp - new get_num_pages() "
+        "so Catalog can tell a fresh database file from an existing one",
+        "- src/shell/repl.cpp - wires RecoveryManager::recover() into "
+        "the REPL constructor, right after Catalog/LogManager/"
+        "BufferPoolManager exist and before LockManager/"
+        "TransactionManager/ExecutorEngine",
+        "- CMakeLists.txt - new recovery_test target; moved catalog_test "
+        "after minidb_table's definition since its new persistence "
+        "tests need a real TableHeap to read rows back",
         "",
-        "## Bug fix - ExecutorEngine never wired lock_manager/log_manager",
-        "The integration-test agent caught, before any test even ran, "
-        "that ExecutorEngine::run() set ctx_.txn from "
-        "txn_manager_->begin() but never set ctx_.lock_manager or "
-        "ctx_.log_manager - TransactionManager exposed no accessor for "
-        "its own private LogManager*/LockManager* members, so there "
-        "was no way for ExecutorEngine to reach them. Every executor's "
-        "new locking/logging code only checked `ctx_->txn != nullptr` "
-        "before calling into ctx_->lock_manager/ctx_->log_manager, so "
-        "this would have null-pointer-dereferenced on the very first "
-        "transactional statement. Fixed by adding "
-        "get_lock_manager()/get_log_manager() to TransactionManager and "
-        "having ExecutorEngine::run() pull both from the same "
-        "TransactionManager* it already holds - guaranteeing they can "
-        "never drift out of sync with the instance commit()/abort() "
-        "actually releases locks and flushes through.",
+        "## Critical bug fix - read_all_records() silently broke all later writes",
+        "A manual smoke test (CREATE TABLE/INSERT/INSERT/BEGIN/INSERT/"
+        ".quit, then restart and SELECT) showed an uncommitted "
+        "transaction's row surviving a restart, contradicting the "
+        "passing recovery_test.cpp suite. Root cause: read_all_records() "
+        "always exits its read loop by reading past end-of-file, which "
+        "leaves eofbit/failbit set on the underlying std::fstream. A "
+        "stream with failbit set silently no-ops every later operation - "
+        "including the seekp()/write() calls flush() performs - until "
+        "explicitly cleared, and the function never cleared it before "
+        "returning. RecoveryManager calls read_all_records() once at "
+        "REPL startup, before any statement has been logged; every "
+        "append_log()/flush() call for the rest of that process's "
+        "lifetime then silently stopped reaching disk, with no "
+        "exception anywhere to reveal it. This was invisible to every "
+        "existing test, since none of them write through the same "
+        "LogManager instance after reading from it. Fixed with a single "
+        "log_file_.clear() at the end of read_all_records(). Verified "
+        "by rebuilding minidb.exe and rerunning the exact smoke test: "
+        "the uncommitted row is now correctly undone on restart, and "
+        "the database remains fully writable afterward (confirmed with "
+        "a follow-up INSERT and UPDATE in the same restarted session). "
+        "Added 2 regression tests asserting writes still persist after "
+        "an earlier read_all_records() call.",
         "",
-        "## Test-writing lessons (4 test fixes after the first failing run)",
-        "- This project's SQL grammar (Module 7's BinaryOp) has no "
-        "arithmetic operator (+/-/*//) - only comparison and logical "
-        "operators. A test using `UPDATE ... SET balance = balance + "
-        "1` silently did nothing useful rather than throwing (the "
-        "+ token simply isn't part of any valid expression production); "
-        "fixed by using two literal-constant UPDATEs instead, which "
-        "tests the same underlying claim (sequential updates on one "
-        "row don't block each other).",
-        "- 3 tests expected ExecutionError for a missing table/column, "
-        "but the Planner (Module 8) already validates table/column "
-        "existence and throws PlanError before the statement ever "
-        "reaches an executor - the executors' own equivalent checks "
-        "are effectively unreachable through the full ExecutorEngine "
-        "pipeline (they only fire for a hand-built PlanNode that "
-        "bypasses the Planner, as a few older executor-level tests "
-        "already do). Fixed by expecting PlanError and updating each "
-        "test's comment to describe what is actually being proven "
-        "(a statement rejected before begin() leaves nothing to block "
-        "a later one).",
+        "## Other bug fixes",
+        "- Lock leak on secondary exception: if undo (during ROLLBACK "
+        "or implicit abort) itself threw - e.g. an index existed on a "
+        "VARCHAR column the original write's own index loop had already "
+        "failed on - the abort() call that releases locks was skipped, "
+        "permanently leaking the lock and hanging any later statement "
+        "on the same row. Fixed by wrapping undo in try/catch in both "
+        "call sites so abort() always runs, re-throwing the original "
+        "(or undo's own) exception afterward.",
+        "- Undo logic in both ExecutorEngine and RecoveryManager now "
+        "gates every index-key computation behind a TypeId::INTEGER/"
+        "BIGINT check, so undo never re-throws on an index whose entry "
+        "was never created by the original (also-throwing) write.",
+        "- A rid_remap map is threaded through both undo loops: since "
+        "this storage engine never reuses a deleted slot, undoing a "
+        "Delete by re-inserting always produces a new RID, and any "
+        "earlier write on the same logical row (replayed later in the "
+        "reverse-order loop) must redirect through this map to find the "
+        "row's current physical location.",
         "",
         "## Agents used",
-        "- Wave 1 (1 agent): frozen src/shell/repl.hpp + README",
-        "- Wave 2 (4 parallel agents): REPL implementation (repl.cpp + "
-        "main.cpp + tests); scan-executor shared locking; DML-executor "
-        "exclusive locking + WAL + write-set; integration test file",
-        "- 1 follow-up fix (orchestrator, not delegated - small and "
-        "mechanical): TransactionManager accessor gap + 4 test-"
-        "expectation corrections",
-        "The integration-test agent's most valuable contribution was "
-        "catching the lock_manager/log_manager wiring gap purely by "
-        "reading the actual current executor code rather than trusting "
-        "the summary it was given - exactly the kind of bug a test-"
-        "focused agent should be expected to surface.",
+        "- Wave 0 (orchestrator, not delegated): LogRecord.table_name, "
+        "LogManager read-back/destructor-flush, implicit-abort undo fix",
+        "- Wave 1 (orchestrator, not delegated): frozen RecoveryManager "
+        "header contract",
+        "- Wave 2 (3 parallel agents): Module 10 prerequisite tests; "
+        "RecoveryManager implementation; recovery_test.cpp integration "
+        "tests",
+        "- Catalog persistence (1 agent): page 1 convention, "
+        "load_catalog()/persist_catalog()/initialize_empty_catalog(), "
+        "10 new catalog_test.cpp tests",
+        "- Several follow-up fixes (orchestrator, not delegated): the "
+        "lock-leak hang bug, the CMake link-ordering issue, and the "
+        "read_all_records() failbit bug diagnosed via the manual "
+        "smoke test above",
         "",
         "## Test results (ctest)",
-        "513/513 tests passed (~6.4s total), up from 479/479 before "
+        "584/584 tests passed (~7.5s total), up from 548/548 before "
         "this session:",
-        "- 19 new REPL tests (construction, trim/type_to_string helpers)",
-        "- 23 new Executor-TransactionManager integration tests",
-        "- 479/479 pre-existing tests still pass (no regressions)",
-        "Build: cmake --build build, no warnings "
-        "(-Wall -Wextra -Wpedantic). A manual smoke test of the built "
-        "minidb.exe (CREATE TABLE, INSERT, .tables, .schema, SELECT, "
-        "UPDATE, DELETE, .indexes, .help, .quit, piped via stdin) "
-        "confirmed correct end-to-end behavior beyond what ctest alone "
-        "covers.",
+        "- 12 new RecoveryManager integration tests",
+        "- 10 new Catalog persistence tests (including a 250-table "
+        "multi-page-chaining test)",
+        "- 6 new implicit-abort-undo tests",
+        "- 6 new LogManager read-back/destructor-flush tests, including "
+        "2 regression tests for the read_all_records() bug",
+        "- 548/548 pre-existing tests still pass (no regressions)",
+        "Build: cmake --build build, zero warnings "
+        "(-Wall -Wextra -Wpedantic). A manual smoke test of the rebuilt "
+        "minidb.exe across a real process restart (CREATE TABLE, two "
+        "committed INSERTs, an uncommitted explicit BEGIN/INSERT, "
+        ".quit, restart, SELECT) confirmed the uncommitted row is "
+        "correctly undone and the database remains fully writable "
+        "afterward - this is exactly the bug the fix above resolved.",
         "",
         "## Security and validation checks",
-        "- main.cpp takes its database path from argv[1] with a "
-        "relative default, never a hardcoded absolute or user-specific "
-        "path.",
-        "- Every new locking/logging code path is gated behind "
-        "`ctx_->txn != nullptr`, so a misconfigured caller gets the "
-        "pre-integration (no locking, no logging) behavior rather than "
-        "a crash.",
+        "- No new user-facing input surface; recovery and catalog "
+        "persistence run automatically at startup with no new "
+        "parameters from the user.",
         "- Confirmed CLAUDE.md remains excluded from git via "
         ".gitignore (git ls-files shows no match) before pushing.",
         "- No new third-party dependencies were introduced.",
@@ -217,27 +209,21 @@ if __name__ == "__main__":
         "v1.15.2 (FetchContent), unchanged from prior sessions.",
         "",
         "## Open tasks / next steps",
-        "- Commit e2297af pushed to GitHub (origin/master).",
-        "- RecoveryManager (ARIES-style crash recovery) remains "
-        "deferred to a future module.",
-        "- TransactionManager::abort() still does not undo row "
-        "mutations already performed before a statement threw - this "
-        "is the same documented limitation as before, now also "
-        "inherited by the REPL and ExecutorEngine's implicit abort().",
-        "- No explicit BEGIN/COMMIT/ROLLBACK SQL syntax exists yet - "
-        "every statement auto-commits individually; a future module "
-        "could extend the grammar to support real multi-statement "
-        "transactions.",
+        "- RecoveryManager is undo-only by design (no redo pass) - "
+        "BufferPoolManager already flushes all dirty pages on a clean "
+        "shutdown, and a real redo pass would need a new low-level "
+        "TablePage capability (writing a tuple at an exact, possibly "
+        "not-yet-allocated slot) that was deliberately deferred.",
+        "- Indexes are not persisted by Catalog yet - every index must "
+        "be recreated with CREATE INDEX after a restart.",
+        "- No nested/savepoint transactions and no BEGIN TRANSACTION/"
+        "START TRANSACTION syntax variants - both still out of scope.",
         "- No JOIN/GROUP BY support yet at the parser level.",
-        "- All 24 modules in the original suunnitelma are now either "
-        "complete or explicitly deferred (RecoveryManager); remaining "
-        "work is integration tests / benchmarks (Phase 6's other two "
-        "items) or returning to the deferred RecoveryManager.",
     ]
 
     polku = luo_sessioraportti(
-        "MiniDB - coding session: Phase 6 Module 11 - REPL/CLI + "
-        "Executor-TransactionManager integration",
+        "MiniDB - coding session: crash recovery (RecoveryManager) + "
+        "Catalog persistence",
         rivit,
         project_root / "reports",
     )

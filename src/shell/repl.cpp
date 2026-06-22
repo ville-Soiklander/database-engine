@@ -15,6 +15,7 @@
 #include <iostream>
 #include <sstream>
 
+#include "concurrency/recovery_manager.hpp"
 #include "executor/execution_error.hpp"
 #include "parser/parse_error.hpp"
 #include "planner/plan_error.hpp"
@@ -111,6 +112,18 @@ REPL::REPL(const std::string& db_path) {
     bpm_ = std::make_unique<BufferPoolManager>(kReplBufferPoolSize, disk_manager_.get());
     catalog_ = std::make_unique<Catalog>(bpm_.get());
     log_manager_ = std::make_unique<LogManager>(db_path + ".wal");
+
+    // WHY recovery runs here, right after Catalog/LogManager/BufferPoolManager
+    // exist but before TransactionManager/ExecutorEngine are constructed:
+    // RecoveryManager::recover() must undo every "loser" transaction's
+    // writes (left behind by a previous, uncleanly-terminated process)
+    // before this session accepts a single new statement - see
+    // recovery_manager.hpp's class docs. RecoveryManager itself is
+    // stateless after recover() returns, so a local, non-owned instance is
+    // enough; nothing needs to keep it alive for the REPL's lifetime.
+    RecoveryManager recovery_manager(log_manager_.get(), catalog_.get(), bpm_.get());
+    recovery_manager.recover();
+
     lock_manager_ = std::make_unique<LockManager>();
     txn_manager_ = std::make_unique<TransactionManager>(log_manager_.get(), lock_manager_.get());
     engine_ = std::make_unique<ExecutorEngine>(catalog_.get(), bpm_.get(), txn_manager_.get());

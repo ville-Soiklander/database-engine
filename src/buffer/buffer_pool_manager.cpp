@@ -312,4 +312,8 @@ size_t BufferPoolManager::get_pool_size() const {
     return pool_size_;
 }
 
+page_id_t BufferPoolManager::get_num_pages() const {
+    return disk_manager_->get_num_pages();
+}
+
 }  // namespace minidb

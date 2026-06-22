@@ -133,6 +133,7 @@ bool UpdateExecutor::next(Tuple* /*tuple*/) {
             record.txn_id = ctx_->txn->get_txn_id();
             record.type = LogRecordType::Update;
             record.rid = rid;
+            record.table_name = plan_->table_name;
             record.old_tuple = old_tuple_copy;
             record.new_tuple = new_tuple;
             ctx_->log_manager->append_log(record);

@@ -1,4 +1,5 @@
 #pragma once
+#include <string>
 #include "common/types.hpp"
 #include "storage/tuple.hpp"
 
@@ -73,6 +74,20 @@ struct LogRecord {
 
     /** The row affected, for Insert/Delete/Update records. Unused (default RID) for Begin/Commit/Abort/Checkpoint. */
     RID rid{};
+
+    /**
+     * @brief Name of the table @c rid belongs to, for Insert/Delete/Update
+     *        records. Empty for Begin/Commit/Abort/Checkpoint.
+     *
+     * WHY this field exists: a live Transaction's WriteRecord (see
+     * concurrency/transaction.hpp) carries the same information for
+     * in-process undo (e.g. an explicit ROLLBACK). A LogRecord needs its
+     * own copy because a future RecoveryManager reads LogRecords back from
+     * disk after a crash, when no live Transaction/WriteRecord exists
+     * anymore - without this field, recovery would have no way to find the
+     * right Catalog/TableHeap for a given rid.
+     */
+    std::string table_name;
 
     /** The row's content before the change, for Delete/Update (used for undo). Default (empty) Tuple otherwise. */
     Tuple old_tuple;

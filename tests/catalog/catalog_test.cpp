@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <memory>
@@ -13,6 +14,9 @@
 #include "common/config.hpp"
 #include "common/types.hpp"
 #include "storage/disk_manager.hpp"
+#include "storage/table_heap.hpp"
+#include "storage/tuple.hpp"
+#include "storage/value.hpp"
 
 // This test file targets only the public, locked interface of
 // catalog.hpp (see src/catalog/README.md). The implementation
@@ -452,4 +456,426 @@ TEST_F(CatalogTest, DropTableIsIdempotentNoOpForMissingTable) {
     EXPECT_NO_THROW(catalog_->drop_table("never_existed"));
 
     EXPECT_EQ(catalog_->get_table("temp_table2"), nullptr);
+}
+
+// ---------------------------------------------------------------------
+// Table metadata persistence (page 1 convention) - new tests below.
+//
+// These tests exercise Catalog's on-disk persistence of table metadata
+// (see catalog.hpp's "Table metadata persistence" class-level docs):
+// load_catalog()/persist_catalog()/initialize_empty_catalog(), the
+// constructor's load-vs-initialize branch on bpm_->get_num_pages(), and
+// the resulting durability of name/schema/first_page_id/oid across a
+// clean process restart (modeled here as destroying and recreating the
+// DiskManager/BufferPoolManager/Catalog trio against the same file path).
+// ---------------------------------------------------------------------
+
+namespace {
+
+/**
+ * @brief Asserts that two Schema objects describe identical columns.
+ *
+ * Compares every column's name/type/length/nullable/primary_key in
+ * declaration order, plus the overall column count. Used after a Catalog
+ * reload to confirm a table's schema round-tripped through
+ * persist_catalog()/load_catalog() byte-for-byte (semantically).
+ *
+ * @param expected The schema as originally constructed (before persisting).
+ * @param actual   The schema read back from a freshly reloaded Catalog.
+ */
+void ExpectSchemasEqual(const Schema& expected, const Schema& actual) {
+    ASSERT_EQ(expected.get_column_count(), actual.get_column_count());
+    for (uint32_t i = 0; i < expected.get_column_count(); ++i) {
+        const Column& exp_col = expected.get_column(i);
+        const Column& act_col = actual.get_column(i);
+        EXPECT_EQ(exp_col.name, act_col.name) << "column index " << i;
+        EXPECT_EQ(exp_col.type, act_col.type) << "column index " << i;
+        EXPECT_EQ(exp_col.length, act_col.length) << "column index " << i;
+        EXPECT_EQ(exp_col.nullable, act_col.nullable) << "column index " << i;
+        EXPECT_EQ(exp_col.primary_key, act_col.primary_key) << "column index " << i;
+    }
+}
+
+}  // namespace
+
+// Test 1: basic round-trip. Create one table with a multi-type,
+// multi-constraint schema, destroy the Catalog/BufferPoolManager (a clean
+// destructor run - not a crash simulation), reopen the same file with a
+// fresh BufferPoolManager + Catalog, and confirm get_table() returns a
+// TableInfo whose name/schema/first_page_id/oid exactly match the original.
+TEST_F(CatalogTest, TableMetadataSurvivesCleanReloadBasicRoundTrip) {
+    std::vector<Column> columns;
+    columns.emplace_back("id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true);
+    columns.emplace_back("balance", TypeId::BIGINT, /*nullable=*/false, /*primary_key=*/false);
+    columns.emplace_back("nickname", /*length=*/40, /*nullable=*/true, /*primary_key=*/false);
+    columns.emplace_back("is_active", TypeId::BOOLEAN, /*nullable=*/true, /*primary_key=*/false);
+    Schema schema(columns);
+
+    TableInfo* created = catalog_->create_table("accounts", schema);
+    ASSERT_NE(created, nullptr);
+    const page_id_t expected_first_page_id = created->first_page_id;
+    const table_oid_t expected_oid = created->oid;
+
+    // Clean shutdown: destroy Catalog then BufferPoolManager (flushes dirty
+    // pages), keep DiskManager's underlying file path around for reopening.
+    catalog_.reset();
+    bpm_.reset();
+
+    // Reopen the same file with a fresh BufferPoolManager (sharing the same
+    // DiskManager instance, which is still open) and a fresh Catalog.
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    TableInfo* reloaded = catalog_->get_table("accounts");
+    ASSERT_NE(reloaded, nullptr);
+    EXPECT_EQ(reloaded->name, "accounts");
+    EXPECT_EQ(reloaded->first_page_id, expected_first_page_id);
+    EXPECT_EQ(reloaded->oid, expected_oid);
+    ExpectSchemasEqual(schema, reloaded->schema);
+}
+
+// Test 2: multiple tables, each with a different schema, all survive a
+// reload - and get_table_names() reports every one of them afterward.
+TEST_F(CatalogTest, MultipleTablesWithDifferentSchemasSurviveReload) {
+    Schema schema_a(std::vector<Column>{
+        Column{"id", TypeId::INTEGER, false, true},
+    });
+    Schema schema_b(std::vector<Column>{
+        Column{"key", TypeId::BIGINT, false, true},
+        Column{"value", /*length=*/100, true, false},
+    });
+    Schema schema_c(std::vector<Column>{
+        Column{"x", TypeId::FLOAT, true, false},
+        Column{"y", TypeId::DOUBLE, true, false},
+        Column{"flag", TypeId::BOOLEAN, false, false},
+    });
+
+    ASSERT_NE(catalog_->create_table("table_a", schema_a), nullptr);
+    ASSERT_NE(catalog_->create_table("table_b", schema_b), nullptr);
+    ASSERT_NE(catalog_->create_table("table_c", schema_c), nullptr);
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    TableInfo* a = catalog_->get_table("table_a");
+    TableInfo* b = catalog_->get_table("table_b");
+    TableInfo* c = catalog_->get_table("table_c");
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(c, nullptr);
+    ExpectSchemasEqual(schema_a, a->schema);
+    ExpectSchemasEqual(schema_b, b->schema);
+    ExpectSchemasEqual(schema_c, c->schema);
+
+    std::vector<std::string> names = catalog_->get_table_names();
+    std::sort(names.begin(), names.end());
+    EXPECT_EQ(names, (std::vector<std::string>{"table_a", "table_b", "table_c"}));
+}
+
+// Test 3: oid continuity after reload. Tables created after a reload must
+// receive oids strictly higher than every oid assigned before the reload -
+// proving next_table_oid_ was recomputed from the loaded data (max seen + 1)
+// rather than reset to 0, which could otherwise collide with an existing oid.
+TEST_F(CatalogTest, OidAssignmentContinuesAfterReloadWithoutCollision) {
+    Schema schema = make_sample_schema();
+
+    TableInfo* t1 = catalog_->create_table("pre_reload_1", schema);
+    TableInfo* t2 = catalog_->create_table("pre_reload_2", schema);
+    TableInfo* t3 = catalog_->create_table("pre_reload_3", schema);
+    ASSERT_NE(t1, nullptr);
+    ASSERT_NE(t2, nullptr);
+    ASSERT_NE(t3, nullptr);
+
+    const table_oid_t max_oid_before_reload =
+        std::max({t1->oid, t2->oid, t3->oid});
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    TableInfo* post_reload = catalog_->create_table("post_reload", schema);
+    ASSERT_NE(post_reload, nullptr);
+
+    EXPECT_GT(post_reload->oid, max_oid_before_reload);
+}
+
+// Test 4: get_table(table_oid_t) - not just the name-based overload - also
+// returns the correct TableInfo* after a reload.
+TEST_F(CatalogTest, GetTableByOidWorksAfterReload) {
+    Schema schema = make_sample_schema();
+    TableInfo* created = catalog_->create_table("by_oid_table", schema);
+    ASSERT_NE(created, nullptr);
+    const table_oid_t oid = created->oid;
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    TableInfo* by_oid = catalog_->get_table(oid);
+    ASSERT_NE(by_oid, nullptr);
+    EXPECT_EQ(by_oid->name, "by_oid_table");
+    EXPECT_EQ(by_oid->oid, oid);
+
+    // The name-based and oid-based lookups must resolve to the exact same
+    // (reloaded) TableInfo instance.
+    TableInfo* by_name = catalog_->get_table("by_oid_table");
+    EXPECT_EQ(by_name, by_oid);
+}
+
+// Test 5: end-to-end durability of actual row data through a reloaded
+// table. Rows are inserted via a real TableHeap built on the table's
+// first_page_id before the reload; after destroying and reloading the
+// Catalog + BufferPoolManager, a NEW TableHeap built on the RELOADED
+// TableInfo::first_page_id must read back the same rows. This proves the
+// persisted first_page_id is a genuinely correct, durable pointer to the
+// table's real data - not just a name/schema round-trip disconnected from
+// the actual heap.
+TEST_F(CatalogTest, RowDataReadableThroughReloadedTableHeap) {
+    Schema schema(std::vector<Column>{
+        Column{"id", TypeId::INTEGER, false, true},
+        Column{"label", /*length=*/20, true, false},
+    });
+
+    TableInfo* created = catalog_->create_table("rows_table", schema);
+    ASSERT_NE(created, nullptr);
+
+    {
+        TableHeap heap(bpm_.get(), created->first_page_id);
+        RID rid1{INVALID_PAGE_ID, 0};
+        RID rid2{INVALID_PAGE_ID, 0};
+        Tuple t1({Value(int32_t{1}), Value(std::string("alpha"))}, &created->schema);
+        Tuple t2({Value(int32_t{2}), Value(std::string("beta"))}, &created->schema);
+        ASSERT_TRUE(heap.insert_tuple(t1, &rid1));
+        ASSERT_TRUE(heap.insert_tuple(t2, &rid2));
+    }
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    TableInfo* reloaded = catalog_->get_table("rows_table");
+    ASSERT_NE(reloaded, nullptr);
+
+    TableHeap reloaded_heap(bpm_.get(), reloaded->first_page_id);
+    std::vector<std::pair<int32_t, std::string>> rows;
+    for (auto it = reloaded_heap.begin(); !it.is_end(); ++it) {
+        const Tuple& tuple = *it;
+        const int32_t id = tuple.get_value(&reloaded->schema, 0).get_integer();
+        const std::string label = tuple.get_value(&reloaded->schema, 1).get_varchar();
+        rows.emplace_back(id, label);
+    }
+
+    ASSERT_EQ(rows.size(), 2u);
+    std::sort(rows.begin(), rows.end());
+    EXPECT_EQ(rows[0].first, 1);
+    EXPECT_EQ(rows[0].second, "alpha");
+    EXPECT_EQ(rows[1].first, 2);
+    EXPECT_EQ(rows[1].second, "beta");
+}
+
+// Test 6: a brand-new (never-before-existed) database file initializes an
+// empty catalog without crashing - exercises initialize_empty_catalog()
+// directly via the constructor's bpm_->get_num_pages() <= 1 branch.
+TEST_F(CatalogTest, BrandNewDatabaseFileInitializesEmptyCatalog) {
+    const int id = g_unique_counter.fetch_add(1);
+    const std::string filename = "minidb_catalog_test_brand_new_" + std::to_string(id) + ".minidb";
+    std::filesystem::path fresh_db_path = std::filesystem::temp_directory_path() / filename;
+    std::filesystem::path fresh_wal_path = fresh_db_path;
+    fresh_wal_path += ".wal";
+
+    // This path must genuinely never have existed before this point.
+    std::filesystem::remove(fresh_db_path);
+    std::filesystem::remove(fresh_wal_path);
+    ASSERT_FALSE(std::filesystem::exists(fresh_db_path));
+
+    auto fresh_disk_manager = std::make_unique<DiskManager>(fresh_db_path.string());
+    auto fresh_bpm = std::make_unique<BufferPoolManager>(kDefaultPoolSize, fresh_disk_manager.get());
+    auto fresh_catalog = std::make_unique<Catalog>(fresh_bpm.get());
+
+    EXPECT_TRUE(fresh_catalog->get_table_names().empty());
+    EXPECT_EQ(fresh_catalog->get_table("anything"), nullptr);
+
+    fresh_catalog.reset();
+    fresh_bpm.reset();
+    fresh_disk_manager.reset();
+
+    std::error_code ec;
+    std::filesystem::remove(fresh_db_path, ec);
+    std::filesystem::remove(fresh_wal_path, ec);
+}
+
+// Test 7: drop_table is durable too. Create two tables, drop one, reload,
+// and confirm only the surviving table is present - the dropped table's
+// metadata must not silently reappear after reload (which would happen if
+// drop_table forgot to call persist_catalog()).
+TEST_F(CatalogTest, DroppedTableDoesNotReappearAfterReload) {
+    Schema schema = make_sample_schema();
+
+    ASSERT_NE(catalog_->create_table("keep_me", schema), nullptr);
+    ASSERT_NE(catalog_->create_table("drop_me", schema), nullptr);
+
+    catalog_->drop_table("drop_me");
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    EXPECT_NE(catalog_->get_table("keep_me"), nullptr);
+    EXPECT_EQ(catalog_->get_table("drop_me"), nullptr);
+
+    std::vector<std::string> names = catalog_->get_table_names();
+    EXPECT_EQ(names.size(), 1u);
+    ASSERT_FALSE(names.empty());
+    EXPECT_EQ(names[0], "keep_me");
+}
+
+// Test 8: a catalog with MANY tables - enough to require more than one
+// chained catalog page - round-trips correctly. This is the most important
+// persistence test: every simpler round-trip test above would still pass
+// even with a broken next_page_id chain, since a single table (or a handful)
+// fits entirely on one catalog page.
+//
+// Per-table on-disk entry size (see catalog.cpp's serialize_table_entry):
+// oid(4) + first_page_id(4) + name_len(4)+name bytes + column_count(4) +
+// 1 column * [col_name_len(4)+1 + type(1) + length(4) + nullable(1) +
+// primary_key(1)] = 16 + name_len + 4 + 12 = 32 + name_len bytes. With
+// short names like "t0".."t249" (1-4 chars), each entry is roughly 33-36
+// bytes. Available space per page is PAGE_SIZE(4096) - 8 (page header) =
+// 4088 bytes, i.e. roughly 113-124 entries per page. 250 tables therefore
+// forces at least 3 chained catalog pages (250 / ~120 ~= 3), comfortably
+// exceeding the "more than one page" requirement.
+TEST_F(CatalogTest, ManyTablesForcingMultiPageChainRoundTripCorrectly) {
+    constexpr int kNumTables = 250;
+
+    // A pool large enough to create 250 single-page tables without ever
+    // needing to evict a pinned page (this test creates and unpins pages
+    // sequentially, so a modest pool size is fine, but use a generous value
+    // for headroom against the catalog's own chained pages).
+    catalog_.reset();
+    bpm_.reset();
+    constexpr size_t kLargePoolSize = 64;
+    bpm_ = std::make_unique<BufferPoolManager>(kLargePoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    std::vector<std::string> expected_names;
+    expected_names.reserve(kNumTables);
+
+    for (int i = 0; i < kNumTables; ++i) {
+        const std::string name = "t" + std::to_string(i);
+        Schema schema(std::vector<Column>{
+            Column{"a", TypeId::INTEGER, false, false},
+        });
+        TableInfo* info = catalog_->create_table(name, schema);
+        ASSERT_NE(info, nullptr) << "failed creating table " << name;
+        expected_names.push_back(name);
+    }
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kLargePoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    std::vector<std::string> actual_names = catalog_->get_table_names();
+    EXPECT_EQ(actual_names.size(), static_cast<size_t>(kNumTables));
+
+    std::sort(expected_names.begin(), expected_names.end());
+    std::sort(actual_names.begin(), actual_names.end());
+    EXPECT_EQ(actual_names, expected_names);
+
+    // Spot-check every single table's schema (not just its name) survived
+    // correctly - a broken page chain could otherwise drop or corrupt
+    // entries on the second/third page while leaving the first page's
+    // tables looking fine.
+    for (int i = 0; i < kNumTables; ++i) {
+        const std::string name = "t" + std::to_string(i);
+        TableInfo* info = catalog_->get_table(name);
+        ASSERT_NE(info, nullptr) << "missing table " << name << " after reload";
+        ASSERT_EQ(info->schema.get_column_count(), 1u);
+        EXPECT_EQ(info->schema.get_column(0).name, "a");
+        EXPECT_EQ(info->schema.get_column(0).type, TypeId::INTEGER);
+    }
+}
+
+// Test 9: indexes are confirmed NOT to persist (documented, accepted
+// limitation - see catalog.hpp's "Indexes are NOT persisted this round").
+// This test exists so that if index persistence is added in a future
+// session, this test will need a deliberate update rather than nobody
+// noticing the behavior silently changed.
+TEST_F(CatalogTest, IndexesDoNotSurviveReloadDocumentedLimitation) {
+    Schema schema = make_sample_schema();
+    ASSERT_NE(catalog_->create_table("indexed_table", schema), nullptr);
+
+    IndexInfo* index = catalog_->create_index("idx_id", "indexed_table", "id");
+    ASSERT_NE(index, nullptr);
+    ASSERT_EQ(catalog_->get_table_indexes("indexed_table").size(), 1u);
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    // The table itself survives the reload...
+    ASSERT_NE(catalog_->get_table("indexed_table"), nullptr);
+
+    // ...but the index does not - this is the documented, accepted
+    // limitation, not a bug. If this assertion ever fails because index
+    // persistence was implemented, update this test deliberately.
+    EXPECT_TRUE(catalog_->get_table_indexes("indexed_table").empty());
+    EXPECT_EQ(catalog_->get_index("idx_id"), nullptr);
+}
+
+// Test 10a: edge case - a VARCHAR column at exactly kMaxVarcharLength
+// survives a reload (the largest single-column value the on-disk format
+// must support without truncation or overflow).
+TEST_F(CatalogTest, VarcharColumnAtMaxLengthSurvivesReload) {
+    Schema schema(std::vector<Column>{
+        Column{"big_text", Column::kMaxVarcharLength, /*nullable=*/true, /*primary_key=*/false},
+    });
+
+    TableInfo* created = catalog_->create_table("max_varchar_table", schema);
+    ASSERT_NE(created, nullptr);
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    TableInfo* reloaded = catalog_->get_table("max_varchar_table");
+    ASSERT_NE(reloaded, nullptr);
+    ASSERT_EQ(reloaded->schema.get_column_count(), 1u);
+    EXPECT_EQ(reloaded->schema.get_column(0).type, TypeId::VARCHAR);
+    EXPECT_EQ(reloaded->schema.get_column(0).length, Column::kMaxVarcharLength);
+}
+
+// Test 10b: edge case - an empty database (zero tables ever created) can be
+// reloaded multiple times in a row without accumulating spurious state or
+// crashing on repeated initialize/load cycles.
+TEST_F(CatalogTest, EmptyDatabaseSurvivesMultipleConsecutiveReloads) {
+    // catalog_ from SetUp() is already an empty, freshly initialized catalog
+    // with zero tables created so far.
+    EXPECT_TRUE(catalog_->get_table_names().empty());
+
+    for (int i = 0; i < 3; ++i) {
+        catalog_.reset();
+        bpm_.reset();
+        bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+        catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+        EXPECT_TRUE(catalog_->get_table_names().empty())
+            << "iteration " << i << " unexpectedly has tables";
+        EXPECT_EQ(catalog_->get_table("anything"), nullptr);
+    }
+
+    // The catalog is still fully usable after repeated reloads - confirm a
+    // table can still be created and looked up normally.
+    Schema schema = make_sample_schema();
+    TableInfo* info = catalog_->create_table("after_many_reloads", schema);
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(catalog_->get_table("after_many_reloads"), info);
 }

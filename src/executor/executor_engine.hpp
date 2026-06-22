@@ -183,6 +183,21 @@ private:
     std::pair<std::vector<Tuple>, Schema> handle_rollback();
 
     /**
+     * @brief Undoes every write @p txn has made so far, in reverse order.
+     *
+     * Shared by handle_rollback() (an explicit ROLLBACK) and run()'s
+     * implicit-transaction catch block (a statement that throws while
+     * running inside its own auto-begin/commit/abort transaction) - both
+     * need the exact same "replay this transaction's write set backwards,
+     * tracking RID relocation as we go" logic before the transaction is
+     * actually aborted. Does not itself call TransactionManager::abort() -
+     * callers do that afterward, once the undo is complete.
+     *
+     * @param txn The transaction whose writes to undo. Must not be nullptr.
+     */
+    void undo_transaction_writes(Transaction* txn);
+
+    /**
      * @brief Reverses a single WriteRecord's effect on the real table data.
      *
      * WHY this lives here rather than in TransactionManager::abort()

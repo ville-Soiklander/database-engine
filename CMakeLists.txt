@@ -127,17 +127,11 @@ target_include_directories(minidb_catalog PUBLIC src)
 target_link_libraries(minidb_catalog PUBLIC minidb_buffer minidb_index minidb_page)
 target_link_libraries(minidb_catalog PRIVATE spdlog::spdlog)
 
-add_executable(catalog_test
-    tests/catalog/catalog_test.cpp
-)
-target_link_libraries(catalog_test PRIVATE minidb_catalog GTest::gtest_main)
-
 add_executable(catalog_index_test
     tests/catalog/catalog_index_test.cpp
 )
 target_link_libraries(catalog_index_test PRIVATE minidb_catalog minidb_index GTest::gtest_main)
 
-gtest_discover_tests(catalog_test)
 gtest_discover_tests(catalog_index_test)
 
 # --- Vaihe 2 / Moduuli 5: Value + Tuple + Table Heap ---
@@ -148,6 +142,18 @@ add_library(minidb_table
 )
 target_include_directories(minidb_table PUBLIC src)
 target_link_libraries(minidb_table PUBLIC minidb_buffer minidb_catalog minidb_page)
+
+# catalog_test moved here (after minidb_table) because this file's table-
+# metadata-persistence tests build a real TableHeap to read rows back
+# through a reloaded Catalog - minidb_table already links minidb_catalog
+# PUBLIC, so both layers are available transitively, and CMake requires
+# the referenced target to already exist earlier in this file's order.
+add_executable(catalog_test
+    tests/catalog/catalog_test.cpp
+)
+target_link_libraries(catalog_test PRIVATE minidb_table GTest::gtest_main)
+
+gtest_discover_tests(catalog_test)
 
 add_executable(value_tuple_test
     tests/storage/value_tuple_test.cpp
@@ -224,6 +230,7 @@ add_library(minidb_concurrency
     src/concurrency/transaction.cpp
     src/concurrency/lock_manager.cpp
     src/concurrency/transaction_manager.cpp
+    src/concurrency/recovery_manager.cpp
 )
 target_include_directories(minidb_concurrency PUBLIC src)
 target_link_libraries(minidb_concurrency PUBLIC minidb_table)
@@ -290,8 +297,14 @@ add_executable(explicit_transaction_test
 )
 target_link_libraries(explicit_transaction_test PRIVATE minidb_executor GTest::gtest_main Threads::Threads)
 
+add_executable(recovery_test
+    tests/concurrency/recovery_test.cpp
+)
+target_link_libraries(recovery_test PRIVATE minidb_executor GTest::gtest_main Threads::Threads)
+
 gtest_discover_tests(executor_transaction_integration_test)
 gtest_discover_tests(explicit_transaction_test)
+gtest_discover_tests(recovery_test)
 
 # --- Vaihe 6 / Moduuli 11: REPL / CLI ---
 add_library(minidb_shell
