@@ -59,161 +59,185 @@ if __name__ == "__main__":
 
     rivit = [
         "## Summary",
-        "This session implemented Phase 4 / Modules 9 and 10 in "
-        "parallel: the Executor (Volcano/pull-based query execution "
-        "model) and the Transaction Manager & Write-Ahead Log. Per the "
-        "suunnitelma's own dependency lists, Module 9 depends only on "
-        "Planner/TableHeap/B+Tree/Catalog and Module 10 depends only "
-        "on DiskManager/LogManager/BufferPool - no code dependency "
-        "exists between them in this phase, so both were built fully "
-        "independently rather than integrated this round. "
-        "RecoveryManager (ARIES-style crash recovery) was explicitly "
-        "deferred to a future module by user decision. Work followed "
-        "the established Wave 1 (frozen headers) / Wave 2 (parallel "
-        "implementation + tests) pattern, scaled up to 9 simultaneous "
-        "Wave-2 agents across both modules. While running the new "
-        "Executor test suites, a latent bug from Phase 1 was uncovered "
-        "and fixed (see below). Final result: 479/479 tests pass.",
+        "This session implemented Phase 6 / Module 11 (REPL/CLI) and, "
+        "in parallel, the Executor-TransactionManager integration that "
+        "was explicitly deferred from the previous session (Modules "
+        "9-10). The REPL is an interactive read-SQL-execute-print loop "
+        "(src/shell/repl.hpp/cpp, src/main.cpp) that owns the full "
+        "module stack for one open database file - DiskManager -> "
+        "BufferPoolManager -> Catalog -> LogManager -> LockManager -> "
+        "TransactionManager -> ExecutorEngine - and supports five "
+        "meta-commands (.tables/.schema/.indexes/.help/.quit) plus "
+        "ordinary SQL. The integration wires SeqScan/IndexScan to take "
+        "shared row locks and Insert/Update/Delete to take exclusive "
+        "locks, append WAL records, and record write-set entries, all "
+        "gated behind an optional Transaction* so every pre-existing "
+        "test (which never sets it) is unaffected. ExecutorEngine now "
+        "optionally takes a TransactionManager* and wraps every "
+        "statement in its own implicit begin()/commit()/abort(), since "
+        "the SQL grammar has no explicit BEGIN/COMMIT yet. Both halves "
+        "were built by 4 parallel Wave-2 agents against a small Wave-0/"
+        "1 prerequisite (ExecutorContext extension, ExecutorEngine's "
+        "execute_with_schema(), the frozen repl.hpp). Final result: "
+        "513/513 tests pass.",
         "",
-        "## Files created - Module 9 (Executor)",
-        "- src/executor/executor.hpp - ExecutorContext (Catalog*+"
-        "BufferPoolManager* bundle) and the abstract Executor base "
-        "(init()/next()/output_schema())",
-        "- src/executor/execution_error.hpp - ExecutionError exception",
-        "- src/executor/expr_evaluator.hpp/cpp - compare_values() free "
-        "function (widens non-VARCHAR Values to double; Value itself "
-        "has no ordering operators) and ExprEvaluator for evaluating "
-        "AST expressions against a row",
-        "- src/executor/seq_scan_executor, index_scan_executor, "
-        "filter_executor, projection_executor, sort_executor, "
-        "limit_executor (.hpp/.cpp each) - row-producing executors",
-        "- src/executor/insert_executor, update_executor, "
-        "delete_executor, create_table_executor, create_index_executor, "
-        "drop_table_executor (.hpp/.cpp each) - DML/DDL leaf executors; "
-        "CreateIndexExecutor backfills existing rows on CREATE INDEX",
-        "- src/executor/executor_engine.hpp/cpp - builds an executor "
-        "tree from a PlanNode and chains Tokenizer->Parser->Planner->"
-        "Optimizer->Executor for end-to-end SQL execution",
-        "- src/executor/README.md - module overview and design "
-        "rationale",
-        "- tests/executor/expr_evaluator_and_query_executor_test.cpp - "
-        "~35 tests; tests/executor/dml_ddl_executor_and_engine_test.cpp "
-        "- ~25 tests",
+        "## Files created - Module 11 (REPL/CLI)",
+        "- src/shell/repl.hpp - REPL class: owns the full dependency "
+        "chain (the original suunnitelma sketch showed only an "
+        "ExecutorEngine member, which cannot work standalone since "
+        "ExecutorEngine borrows non-owning pointers); run() reads "
+        "lines, buffers until a trailing ';', routes '.'-prefixed "
+        "lines to meta-commands immediately",
+        "- src/shell/repl.cpp - full implementation: execute_and_print "
+        "catches ParseError/PlanError/ExecutionError and prints a "
+        "one-line message instead of crashing the session; print_table "
+        "renders a header + Value::to_string() per cell + row count",
+        "- src/shell/README.md - module overview",
+        "- src/main.cpp - entry point; takes db_path from argv[1] with "
+        "a relative default (\"minidb.db\"), never a hardcoded "
+        "user-specific path",
+        "- tests/shell/repl_logic_test.cpp - 19 tests (construction "
+        "against fresh/reopened temp files, trim() and "
+        "type_to_string() helper coverage)",
         "",
-        "## Files created - Module 10 (Transaction Manager & WAL)",
-        "- src/concurrency/log_record.hpp - LogRecordType + LogRecord",
-        "- src/concurrency/log_manager.hpp/cpp - append-only WAL with "
-        "its own fstream (deliberate deviation from DiskManager's "
-        "page-block API, which does not fit variable-length records)",
-        "- src/concurrency/transaction.hpp/cpp - TxnState, WriteRecord, "
-        "Transaction (lock-set bookkeeping)",
-        "- src/concurrency/lock_manager.hpp/cpp - strict two-phase "
-        "locking with condition-variable blocking; no deadlock "
-        "detection (explicit scope boundary)",
-        "- src/concurrency/transaction_manager.hpp/cpp - begin/commit/"
-        "abort; commit() flushes the WAL Commit record before "
-        "releasing locks (durability rule)",
-        "- src/concurrency/README.md - module overview, explicit "
-        "in/out-of-scope section",
-        "- tests/concurrency/log_manager_and_transaction_test.cpp - "
-        "~18 tests; tests/concurrency/"
-        "lock_manager_and_transaction_manager_test.cpp - 23 tests",
-        "",
-        "## Bug fix - Catalog/TablePage page initialization",
-        "Catalog::create_table() allocated a fresh page for a new "
-        "table's first_page_id but never called TablePage::init() on "
-        "it. The first TableHeap::insert_tuple() against that table "
-        "then read free_space_ptr as 0, underflowed it, and wrote out "
-        "of bounds (memcpy segfault, confirmed via gdb backtrace). No "
-        "test before this session combined Catalog::create_table() "
-        "with a real TableHeap write - table_heap_test.cpp always used "
-        "the separate TableHeap::create() factory, bypassing Catalog "
-        "entirely. The new Module 9 Executor tests were the first to "
-        "exercise this path. Fix: create_table() now calls "
-        "TablePage::init() itself before unpinning the page. This "
-        "introduced a circular library dependency (minidb_catalog "
-        "needing TablePage, which lived in minidb_table, which already "
-        "depends on minidb_catalog for Schema) - resolved by inlining "
-        "Tuple's three Schema-free methods (from_raw/get_length/"
-        "get_data) into tuple.hpp and splitting table_page.cpp into "
-        "its own minidb_page library beneath both minidb_catalog and "
-        "minidb_table.",
+        "## Files created - Executor-TransactionManager integration",
+        "- tests/concurrency/executor_transaction_integration_test.cpp "
+        "- 23 tests covering auto-commit-per-statement, WAL file "
+        "growth, insert/update/delete visibility across statements, "
+        "a thrown statement not blocking subsequent ones, two "
+        "ExecutorEngine instances updating different rows concurrently "
+        "without blocking, and backward compatibility with no "
+        "TransactionManager at all",
         "",
         "## Files modified",
-        "- src/storage/table_heap.hpp/cpp - added TableHeap::Iterator::"
-        "get_rid() (prerequisite for UpdateExecutor/DeleteExecutor)",
-        "- src/storage/tuple.hpp/cpp - inlined from_raw()/get_length()/"
-        "get_data() (see bug fix above)",
-        "- src/catalog/catalog.hpp/cpp - create_table() now initializes "
-        "the page header (see bug fix above)",
-        "- CMakeLists.txt - new minidb_page, minidb_executor, "
-        "minidb_concurrency libraries and four new test executables",
+        "- src/executor/executor.hpp - ExecutorContext gained optional "
+        "Transaction*/LockManager*/LogManager* fields, all defaulting "
+        "to nullptr",
+        "- src/executor/executor_engine.hpp/cpp - new optional "
+        "TransactionManager* constructor parameter; new "
+        "execute_with_schema() (added for the REPL's column headers); "
+        "run() begins/commits/aborts a Transaction around each "
+        "statement when a TransactionManager is configured",
+        "- src/executor/seq_scan_executor.cpp, index_scan_executor.cpp "
+        "- take a shared lock on every row read, when ctx_->txn is set",
+        "- src/executor/insert_executor.cpp, update_executor.cpp, "
+        "delete_executor.cpp - take an exclusive lock, append a WAL "
+        "record, and record a write-set entry around their mutation, "
+        "when ctx_->txn is set",
+        "- src/concurrency/transaction_manager.hpp/cpp - added "
+        "get_lock_manager()/get_log_manager() accessors (see bug fix "
+        "below)",
+        "- src/catalog/catalog.hpp/cpp - added get_table_names() for "
+        "the REPL's .tables command",
+        "- CMakeLists.txt - new minidb_shell library + minidb "
+        "executable + repl_logic_test + "
+        "executor_transaction_integration_test; reordered Module 10's "
+        "block before Module 9's so minidb_executor can link "
+        "minidb_concurrency",
+        "",
+        "## Bug fix - ExecutorEngine never wired lock_manager/log_manager",
+        "The integration-test agent caught, before any test even ran, "
+        "that ExecutorEngine::run() set ctx_.txn from "
+        "txn_manager_->begin() but never set ctx_.lock_manager or "
+        "ctx_.log_manager - TransactionManager exposed no accessor for "
+        "its own private LogManager*/LockManager* members, so there "
+        "was no way for ExecutorEngine to reach them. Every executor's "
+        "new locking/logging code only checked `ctx_->txn != nullptr` "
+        "before calling into ctx_->lock_manager/ctx_->log_manager, so "
+        "this would have null-pointer-dereferenced on the very first "
+        "transactional statement. Fixed by adding "
+        "get_lock_manager()/get_log_manager() to TransactionManager and "
+        "having ExecutorEngine::run() pull both from the same "
+        "TransactionManager* it already holds - guaranteeing they can "
+        "never drift out of sync with the instance commit()/abort() "
+        "actually releases locks and flushes through.",
+        "",
+        "## Test-writing lessons (4 test fixes after the first failing run)",
+        "- This project's SQL grammar (Module 7's BinaryOp) has no "
+        "arithmetic operator (+/-/*//) - only comparison and logical "
+        "operators. A test using `UPDATE ... SET balance = balance + "
+        "1` silently did nothing useful rather than throwing (the "
+        "+ token simply isn't part of any valid expression production); "
+        "fixed by using two literal-constant UPDATEs instead, which "
+        "tests the same underlying claim (sequential updates on one "
+        "row don't block each other).",
+        "- 3 tests expected ExecutionError for a missing table/column, "
+        "but the Planner (Module 8) already validates table/column "
+        "existence and throws PlanError before the statement ever "
+        "reaches an executor - the executors' own equivalent checks "
+        "are effectively unreachable through the full ExecutorEngine "
+        "pipeline (they only fire for a hand-built PlanNode that "
+        "bypasses the Planner, as a few older executor-level tests "
+        "already do). Fixed by expecting PlanError and updating each "
+        "test's comment to describe what is actually being proven "
+        "(a statement rejected before begin() leaves nothing to block "
+        "a later one).",
         "",
         "## Agents used",
-        "- Module 9 Wave 1 (1 agent): TableHeap::get_rid() prerequisite "
-        "+ executor headers",
-        "- Module 10 Wave 1 (1 agent): concurrency headers",
-        "- Module 9 Wave 2 (parallel agents): expr_evaluator + 3 scan/"
-        "filter executors; projection/sort/limit executors; insert/"
-        "update/delete executors; DDL executors + engine; both test "
-        "files",
-        "- Module 10 Wave 2 (parallel agents): log_manager + "
-        "transaction; lock_manager + transaction_manager; both test "
-        "files (one queued in a follow-up round after being missed "
-        "in the initial batch)",
-        "- 1 follow-up agent: fixed the Catalog/TablePage page-"
-        "initialization bug",
-        "Several Wave-2 agents reported hitting a session limit at the "
-        "end of their run; checking actual on-disk file state showed "
-        "most had already completed their writes before the limit "
-        "message appeared, and only one test file genuinely needed "
-        "re-delegation.",
+        "- Wave 1 (1 agent): frozen src/shell/repl.hpp + README",
+        "- Wave 2 (4 parallel agents): REPL implementation (repl.cpp + "
+        "main.cpp + tests); scan-executor shared locking; DML-executor "
+        "exclusive locking + WAL + write-set; integration test file",
+        "- 1 follow-up fix (orchestrator, not delegated - small and "
+        "mechanical): TransactionManager accessor gap + 4 test-"
+        "expectation corrections",
+        "The integration-test agent's most valuable contribution was "
+        "catching the lock_manager/log_manager wiring gap purely by "
+        "reading the actual current executor code rather than trusting "
+        "the summary it was given - exactly the kind of bug a test-"
+        "focused agent should be expected to surface.",
         "",
         "## Test results (ctest)",
-        "479/479 tests passed (~7.7s total), up from 366/366 before "
+        "513/513 tests passed (~6.4s total), up from 479/479 before "
         "this session:",
-        "- ~35 new query-executor tests (SeqScan/IndexScan/Filter/"
-        "Projection/Sort/Limit)",
-        "- ~25 new DML/DDL executor + end-to-end engine tests",
-        "- ~18 new LogManager/Transaction tests",
-        "- 23 new LockManager/TransactionManager tests",
-        "- 366/366 pre-existing tests still pass (no regressions)",
+        "- 19 new REPL tests (construction, trim/type_to_string helpers)",
+        "- 23 new Executor-TransactionManager integration tests",
+        "- 479/479 pre-existing tests still pass (no regressions)",
         "Build: cmake --build build, no warnings "
-        "(-Wall -Wextra -Wpedantic).",
+        "(-Wall -Wextra -Wpedantic). A manual smoke test of the built "
+        "minidb.exe (CREATE TABLE, INSERT, .tables, .schema, SELECT, "
+        "UPDATE, DELETE, .indexes, .help, .quit, piped via stdin) "
+        "confirmed correct end-to-end behavior beyond what ctest alone "
+        "covers.",
         "",
         "## Security and validation checks",
-        "- ExecutionError raises descriptive errors for unknown tables/"
-        "columns and unsupported index key types rather than crashing "
-        "or silently corrupting data.",
-        "- LockManager enforces strict two-phase locking; "
-        "TransactionManager guarantees the WAL Commit record is "
-        "flushed before any lock is released.",
+        "- main.cpp takes its database path from argv[1] with a "
+        "relative default, never a hardcoded absolute or user-specific "
+        "path.",
+        "- Every new locking/logging code path is gated behind "
+        "`ctx_->txn != nullptr`, so a misconfigured caller gets the "
+        "pre-integration (no locking, no logging) behavior rather than "
+        "a crash.",
         "- Confirmed CLAUDE.md remains excluded from git via "
         ".gitignore (git ls-files shows no match) before pushing.",
-        "- No new third-party dependencies were introduced in either "
-        "module.",
+        "- No new third-party dependencies were introduced.",
         "",
         "## Tooling",
-        "- No new tool installations - CMake, MinGW-w64 (GCC, POSIX/"
-        "UCRT), GoogleTest v1.15.2 (FetchContent), gdb (bundled with "
-        "the MinGW-w64 toolchain) used once to diagnose the page-"
-        "initialization segfault.",
+        "- No new tool installations - CMake, MinGW-w64, GoogleTest "
+        "v1.15.2 (FetchContent), unchanged from prior sessions.",
         "",
         "## Open tasks / next steps",
-        "- Commit 89b05c3 pushed to GitHub (origin/master).",
+        "- Commit e2297af pushed to GitHub (origin/master).",
         "- RecoveryManager (ARIES-style crash recovery) remains "
-        "deferred, by explicit user decision, to a future module.",
-        "- Module 9 (Executor) and Module 10 (Transaction Manager) "
-        "remain unintegrated by explicit user decision this round - "
-        "a future module will need to route Insert/Update/Delete "
-        "executors through lock acquisition and WAL logging.",
-        "- Phase 6 / Module 11: REPL / CLI is the next planned module.",
+        "deferred to a future module.",
+        "- TransactionManager::abort() still does not undo row "
+        "mutations already performed before a statement threw - this "
+        "is the same documented limitation as before, now also "
+        "inherited by the REPL and ExecutorEngine's implicit abort().",
+        "- No explicit BEGIN/COMMIT/ROLLBACK SQL syntax exists yet - "
+        "every statement auto-commits individually; a future module "
+        "could extend the grammar to support real multi-statement "
+        "transactions.",
         "- No JOIN/GROUP BY support yet at the parser level.",
+        "- All 24 modules in the original suunnitelma are now either "
+        "complete or explicitly deferred (RecoveryManager); remaining "
+        "work is integration tests / benchmarks (Phase 6's other two "
+        "items) or returning to the deferred RecoveryManager.",
     ]
 
     polku = luo_sessioraportti(
-        "MiniDB - coding session: Phase 4 Modules 9-10 - Executor & "
-        "Transaction Manager/WAL",
+        "MiniDB - coding session: Phase 6 Module 11 - REPL/CLI + "
+        "Executor-TransactionManager integration",
         rivit,
         project_root / "reports",
     )
