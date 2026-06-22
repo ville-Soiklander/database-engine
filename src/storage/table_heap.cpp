@@ -361,6 +361,16 @@ const Tuple& TableHeap::Iterator::operator*() const {
 }
 
 /**
+ * @brief Returns the physical location (RID) of the current tuple.
+ *
+ * @pre is_end() == false.
+ * @return The RID {cur_page_id_, cur_slot_num_} of the current tuple.
+ */
+RID TableHeap::Iterator::get_rid() const {
+    return RID{cur_page_id_, cur_slot_num_};
+}
+
+/**
  * @brief Advances to the next non-deleted tuple.
  *
  * Looks for the next valid slot after cur_slot_num_ on the current page.

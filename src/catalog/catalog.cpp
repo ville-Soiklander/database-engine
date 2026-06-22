@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "common/logger.hpp"
+#include "storage/table_page.hpp"
 
 /**
  * @file catalog.cpp
@@ -180,6 +181,17 @@ TableInfo* Catalog::create_table(const std::string& name, const Schema& schema) 
 
     const page_id_t first_page_id = page->page_id;
 
+    // Initialize the page's header as a fresh, empty TablePage before any
+    // row is ever inserted into this table. Without this, the page's raw
+    // (effectively zero) bytes are not a valid TablePage - the very first
+    // TableHeap::insert_tuple() call against this table would underflow
+    // free_space_ptr and write out of bounds. There is no predecessor page
+    // in a brand-new table's chain, so prev_page_id is INVALID_PAGE_ID,
+    // matching TableHeap::create()'s identical initialization of a table's
+    // first page.
+    TablePage* table_page = reinterpret_cast<TablePage*>(page->data);
+    table_page->init(first_page_id, INVALID_PAGE_ID);
+
     // WHY next_table_oid_ is only incremented here (success path): oids
     // are assigned only to tables that actually get created, so a failed
     // create_table call never "burns" an oid value - see
@@ -201,10 +213,11 @@ TableInfo* Catalog::create_table(const std::string& name, const Schema& schema) 
     tables_[name] = std::move(table_info);
     table_oids_[oid] = result;
 
-    // The newly allocated page is marked dirty because the future Table
-    // Heap module is expected to initialize its header before first use -
-    // an unpinned-but-uninitialized page must still be flushed so the
-    // allocation is durable, as documented on create_table.
+    // The newly allocated page is marked dirty because its header was just
+    // written by TablePage::init() above - the in-memory frame now differs
+    // from whatever (stale/garbage) bytes are on disk for this page_id, so
+    // it must eventually be flushed for the allocation and its valid empty
+    // TablePage header to be durable, as documented on create_table.
     bpm_->unpin_page(first_page_id, /*is_dirty=*/true);
 
     return result;

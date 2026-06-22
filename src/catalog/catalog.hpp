@@ -502,12 +502,17 @@ public:
      *     `drop_table`'s documentation for the resulting pointer
      *     invalidation).
      *
-     * After a successful call, `bpm_->unpin_page(first_page_id, true)`
-     * is called so the newly allocated page does not remain pinned
-     * forever - the page is marked dirty because the future Table Heap
-     * module is expected to initialize its header before first use, and
-     * an unpinned-but-uninitialized page must still be flushed so the
-     * allocation is durable.
+     * Before being unpinned, the freshly allocated page is itself
+     * initialized as a valid, empty `TablePage` (via `TablePage::init()`,
+     * with `prev_page_id = INVALID_PAGE_ID` since it is the first page in
+     * the table's chain) - so the table is immediately ready for
+     * `TableHeap` row operations (e.g. `insert_tuple`) with no separate
+     * initialization step required from the caller. Then
+     * `bpm_->unpin_page(first_page_id, true)` is called so the page does
+     * not remain pinned forever - it is marked dirty because the header
+     * bytes just written by `TablePage::init()` differ from whatever is
+     * currently on disk for this page_id, so the page must still be
+     * flushed for the allocation (and its valid header) to be durable.
      *
      * @param name The new table's name. Must be non-empty and must not
      *        already name an existing table in this Catalog (see the

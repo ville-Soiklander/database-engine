@@ -72,25 +72,7 @@ void Tuple::deserialize_from(const char* storage, const Schema* schema) {
     std::memcpy(data_.data(), storage, data_.size());
 }
 
-void Tuple::from_raw(const char* storage, uint32_t size) {
-    // WHY separate overload: the TablePage layer operates below the Catalog
-    // and therefore does not have access to a Schema; it only knows the raw
-    // byte count of the slot.  This overload lets TablePage copy the tuple
-    // bytes without coupling itself to catalog/catalog.hpp.
-    data_.resize(size);
-    std::memcpy(data_.data(), storage, size);
-}
-
-// ---------------------------------------------------------------------------
-// Size / data access
-// ---------------------------------------------------------------------------
-
-uint32_t Tuple::get_length() const {
-    return static_cast<uint32_t>(data_.size());
-}
-
-const char* Tuple::get_data() const {
-    return data_.empty() ? nullptr : data_.data();
-}
+// from_raw(), get_length(), and get_data() are defined inline in tuple.hpp -
+// see the WHY comment there for the library-dependency reason.
 
 }  // namespace minidb

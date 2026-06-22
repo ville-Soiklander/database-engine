@@ -103,12 +103,28 @@ gtest_discover_tests(b_plus_tree_internal_page_test)
 gtest_discover_tests(b_plus_tree_leaf_page_test)
 gtest_discover_tests(b_plus_tree_test)
 
+# --- Vaihe 2 / Moduuli 5 (esisiirretty): TablePage on its own library ---
+# WHY its own library rather than bundled into minidb_table: Catalog::create_table
+# (below) must call TablePage::init() on a freshly allocated page so that every
+# Catalog-created table is immediately ready for TableHeap row operations (see
+# catalog.cpp). minidb_table already depends PUBLIC on minidb_catalog (for
+# Schema, used by tuple.cpp), so minidb_catalog cannot also depend PUBLIC on
+# minidb_table without a circular library dependency. table_page.cpp itself
+# needs no Catalog/Schema knowledge (Tuple's Schema-free methods it calls -
+# from_raw/get_length/get_data - are inline in tuple.hpp precisely so this
+# library needs nothing beyond minidb_buffer), so it can sit below both.
+add_library(minidb_page
+    src/storage/table_page.cpp
+)
+target_include_directories(minidb_page PUBLIC src)
+target_link_libraries(minidb_page PUBLIC minidb_buffer)
+
 # --- Vaihe 1 / Moduuli 4: Catalog / Schema Manager (core) ---
 add_library(minidb_catalog
     src/catalog/catalog.cpp
 )
 target_include_directories(minidb_catalog PUBLIC src)
-target_link_libraries(minidb_catalog PUBLIC minidb_buffer minidb_index)
+target_link_libraries(minidb_catalog PUBLIC minidb_buffer minidb_index minidb_page)
 target_link_libraries(minidb_catalog PRIVATE spdlog::spdlog)
 
 add_executable(catalog_test
@@ -128,11 +144,10 @@ gtest_discover_tests(catalog_index_test)
 add_library(minidb_table
     src/storage/value.cpp
     src/storage/tuple.cpp
-    src/storage/table_page.cpp
     src/storage/table_heap.cpp
 )
 target_include_directories(minidb_table PUBLIC src)
-target_link_libraries(minidb_table PUBLIC minidb_buffer minidb_catalog)
+target_link_libraries(minidb_table PUBLIC minidb_buffer minidb_catalog minidb_page)
 
 add_executable(value_tuple_test
     tests/storage/value_tuple_test.cpp
@@ -195,3 +210,62 @@ target_link_libraries(optimizer_test PRIVATE minidb_planner GTest::gtest_main)
 
 gtest_discover_tests(planner_test)
 gtest_discover_tests(optimizer_test)
+
+# --- Vaihe 4 / Moduuli 9: Executor (Volcano Model) ---
+add_library(minidb_executor
+    src/executor/expr_evaluator.cpp
+    src/executor/seq_scan_executor.cpp
+    src/executor/index_scan_executor.cpp
+    src/executor/filter_executor.cpp
+    src/executor/projection_executor.cpp
+    src/executor/sort_executor.cpp
+    src/executor/limit_executor.cpp
+    src/executor/insert_executor.cpp
+    src/executor/update_executor.cpp
+    src/executor/delete_executor.cpp
+    src/executor/create_table_executor.cpp
+    src/executor/create_index_executor.cpp
+    src/executor/drop_table_executor.cpp
+    src/executor/executor_engine.cpp
+)
+target_include_directories(minidb_executor PUBLIC src)
+target_link_libraries(minidb_executor PUBLIC minidb_planner minidb_table)
+
+add_executable(query_executor_test
+    tests/executor/expr_evaluator_and_query_executor_test.cpp
+)
+target_link_libraries(query_executor_test PRIVATE minidb_executor GTest::gtest_main)
+
+add_executable(dml_ddl_executor_test
+    tests/executor/dml_ddl_executor_and_engine_test.cpp
+)
+target_link_libraries(dml_ddl_executor_test PRIVATE minidb_executor GTest::gtest_main)
+
+gtest_discover_tests(query_executor_test)
+gtest_discover_tests(dml_ddl_executor_test)
+
+# --- Vaihe 4 / Moduuli 10: Transaction Manager & WAL ---
+find_package(Threads REQUIRED)
+
+add_library(minidb_concurrency
+    src/concurrency/log_manager.cpp
+    src/concurrency/transaction.cpp
+    src/concurrency/lock_manager.cpp
+    src/concurrency/transaction_manager.cpp
+)
+target_include_directories(minidb_concurrency PUBLIC src)
+target_link_libraries(minidb_concurrency PUBLIC minidb_table)
+target_link_libraries(minidb_concurrency PRIVATE Threads::Threads)
+
+add_executable(log_manager_transaction_test
+    tests/concurrency/log_manager_and_transaction_test.cpp
+)
+target_link_libraries(log_manager_transaction_test PRIVATE minidb_concurrency GTest::gtest_main Threads::Threads)
+
+add_executable(lock_manager_transaction_manager_test
+    tests/concurrency/lock_manager_and_transaction_manager_test.cpp
+)
+target_link_libraries(lock_manager_transaction_manager_test PRIVATE minidb_concurrency GTest::gtest_main Threads::Threads)
+
+gtest_discover_tests(log_manager_transaction_test)
+gtest_discover_tests(lock_manager_transaction_manager_test)

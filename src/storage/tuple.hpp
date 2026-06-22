@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "common/types.hpp"
@@ -142,8 +143,21 @@ public:
      * @param storage  Source byte buffer.  Must point to at least @p size
      *                 readable bytes.
      * @param size     Number of bytes to copy into data_.
+     *
+     * WHY defined inline here (not in tuple.cpp): TablePage calls this
+     * method, get_length(), and get_data() to copy tuple bytes without any
+     * Schema knowledge. Keeping these three Schema-free methods inline means
+     * table_page.cpp's translation unit never references tuple.cpp's
+     * compiled symbols (which themselves require linking catalog.cpp for
+     * the Schema-dependent methods below) - this is what lets minidb_catalog
+     * depend on TablePage (for Catalog::create_table's page initialization,
+     * see catalog.cpp) without a circular library dependency between
+     * minidb_catalog and minidb_table.
      */
-    void from_raw(const char* storage, uint32_t size);
+    void from_raw(const char* storage, uint32_t size) {
+        data_.resize(size);
+        std::memcpy(data_.data(), storage, size);
+    }
 
     // -----------------------------------------------------------------------
     // Size / data access
@@ -155,7 +169,9 @@ public:
      * @return data_.size() cast to uint32_t.  Zero for a default-constructed
      *         Tuple.
      */
-    uint32_t get_length() const;
+    uint32_t get_length() const {
+        return static_cast<uint32_t>(data_.size());
+    }
 
     /**
      * @brief Returns a pointer to the first byte of this Tuple's raw data.
@@ -166,7 +182,9 @@ public:
      *
      * @return Pointer to the internal byte array.
      */
-    const char* get_data() const;
+    const char* get_data() const {
+        return data_.empty() ? nullptr : data_.data();
+    }
 
     // -----------------------------------------------------------------------
     // Physical location

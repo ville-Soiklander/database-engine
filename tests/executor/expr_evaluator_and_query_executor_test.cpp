@@ -1,0 +1,704 @@
+/**
+ * @file expr_evaluator_and_query_executor_test.cpp
+ * @brief Tests for Module 9 (Executor / Volcano model): ExprEvaluator,
+ *        compare_values, SeqScanExecutor, IndexScanExecutor, FilterExecutor,
+ *        ProjectionExecutor, SortExecutor, and LimitExecutor.
+ *
+ * One shared fixture (QueryExecutorTest) sets up a Catalog-backed "users"
+ * table with 3 rows inserted directly via TableHeap (bypassing the
+ * not-yet-finished InsertExecutor) and a B+Tree index on "id" backfilled by
+ * hand. compare_values and the row-context-free parts of ExprEvaluator use a
+ * standalone Tuple+Schema independent of this fixture.
+ */
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <atomic>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "buffer/buffer_pool_manager.hpp"
+#include "catalog/catalog.hpp"
+#include "executor/execution_error.hpp"
+#include "executor/executor.hpp"
+#include "executor/expr_evaluator.hpp"
+#include "executor/filter_executor.hpp"
+#include "executor/index_scan_executor.hpp"
+#include "executor/limit_executor.hpp"
+#include "executor/projection_executor.hpp"
+#include "executor/seq_scan_executor.hpp"
+#include "executor/sort_executor.hpp"
+#include "parser/ast.hpp"
+#include "planner/plan_node.hpp"
+#include "storage/disk_manager.hpp"
+#include "storage/table_heap.hpp"
+#include "storage/tuple.hpp"
+#include "storage/value.hpp"
+
+using namespace minidb;
+
+namespace {
+
+// Monotonically-increasing counter so every test gets a unique temp filename,
+// matching the pattern used by catalog_index_test.cpp / table_heap_test.cpp.
+std::atomic<int> g_qe_counter{0};
+
+}  // namespace
+
+// ===========================================================================
+// Fixture
+// ===========================================================================
+
+/**
+ * @brief Shared fixture for all Executor tests in this file.
+ *
+ * SetUp() builds a "users" table (id INTEGER PK, name VARCHAR(30), age
+ * INTEGER) via the Catalog, inserts 3 rows directly through TableHeap, and
+ * backfills a B+Tree index "idx_id" on the "id" column for
+ * IndexScanExecutor tests.
+ */
+class QueryExecutorTest : public ::testing::Test {
+protected:
+    static constexpr size_t kPoolSize = 50;
+
+    void SetUp() override {
+        const int id = g_qe_counter.fetch_add(1);
+        const ::testing::TestInfo* info =
+            ::testing::UnitTest::GetInstance()->current_test_info();
+
+        const std::string filename = "minidb_qe_test_" +
+                                      std::string(info->name()) + "_" +
+                                      std::to_string(id) + ".minidb";
+
+        db_path_  = std::filesystem::temp_directory_path() / filename;
+        wal_path_ = db_path_;
+        wal_path_ += ".wal";
+
+        std::filesystem::remove(db_path_);
+        std::filesystem::remove(wal_path_);
+
+        disk_manager_ = std::make_unique<DiskManager>(db_path_.string());
+        bpm_          = std::make_unique<BufferPoolManager>(kPoolSize, disk_manager_.get());
+        catalog_      = std::make_unique<Catalog>(bpm_.get());
+
+        // Schema: id INTEGER (PK, not null), name VARCHAR(30) (nullable),
+        // age INTEGER (nullable).
+        users_schema_ = std::make_unique<Schema>(std::vector<Column>{
+            Column("id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true),
+            Column("name", /*length=*/30, /*nullable=*/true, /*primary_key=*/false),
+            Column("age", TypeId::INTEGER, /*nullable=*/true, /*primary_key=*/false),
+        });
+
+        table_info_ = catalog_->create_table("users", *users_schema_);
+        ASSERT_NE(table_info_, nullptr);
+
+        TableHeap heap(bpm_.get(), table_info_->first_page_id);
+
+        IndexInfo* idx = catalog_->create_index("idx_id", "users", "id");
+        ASSERT_NE(idx, nullptr);
+
+        // Insert 3 rows: (1, Alice, 30), (2, Bob, 25), (3, Carol, 35).
+        insert_row(heap, idx, 1, "Alice", 30);
+        insert_row(heap, idx, 2, "Bob", 25);
+        insert_row(heap, idx, 3, "Carol", 35);
+
+        ctx_ = std::make_unique<ExecutorContext>();
+        ctx_->catalog = catalog_.get();
+        ctx_->bpm     = bpm_.get();
+    }
+
+    void TearDown() override {
+        ctx_.reset();
+        table_info_ = nullptr;
+        users_schema_.reset();
+        catalog_.reset();
+        bpm_.reset();
+        disk_manager_.reset();
+
+        std::error_code ec;
+        std::filesystem::remove(db_path_, ec);
+        std::filesystem::remove(wal_path_, ec);
+    }
+
+    /**
+     * @brief Inserts one (id, name, age) row into the heap and backfills the
+     *        index, mirroring what CreateIndexExecutor/InsertExecutor would
+     *        eventually do, since both are being written in parallel.
+     */
+    void insert_row(TableHeap& heap, IndexInfo* idx, int32_t row_id,
+                     const std::string& name, int32_t age) {
+        RID rid;
+        Tuple tuple({Value(row_id), Value(std::string(name)), Value(age)},
+                    users_schema_.get());
+        ASSERT_TRUE(heap.insert_tuple(tuple, &rid));
+        ASSERT_TRUE(idx->index->insert(static_cast<int64_t>(row_id), rid));
+    }
+
+    /** @brief Builds `col op literal` as a BinaryExpr (unqualified column). */
+    static std::unique_ptr<Expr> make_cmp(const std::string& col, BinaryOp op, Value v) {
+        return std::make_unique<BinaryExpr>(
+            std::make_unique<ColumnRefExpr>("", col), op,
+            std::make_unique<LiteralExpr>(std::move(v)));
+    }
+
+    /** @brief Drains an executor's next() calls into a vector of Tuples. */
+    static std::vector<Tuple> drain(Executor& exec) {
+        std::vector<Tuple> rows;
+        Tuple t;
+        while (exec.next(&t)) {
+            rows.push_back(t);
+        }
+        return rows;
+    }
+
+    std::filesystem::path db_path_;
+    std::filesystem::path wal_path_;
+    std::unique_ptr<DiskManager> disk_manager_;
+    std::unique_ptr<BufferPoolManager> bpm_;
+    std::unique_ptr<Catalog> catalog_;
+    std::unique_ptr<Schema> users_schema_;
+    TableInfo* table_info_ = nullptr;
+    std::unique_ptr<ExecutorContext> ctx_;
+};
+
+// ===========================================================================
+// compare_values
+// ===========================================================================
+
+TEST(CompareValuesTest, EqualIntegers) {
+    EXPECT_EQ(compare_values(Value(int32_t{5}), Value(int32_t{5})), 0);
+}
+
+TEST(CompareValuesTest, LessThanIntegers) {
+    EXPECT_LT(compare_values(Value(int32_t{3}), Value(int32_t{5})), 0);
+}
+
+TEST(CompareValuesTest, GreaterThanIntegers) {
+    EXPECT_GT(compare_values(Value(int32_t{9}), Value(int32_t{5})), 0);
+}
+
+TEST(CompareValuesTest, EqualVarchars) {
+    EXPECT_EQ(compare_values(Value(std::string("abc")), Value(std::string("abc"))), 0);
+}
+
+TEST(CompareValuesTest, DifferentVarcharsLexicographic) {
+    EXPECT_LT(compare_values(Value(std::string("abc")), Value(std::string("abd"))), 0);
+    EXPECT_GT(compare_values(Value(std::string("b")), Value(std::string("a"))), 0);
+}
+
+TEST(CompareValuesTest, MixedNumericTypesCompareByValue) {
+    // INTEGER vs DOUBLE: both numeric, widened to double for comparison.
+    EXPECT_EQ(compare_values(Value(int32_t{10}), Value(double{10.0})), 0);
+    EXPECT_LT(compare_values(Value(int32_t{5}), Value(double{5.5})), 0);
+}
+
+TEST(CompareValuesTest, VarcharVsNumericThrows) {
+    EXPECT_THROW(compare_values(Value(std::string("5")), Value(int32_t{5})), ExecutionError);
+}
+
+TEST(CompareValuesTest, NullOperandThrows) {
+    EXPECT_THROW(compare_values(Value(), Value(int32_t{5})), ExecutionError);
+    EXPECT_THROW(compare_values(Value(), Value()), ExecutionError);
+}
+
+// ===========================================================================
+// ExprEvaluator (standalone Tuple+Schema, no Catalog/TableHeap needed)
+// ===========================================================================
+
+namespace {
+
+/** @brief Builds a 1-row (id, name, age) Schema+Tuple pair for evaluator tests. */
+struct EvalFixtureRow {
+    Schema schema;
+    Tuple tuple;
+
+    EvalFixtureRow()
+        : schema(std::vector<Column>{
+              Column("id", TypeId::INTEGER, false, true),
+              Column("name", 30u, true, false),
+              Column("age", TypeId::INTEGER, true, false),
+          }),
+          tuple({Value(int32_t{7}), Value(std::string("Dave")), Value(int32_t{40})}, &schema) {}
+};
+
+}  // namespace
+
+TEST(ExprEvaluatorTest, LiteralReturnsUnchangedValue) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    LiteralExpr lit(Value(int32_t{99}));
+    Value result = eval.evaluate(lit);
+
+    EXPECT_EQ(result.get_integer(), 99);
+}
+
+TEST(ExprEvaluatorTest, ColumnRefReturnsRowValue) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    ColumnRefExpr col("", "age");
+    Value result = eval.evaluate(col);
+
+    EXPECT_EQ(result.get_integer(), 40);
+}
+
+TEST(ExprEvaluatorTest, ColumnRefNonexistentColumnThrows) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    ColumnRefExpr col("", "does_not_exist");
+    EXPECT_THROW(eval.evaluate(col), ExecutionError);
+}
+
+TEST(ExprEvaluatorTest, ColumnRefWithNullContextThrows) {
+    ExprEvaluator eval(nullptr, nullptr);
+
+    ColumnRefExpr col("", "age");
+    EXPECT_THROW(eval.evaluate(col), ExecutionError);
+}
+
+TEST(ExprEvaluatorTest, BinaryEqProducesCorrectBoolean) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    BinaryExpr eq_true(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Eq,
+                        std::make_unique<LiteralExpr>(Value(int32_t{40})));
+    EXPECT_TRUE(eval.evaluate(eq_true).get_boolean());
+
+    BinaryExpr eq_false(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Eq,
+                         std::make_unique<LiteralExpr>(Value(int32_t{1})));
+    EXPECT_FALSE(eval.evaluate(eq_false).get_boolean());
+}
+
+TEST(ExprEvaluatorTest, BinaryNeqProducesCorrectBoolean) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    BinaryExpr neq(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Neq,
+                    std::make_unique<LiteralExpr>(Value(int32_t{1})));
+    EXPECT_TRUE(eval.evaluate(neq).get_boolean());
+}
+
+TEST(ExprEvaluatorTest, BinaryLtProducesCorrectBoolean) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    BinaryExpr lt(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Lt,
+                   std::make_unique<LiteralExpr>(Value(int32_t{100})));
+    EXPECT_TRUE(eval.evaluate(lt).get_boolean());
+}
+
+TEST(ExprEvaluatorTest, BinaryGtProducesCorrectBoolean) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    BinaryExpr gt(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Gt,
+                   std::make_unique<LiteralExpr>(Value(int32_t{1})));
+    EXPECT_TRUE(eval.evaluate(gt).get_boolean());
+}
+
+TEST(ExprEvaluatorTest, BinaryLeqGeqProduceCorrectBoolean) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    BinaryExpr leq(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Leq,
+                    std::make_unique<LiteralExpr>(Value(int32_t{40})));
+    EXPECT_TRUE(eval.evaluate(leq).get_boolean());
+
+    BinaryExpr geq(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Geq,
+                    std::make_unique<LiteralExpr>(Value(int32_t{40})));
+    EXPECT_TRUE(eval.evaluate(geq).get_boolean());
+}
+
+TEST(ExprEvaluatorTest, BinaryAndCombinesBooleans) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    // (age > 1) AND (age < 100) -> true.
+    BinaryExpr and_expr(
+        std::make_unique<BinaryExpr>(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Gt,
+                                      std::make_unique<LiteralExpr>(Value(int32_t{1}))),
+        BinaryOp::And,
+        std::make_unique<BinaryExpr>(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Lt,
+                                      std::make_unique<LiteralExpr>(Value(int32_t{100}))));
+    EXPECT_TRUE(eval.evaluate(and_expr).get_boolean());
+}
+
+TEST(ExprEvaluatorTest, BinaryOrCombinesBooleans) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    // (age > 1000) OR (age == 40) -> true.
+    BinaryExpr or_expr(
+        std::make_unique<BinaryExpr>(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Gt,
+                                      std::make_unique<LiteralExpr>(Value(int32_t{1000}))),
+        BinaryOp::Or,
+        std::make_unique<BinaryExpr>(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Eq,
+                                      std::make_unique<LiteralExpr>(Value(int32_t{40}))));
+    EXPECT_TRUE(eval.evaluate(or_expr).get_boolean());
+}
+
+TEST(ExprEvaluatorTest, UnaryNotNegatesBoolean) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    UnaryExpr not_expr(
+        UnaryOp::Not,
+        std::make_unique<BinaryExpr>(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::Eq,
+                                      std::make_unique<LiteralExpr>(Value(int32_t{1}))));
+    EXPECT_TRUE(eval.evaluate(not_expr).get_boolean());
+}
+
+TEST(ExprEvaluatorTest, AndOnNonBooleanOperandThrows) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    // "age" evaluates to an INTEGER, not a boolean -> AND must throw.
+    BinaryExpr bad_and(std::make_unique<ColumnRefExpr>("", "age"), BinaryOp::And,
+                        std::make_unique<LiteralExpr>(Value(true)));
+    EXPECT_THROW(eval.evaluate(bad_and), ExecutionError);
+}
+
+TEST(ExprEvaluatorTest, NotOnNonBooleanOperandThrows) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    UnaryExpr bad_not(UnaryOp::Not, std::make_unique<ColumnRefExpr>("", "age"));
+    EXPECT_THROW(eval.evaluate(bad_not), ExecutionError);
+}
+
+// ===========================================================================
+// SeqScanExecutor
+// ===========================================================================
+
+TEST_F(QueryExecutorTest, SeqScanNoPredicateReturnsAllRows) {
+    SeqScanPlanNode plan(*users_schema_, "users");
+    SeqScanExecutor exec(ctx_.get(), &plan);
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    EXPECT_EQ(rows.size(), 3u);
+}
+
+TEST_F(QueryExecutorTest, SeqScanWithPredicateFiltersRows) {
+    SeqScanPlanNode plan(*users_schema_, "users");
+    plan.predicate = make_cmp("age", BinaryOp::Gt, Value(int32_t{28}));
+
+    SeqScanExecutor exec(ctx_.get(), &plan);
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    // Alice (30) and Carol (35) match; Bob (25) does not.
+    ASSERT_EQ(rows.size(), 2u);
+    for (const Tuple& t : rows) {
+        EXPECT_GT(t.get_value(users_schema_.get(), 2).get_integer(), 28);
+    }
+}
+
+TEST_F(QueryExecutorTest, SeqScanNonexistentTableThrows) {
+    SeqScanPlanNode plan(*users_schema_, "no_such_table");
+    SeqScanExecutor exec(ctx_.get(), &plan);
+
+    EXPECT_THROW(exec.init(), ExecutionError);
+}
+
+TEST_F(QueryExecutorTest, SeqScanOutputSchemaMatchesPlan) {
+    SeqScanPlanNode plan(*users_schema_, "users");
+    SeqScanExecutor exec(ctx_.get(), &plan);
+
+    EXPECT_EQ(exec.output_schema().get_column_count(), plan.output_schema.get_column_count());
+}
+
+TEST_F(QueryExecutorTest, SeqScanNextAfterExhaustionKeepsReturningFalse) {
+    SeqScanPlanNode plan(*users_schema_, "users");
+    SeqScanExecutor exec(ctx_.get(), &plan);
+    exec.init();
+
+    Tuple t;
+    int produced = 0;
+    while (exec.next(&t)) {
+        ++produced;
+    }
+    EXPECT_EQ(produced, 3);
+
+    // Calling next() repeatedly after exhaustion must keep returning false.
+    EXPECT_FALSE(exec.next(&t));
+    EXPECT_FALSE(exec.next(&t));
+}
+
+// ===========================================================================
+// FilterExecutor
+// ===========================================================================
+
+TEST_F(QueryExecutorTest, FilterWrapsScanAndAppliesPredicate) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    FilterPlanNode filter_plan(*users_schema_, make_cmp("age", BinaryOp::Gt, Value(int32_t{28})));
+    FilterExecutor exec(ctx_.get(), &filter_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    EXPECT_EQ(rows.size(), 2u);
+}
+
+TEST_F(QueryExecutorTest, FilterMatchingZeroRowsReturnsNoRows) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    FilterPlanNode filter_plan(*users_schema_, make_cmp("age", BinaryOp::Gt, Value(int32_t{1000})));
+    FilterExecutor exec(ctx_.get(), &filter_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    EXPECT_TRUE(rows.empty());
+}
+
+TEST_F(QueryExecutorTest, FilterMatchingAllRowsReturnsEveryRow) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    FilterPlanNode filter_plan(*users_schema_, make_cmp("age", BinaryOp::Gt, Value(int32_t{0})));
+    FilterExecutor exec(ctx_.get(), &filter_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    EXPECT_EQ(rows.size(), 3u);
+}
+
+// ===========================================================================
+// ProjectionExecutor
+// ===========================================================================
+
+TEST_F(QueryExecutorTest, ProjectionSingleColumnNameOnly) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    Schema proj_schema(std::vector<Column>{
+        Column("name", 30u, true, false),
+    });
+    ProjectionPlanNode proj_plan(proj_schema, std::vector<std::string>{"name"});
+    ProjectionExecutor exec(ctx_.get(), &proj_plan, std::move(scan));
+    exec.init();
+
+    ASSERT_EQ(exec.output_schema().get_column_count(), 1u);
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 3u);
+
+    std::vector<std::string> names;
+    for (const Tuple& t : rows) {
+        names.push_back(t.get_value(&exec.output_schema(), 0).get_varchar());
+    }
+    EXPECT_NE(std::find(names.begin(), names.end(), "Alice"), names.end());
+    EXPECT_NE(std::find(names.begin(), names.end(), "Bob"), names.end());
+    EXPECT_NE(std::find(names.begin(), names.end(), "Carol"), names.end());
+}
+
+TEST_F(QueryExecutorTest, ProjectionReorderedColumnsMatchProjectionOrder) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    // Project {"id", "age"} — 2 of 3 table columns, table order is
+    // (id, name, age), so this also drops "name" from the middle.
+    Schema proj_schema(std::vector<Column>{
+        Column("id", TypeId::INTEGER, false, true),
+        Column("age", TypeId::INTEGER, true, false),
+    });
+    ProjectionPlanNode proj_plan(proj_schema, std::vector<std::string>{"id", "age"});
+    ProjectionExecutor exec(ctx_.get(), &proj_plan, std::move(scan));
+    exec.init();
+
+    ASSERT_EQ(exec.output_schema().get_column_count(), 2u);
+
+    Tuple t;
+    ASSERT_TRUE(exec.next(&t));
+    // Column 0 of the projected row must be "id" (int), column 1 "age" (int) —
+    // matches projection order, not the table's original (id, name, age) layout.
+    EXPECT_EQ(exec.output_schema().get_column(0).name, "id");
+    EXPECT_EQ(exec.output_schema().get_column(1).name, "age");
+}
+
+TEST_F(QueryExecutorTest, ProjectionAllThreeRowsProduced) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    Schema proj_schema(std::vector<Column>{Column("name", 30u, true, false)});
+    ProjectionPlanNode proj_plan(proj_schema, std::vector<std::string>{"name"});
+    ProjectionExecutor exec(ctx_.get(), &proj_plan, std::move(scan));
+    exec.init();
+
+    EXPECT_EQ(drain(exec).size(), 3u);
+}
+
+TEST_F(QueryExecutorTest, ProjectionOutputSchemaMatchesProjectedColumns) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    Schema proj_schema(std::vector<Column>{
+        Column("age", TypeId::INTEGER, true, false),
+        Column("name", 30u, true, false),
+    });
+    ProjectionPlanNode proj_plan(proj_schema, std::vector<std::string>{"age", "name"});
+    ProjectionExecutor exec(ctx_.get(), &proj_plan, std::move(scan));
+
+    EXPECT_EQ(exec.output_schema().get_column_count(), 2u);
+    EXPECT_EQ(exec.output_schema().get_column(0).name, "age");
+    EXPECT_EQ(exec.output_schema().get_column(1).name, "name");
+}
+
+// ===========================================================================
+// SortExecutor
+// ===========================================================================
+
+TEST_F(QueryExecutorTest, SortByAgeAscending) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"age", /*ascending=*/true}});
+    SortExecutor exec(ctx_.get(), &sort_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 3u);
+    // Expected ascending order: Bob(25), Alice(30), Carol(35).
+    EXPECT_EQ(rows[0].get_value(users_schema_.get(), 2).get_integer(), 25);
+    EXPECT_EQ(rows[1].get_value(users_schema_.get(), 2).get_integer(), 30);
+    EXPECT_EQ(rows[2].get_value(users_schema_.get(), 2).get_integer(), 35);
+}
+
+TEST_F(QueryExecutorTest, SortByAgeDescending) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"age", /*ascending=*/false}});
+    SortExecutor exec(ctx_.get(), &sort_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 3u);
+    // Expected descending order: Carol(35), Alice(30), Bob(25).
+    EXPECT_EQ(rows[0].get_value(users_schema_.get(), 2).get_integer(), 35);
+    EXPECT_EQ(rows[1].get_value(users_schema_.get(), 2).get_integer(), 30);
+    EXPECT_EQ(rows[2].get_value(users_schema_.get(), 2).get_integer(), 25);
+}
+
+TEST_F(QueryExecutorTest, SortOutputSchemaMatchesChild) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"id", true}});
+    SortExecutor exec(ctx_.get(), &sort_plan, std::move(scan));
+
+    EXPECT_EQ(exec.output_schema().get_column_count(), users_schema_->get_column_count());
+}
+
+TEST_F(QueryExecutorTest, SortProducesAllRowsEvenAfterFullExhaustion) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"id", true}});
+    SortExecutor exec(ctx_.get(), &sort_plan, std::move(scan));
+    exec.init();
+
+    Tuple t;
+    int count = 0;
+    while (exec.next(&t)) {
+        ++count;
+    }
+    EXPECT_EQ(count, 3);
+    // Exhausted: further calls must return false, not crash.
+    EXPECT_FALSE(exec.next(&t));
+}
+
+// ===========================================================================
+// IndexScanExecutor
+// ===========================================================================
+
+TEST_F(QueryExecutorTest, IndexScanEqualityFindsExactRow) {
+    IndexScanPlanNode plan(*users_schema_, "users", "idx_id");
+    plan.key_predicate = make_cmp("id", BinaryOp::Eq, Value(int32_t{2}));
+
+    IndexScanExecutor exec(ctx_.get(), &plan);
+    exec.init();
+
+    Tuple t;
+    ASSERT_TRUE(exec.next(&t));
+    EXPECT_EQ(t.get_value(users_schema_.get(), 1).get_varchar(), "Bob");
+    EXPECT_FALSE(exec.next(&t));
+}
+
+TEST_F(QueryExecutorTest, IndexScanMissingKeyReturnsNoRows) {
+    IndexScanPlanNode plan(*users_schema_, "users", "idx_id");
+    plan.key_predicate = make_cmp("id", BinaryOp::Eq, Value(int32_t{999}));
+
+    IndexScanExecutor exec(ctx_.get(), &plan);
+    exec.init();
+
+    Tuple t;
+    EXPECT_FALSE(exec.next(&t));
+}
+
+TEST_F(QueryExecutorTest, IndexScanOutputSchemaMatchesTable) {
+    IndexScanPlanNode plan(*users_schema_, "users", "idx_id");
+    plan.key_predicate = make_cmp("id", BinaryOp::Eq, Value(int32_t{1}));
+
+    IndexScanExecutor exec(ctx_.get(), &plan);
+    EXPECT_EQ(exec.output_schema().get_column_count(), users_schema_->get_column_count());
+}
+
+// ===========================================================================
+// LimitExecutor
+// ===========================================================================
+
+TEST_F(QueryExecutorTest, LimitTwoOffsetNoneReturnsExactlyTwoRows) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    LimitPlanNode limit_plan(*users_schema_, /*lim=*/2, /*off=*/-1);
+    LimitExecutor exec(ctx_.get(), &limit_plan, std::move(scan));
+    exec.init();
+
+    EXPECT_EQ(drain(exec).size(), 2u);
+}
+
+TEST_F(QueryExecutorTest, LimitNoneOffsetOneSkipsFirstRow) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    LimitPlanNode limit_plan(*users_schema_, /*lim=*/-1, /*off=*/1);
+    LimitExecutor exec(ctx_.get(), &limit_plan, std::move(scan));
+    exec.init();
+
+    // 3 total rows, skip 1 -> 2 remain.
+    EXPECT_EQ(drain(exec).size(), 2u);
+}
+
+TEST_F(QueryExecutorTest, LimitOneOffsetOneReturnsExactlyOneRowSkippingFirst) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    LimitPlanNode limit_plan(*users_schema_, /*lim=*/1, /*off=*/1);
+    LimitExecutor exec(ctx_.get(), &limit_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    EXPECT_EQ(rows.size(), 1u);
+}
+
+TEST_F(QueryExecutorTest, LimitZeroReturnsZeroRowsImmediately) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    LimitPlanNode limit_plan(*users_schema_, /*lim=*/0, /*off=*/-1);
+    LimitExecutor exec(ctx_.get(), &limit_plan, std::move(scan));
+    exec.init();
+
+    Tuple t;
+    // limit == 0: next() must immediately return false, no crash.
+    EXPECT_FALSE(exec.next(&t));
+}

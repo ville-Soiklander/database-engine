@@ -213,6 +213,18 @@ public:
         const Tuple& operator*() const;
 
         /**
+         * @brief Returns the physical location (RID) of the current tuple.
+         *
+         * Used by callers (e.g. the future Executor module) that need to
+         * mutate or delete the exact row the iterator is currently
+         * visiting, via TableHeap::mark_delete()/update_tuple().
+         *
+         * @pre is_end() == false.
+         * @return The RID {cur_page_id_, cur_slot_num_} of the current tuple.
+         */
+        RID get_rid() const;
+
+        /**
          * @brief Advances the iterator to the next non-deleted tuple.
          *
          * Calls advance_to_valid() to move cur_slot_num_ to the next valid
