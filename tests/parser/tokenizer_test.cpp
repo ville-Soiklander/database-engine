@@ -89,6 +89,38 @@ TEST(TokenizerKeywords, DropIndex) {
     EXPECT_EQ(t[1].type, TokenType::INDEX);
 }
 
+// ---------------------------------------------------------------------------
+// TokenizerTransactionKeywords
+// ---------------------------------------------------------------------------
+
+TEST(TokenizerTransactionKeywords, BeginCommitRollback) {
+    auto t = tok("BEGIN COMMIT ROLLBACK");
+    ASSERT_EQ(t.size(), 3u);
+    EXPECT_EQ(t[0].type, TokenType::BEGIN);
+    EXPECT_EQ(t[1].type, TokenType::COMMIT);
+    EXPECT_EQ(t[2].type, TokenType::ROLLBACK);
+}
+
+TEST(TokenizerTransactionKeywords, CaseInsensitive) {
+    // Keywords are matched case-insensitively, consistent with the rest of
+    // the keyword set (see TokenizerTypeKeywords.CaseInsensitive).
+    auto t = tok("begin Commit rollBACK");
+    ASSERT_EQ(t.size(), 3u);
+    EXPECT_EQ(t[0].type, TokenType::BEGIN);
+    EXPECT_EQ(t[1].type, TokenType::COMMIT);
+    EXPECT_EQ(t[2].type, TokenType::ROLLBACK);
+}
+
+TEST(TokenizerTransactionKeywords, ValuePreservesCanonicalUppercase) {
+    // Keyword tokens carry the canonical uppercase spelling in value,
+    // regardless of how they were cased in the source (see Token::value docs
+    // in tokenizer.hpp).
+    auto t = tok("begin");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::BEGIN);
+    EXPECT_EQ(t[0].value, "BEGIN");
+}
+
 TEST(TokenizerKeywords, LogicalKeywords) {
     auto t = tok("AND OR NOT IS LIKE");
     ASSERT_EQ(t.size(), 5u);

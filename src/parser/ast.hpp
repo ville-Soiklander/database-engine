@@ -41,6 +41,9 @@
  * | CreateTableStatement   | CreateTable | CREATE TABLE ... (...)            |
  * | DropTableStatement     | DropTable   | DROP TABLE ...                    |
  * | CreateIndexStatement   | CreateIndex | CREATE INDEX ... ON ... (...)     |
+ * | BeginStatement         | Begin       | BEGIN                             |
+ * | CommitStatement        | Commit      | COMMIT                            |
+ * | RollbackStatement      | Rollback    | ROLLBACK                          |
  *
  * ## Dispatch pattern
  *
@@ -326,7 +329,10 @@ enum class StmtKind {
     Delete,      ///< DeleteStatement      — DELETE FROM ...
     CreateTable, ///< CreateTableStatement — CREATE TABLE ...
     DropTable,   ///< DropTableStatement   — DROP TABLE ...
-    CreateIndex  ///< CreateIndexStatement — CREATE INDEX ...
+    CreateIndex, ///< CreateIndexStatement — CREATE INDEX ...
+    Begin,       ///< BeginStatement       — BEGIN
+    Commit,      ///< CommitStatement      — COMMIT
+    Rollback     ///< RollbackStatement    — ROLLBACK
 };
 
 // ===========================================================================
@@ -730,6 +736,75 @@ struct CreateIndexStatement : Stmt {
      * @return StmtKind::CreateIndex.
      */
     StmtKind kind() const override { return StmtKind::CreateIndex; }
+};
+
+// ===========================================================================
+// Transaction control statements
+// ===========================================================================
+
+/**
+ * @brief AST node for a BEGIN statement.
+ *
+ * Represents: BEGIN
+ *
+ * Carries no data of its own - ExecutorEngine::run() (Module 9) recognizes
+ * this StmtKind immediately after parsing and starts a new explicit
+ * Transaction via TransactionManager, bypassing the Planner/Optimizer/
+ * Executor pipeline entirely (a transaction-control statement does not
+ * reference any table, so there is nothing to plan). See
+ * executor_engine.hpp's class-level docs for the full explicit-transaction
+ * lifecycle this enables.
+ *
+ * WHY only bare "BEGIN" is supported (no "BEGIN TRANSACTION"/"START
+ * TRANSACTION" variants): keeps the Tokenizer/Parser grammar minimal for
+ * this round; the extra keywords can be added later as synonyms without
+ * changing this node's shape.
+ */
+struct BeginStatement : Stmt {
+    /**
+     * @brief Returns StmtKind::Begin.
+     *
+     * @return StmtKind::Begin.
+     */
+    StmtKind kind() const override { return StmtKind::Begin; }
+};
+
+/**
+ * @brief AST node for a COMMIT statement.
+ *
+ * Represents: COMMIT
+ *
+ * Carries no data of its own - ExecutorEngine::run() recognizes this
+ * StmtKind and commits the currently-open explicit Transaction (an error if
+ * none is open), bypassing the Planner/Optimizer/Executor pipeline.
+ */
+struct CommitStatement : Stmt {
+    /**
+     * @brief Returns StmtKind::Commit.
+     *
+     * @return StmtKind::Commit.
+     */
+    StmtKind kind() const override { return StmtKind::Commit; }
+};
+
+/**
+ * @brief AST node for a ROLLBACK statement.
+ *
+ * Represents: ROLLBACK
+ *
+ * Carries no data of its own - ExecutorEngine::run() recognizes this
+ * StmtKind, undoes every write the currently-open explicit Transaction made
+ * (an error if none is open) by replaying its write set in reverse, then
+ * aborts it - see executor_engine.hpp's class-level docs for why this undo
+ * logic lives there rather than in TransactionManager::abort().
+ */
+struct RollbackStatement : Stmt {
+    /**
+     * @brief Returns StmtKind::Rollback.
+     *
+     * @return StmtKind::Rollback.
+     */
+    StmtKind kind() const override { return StmtKind::Rollback; }
 };
 
 }  // namespace minidb

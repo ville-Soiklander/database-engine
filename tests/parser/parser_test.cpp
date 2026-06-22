@@ -525,6 +525,65 @@ TEST(ParserCreateIndexError, MissingOnThrows) {
 }
 
 // ===========================================================================
+// Transaction control statements
+// ===========================================================================
+
+TEST(ParserBegin, BasicBeginWithSemicolon) {
+    auto stmt = parse_sql("BEGIN;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(stmt->kind(), StmtKind::Begin);
+}
+
+TEST(ParserBegin, BasicBeginWithoutSemicolon) {
+    // Trailing ';' is optional for every statement type in this grammar
+    // (see e.g. ParserSelect tests and parse_select()'s try_consume(SEMICOLON)).
+    auto stmt = parse_sql("BEGIN");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(stmt->kind(), StmtKind::Begin);
+}
+
+TEST(ParserCommit, BasicCommitWithSemicolon) {
+    auto stmt = parse_sql("COMMIT;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(stmt->kind(), StmtKind::Commit);
+}
+
+TEST(ParserCommit, BasicCommitWithoutSemicolon) {
+    auto stmt = parse_sql("COMMIT");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(stmt->kind(), StmtKind::Commit);
+}
+
+TEST(ParserRollback, BasicRollbackWithSemicolon) {
+    auto stmt = parse_sql("ROLLBACK;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(stmt->kind(), StmtKind::Rollback);
+}
+
+TEST(ParserRollback, BasicRollbackWithoutSemicolon) {
+    auto stmt = parse_sql("ROLLBACK");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(stmt->kind(), StmtKind::Rollback);
+}
+
+TEST(ParserTransactionControlError, BeginWithTrailingGarbageThrows) {
+    // Unlike a fully-parsed statement followed by a SECOND statement
+    // (which parse() simply never visits — see
+    // ParserErrorEdge.TrailingGarbageAfterValidStatementIgnored), trailing
+    // tokens directly after BEGIN with no separating SEMICOLON are part of
+    // the same statement attempt and must be rejected.
+    expect_parse_error("BEGIN extra_garbage;");
+}
+
+TEST(ParserTransactionControlError, CommitWithTrailingGarbageThrows) {
+    expect_parse_error("COMMIT extra_garbage;");
+}
+
+TEST(ParserTransactionControlError, RollbackWithTrailingGarbageThrows) {
+    expect_parse_error("ROLLBACK extra_garbage;");
+}
+
+// ===========================================================================
 // Error / edge cases
 // ===========================================================================
 

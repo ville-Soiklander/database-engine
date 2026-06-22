@@ -285,7 +285,13 @@ add_executable(executor_transaction_integration_test
 )
 target_link_libraries(executor_transaction_integration_test PRIVATE minidb_executor GTest::gtest_main Threads::Threads)
 
+add_executable(explicit_transaction_test
+    tests/concurrency/explicit_transaction_test.cpp
+)
+target_link_libraries(explicit_transaction_test PRIVATE minidb_executor GTest::gtest_main Threads::Threads)
+
 gtest_discover_tests(executor_transaction_integration_test)
+gtest_discover_tests(explicit_transaction_test)
 
 # --- Vaihe 6 / Moduuli 11: REPL / CLI ---
 add_library(minidb_shell

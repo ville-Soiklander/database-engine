@@ -60,8 +60,14 @@ std::unique_ptr<Stmt> Parser::parse(const std::vector<Token>& tokens) {
             return parse_create();
         case TokenType::DROP:
             return parse_drop();
+        case TokenType::BEGIN:
+            return parse_begin();
+        case TokenType::COMMIT:
+            return parse_commit();
+        case TokenType::ROLLBACK:
+            return parse_rollback();
         default:
-            throw_error("expected a SQL statement (SELECT, INSERT, UPDATE, DELETE, CREATE, or DROP)");
+            throw_error("expected a SQL statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, BEGIN, COMMIT, or ROLLBACK)");
     }
 }
 
@@ -290,6 +296,44 @@ std::unique_ptr<DropTableStatement> Parser::parse_drop() {
 
     try_consume(TokenType::SEMICOLON);
     return stmt;
+}
+
+std::unique_ptr<BeginStatement> Parser::parse_begin() {
+    consume(TokenType::BEGIN);
+
+    // Transaction-control statements carry no data and accept no trailing
+    // tokens other than an optional SEMICOLON — reject anything else (e.g.
+    // "BEGIN extra_garbage;") explicitly rather than silently ignoring it,
+    // unlike the trailing-garbage-after-semicolon tolerance documented for
+    // multi-statement buffers elsewhere in this file.
+    if (peek_type() != TokenType::SEMICOLON && peek_type() != TokenType::EOF_TOKEN) {
+        throw_error("expected end of statement after BEGIN");
+    }
+
+    try_consume(TokenType::SEMICOLON);
+    return std::make_unique<BeginStatement>();
+}
+
+std::unique_ptr<CommitStatement> Parser::parse_commit() {
+    consume(TokenType::COMMIT);
+
+    if (peek_type() != TokenType::SEMICOLON && peek_type() != TokenType::EOF_TOKEN) {
+        throw_error("expected end of statement after COMMIT");
+    }
+
+    try_consume(TokenType::SEMICOLON);
+    return std::make_unique<CommitStatement>();
+}
+
+std::unique_ptr<RollbackStatement> Parser::parse_rollback() {
+    consume(TokenType::ROLLBACK);
+
+    if (peek_type() != TokenType::SEMICOLON && peek_type() != TokenType::EOF_TOKEN) {
+        throw_error("expected end of statement after ROLLBACK");
+    }
+
+    try_consume(TokenType::SEMICOLON);
+    return std::make_unique<RollbackStatement>();
 }
 
 // ===========================================================================

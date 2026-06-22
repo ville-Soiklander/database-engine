@@ -147,6 +147,18 @@ std::unique_ptr<PlanNode> Planner::plan(const Stmt& stmt) {
             return plan_drop_table(static_cast<const DropTableStatement&>(stmt));
         case StmtKind::CreateIndex:
             return plan_create_index(static_cast<const CreateIndexStatement&>(stmt));
+        case StmtKind::Begin:
+        case StmtKind::Commit:
+        case StmtKind::Rollback:
+            // Unreachable through ExecutorEngine::run(), which recognizes
+            // these three StmtKinds immediately after parsing and handles
+            // them directly (see executor_engine.hpp/cpp) - they never
+            // reach the Planner in practice, since a transaction-control
+            // statement references no table and has nothing to plan. Kept
+            // as an explicit, throwing case (rather than omitting it and
+            // relying on the trailing throw below) so this switch stays
+            // exhaustive against StmtKind with no -Wswitch warning.
+            throw PlanError("internal error: transaction-control statement reached the Planner");
     }
     // Unreachable if StmtKind's enumerator list (ast.hpp) stays in sync with
     // the cases above; kept to silence -Wreturn-type.

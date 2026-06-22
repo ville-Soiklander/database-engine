@@ -378,6 +378,48 @@ private:
      */
     std::unique_ptr<DropTableStatement> parse_drop();
 
+    /**
+     * @brief Parses a BEGIN statement starting after the BEGIN keyword.
+     *
+     * Represents: BEGIN
+     *
+     * No table name or other tokens may follow; only an optional trailing
+     * SEMICOLON is permitted before end-of-statement.
+     *
+     * @return Heap-allocated BeginStatement node. Carries no data.
+     *
+     * @throws ParseError if any unexpected token follows BEGIN.
+     */
+    std::unique_ptr<BeginStatement> parse_begin();
+
+    /**
+     * @brief Parses a COMMIT statement starting after the COMMIT keyword.
+     *
+     * Represents: COMMIT
+     *
+     * No table name or other tokens may follow; only an optional trailing
+     * SEMICOLON is permitted before end-of-statement.
+     *
+     * @return Heap-allocated CommitStatement node. Carries no data.
+     *
+     * @throws ParseError if any unexpected token follows COMMIT.
+     */
+    std::unique_ptr<CommitStatement> parse_commit();
+
+    /**
+     * @brief Parses a ROLLBACK statement starting after the ROLLBACK keyword.
+     *
+     * Represents: ROLLBACK
+     *
+     * No table name or other tokens may follow; only an optional trailing
+     * SEMICOLON is permitted before end-of-statement.
+     *
+     * @return Heap-allocated RollbackStatement node. Carries no data.
+     *
+     * @throws ParseError if any unexpected token follows ROLLBACK.
+     */
+    std::unique_ptr<RollbackStatement> parse_rollback();
+
     // -----------------------------------------------------------------------
     // Clause and definition parsers
     // -----------------------------------------------------------------------

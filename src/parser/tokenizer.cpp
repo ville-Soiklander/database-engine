@@ -43,6 +43,11 @@ static const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
     {"SET",        TokenType::SET},
     {"DELETE",     TokenType::DELETE},
 
+    // Transaction control keywords
+    {"BEGIN",      TokenType::BEGIN},
+    {"COMMIT",     TokenType::COMMIT},
+    {"ROLLBACK",   TokenType::ROLLBACK},
+
     // DDL keywords
     {"CREATE",     TokenType::CREATE},
     {"TABLE",      TokenType::TABLE},
@@ -107,7 +112,7 @@ static const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
  * Implements a single-pass, character-by-character scan. The algorithm:
  *   1. Skip whitespace (space, tab, CR, LF).
  *   2. Skip line comments (-- to end of line).
- *   3. Skip block comments (/* ... *\/).
+ *   3. Skip block comments (slash-star ... star-slash).
  *   4. Scan numeric literals (integer or float).
  *   5. Scan single-quoted string literals.
  *   6. Scan identifiers / keywords.
