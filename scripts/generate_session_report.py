@@ -59,18 +59,20 @@ if __name__ == "__main__":
 
     rivit = [
         "## Summary",
-        "This session completed Phase 2 of the 4-phase 'finish the "
-        "program' plan (Phase 1 index persistence -> Phase 2 REDO -> "
-        "Phase 3 SAVEPOINT transactions -> Phase 4 JOIN/GROUP BY). "
-        "Phase 2a (table-row REDO) and Phase 2b (index REDO) were both "
-        "delivered this session. Phase 2b's design changed materially "
-        "from what was originally scoped: further analysis found a "
-        "correct, much smaller mechanism than the originally-proposed "
-        "'log every B+Tree structural operation' approach - see the "
-        "design note below. RecoveryManager now implements full "
-        "ARIES-style analysis/redo/undo for both table rows and their "
-        "indexes, closing the last gap explicitly documented as "
-        "out-of-scope when RecoveryManager was first built.",
+        "This session completed Phase 2 AND Phase 3 of the 4-phase "
+        "'finish the program' plan (Phase 1 index persistence -> Phase 2 "
+        "REDO -> Phase 3 SAVEPOINT transactions -> Phase 4 JOIN/GROUP "
+        "BY). Phase 2a (table-row REDO) and Phase 2b (index REDO) were "
+        "delivered first; Phase 2b's design changed materially from "
+        "what was originally scoped - further analysis found a correct, "
+        "much smaller mechanism than the originally-proposed 'log every "
+        "B+Tree structural operation' approach - see that design note "
+        "below. RecoveryManager now implements full ARIES-style "
+        "analysis/redo/undo for both table rows and their indexes, "
+        "closing the last gap explicitly documented as out-of-scope when "
+        "RecoveryManager was first built. Phase 3 then added SAVEPOINT/"
+        "RELEASE SAVEPOINT/ROLLBACK TO SAVEPOINT, nested-BEGIN "
+        "transactions, and BEGIN TRANSACTION/START TRANSACTION syntax.",
         "",
         "## Phase 2a - table-row REDO",
         "- src/storage/table_page.hpp/.cpp - new redo_insert_tuple"
@@ -146,6 +148,46 @@ if __name__ == "__main__":
         "redo_write_record()'s index-maintenance extension + 5 more "
         "crash-simulation tests including a forced-split scenario (2b).",
         "",
+        "## Phase 3 - SAVEPOINT, nested BEGIN, BEGIN/START TRANSACTION",
+        "Added: SAVEPOINT name (pushes a named marker onto the active "
+        "transaction's savepoint stack); RELEASE SAVEPOINT name "
+        "(discards it and everything pushed after it, without undoing "
+        "any data); ROLLBACK TO SAVEPOINT name (undoes every write made "
+        "since that savepoint, keeping the savepoint itself active for "
+        "repeated use). A BEGIN issued while a transaction is already "
+        "open no longer throws - it pushes an unnamed (implicit) "
+        "savepoint instead, so a later bare COMMIT/ROLLBACK closes just "
+        "that nested level rather than ending the whole transaction. A "
+        "*named* savepoint on top of the stack does NOT trigger this "
+        "behavior - matching standard SQL, only ROLLBACK TO SAVEPOINT/"
+        "RELEASE SAVEPOINT (which target a savepoint by explicit name) "
+        "are ever savepoint-scoped; a bare COMMIT/ROLLBACK always acts "
+        "on the whole transaction once a named SAVEPOINT is the most "
+        "recent thing pushed. Also added BEGIN TRANSACTION and START "
+        "TRANSACTION as pure syntactic synonyms for BEGIN.",
+        "- No WAL/RecoveryManager changes were needed for any of this - "
+        "savepoints are in-memory bookkeeping only; a crash always "
+        "undoes an uncommitted transaction's entire write set "
+        "regardless of which savepoints existed before it.",
+        "- src/concurrency/transaction.hpp/.cpp - new Savepoint struct "
+        "(name, is_implicit, write_set_index) and "
+        "push_savepoint()/get_savepoints()/find_savepoint()/"
+        "erase_savepoints_from()/truncate_write_set() on Transaction.",
+        "- src/parser/tokenizer.hpp/.cpp, ast.hpp, parser.hpp/.cpp - new "
+        "TRANSACTION/START/SAVEPOINT/RELEASE/TO keywords; new "
+        "SavepointStatement/ReleaseSavepointStatement/"
+        "RollbackToSavepointStatement AST nodes; parse_begin() handles "
+        "BEGIN [TRANSACTION] and START TRANSACTION; parse_rollback() "
+        "branches into ROLLBACK TO SAVEPOINT name.",
+        "- src/executor/executor_engine.hpp/.cpp - handle_begin()/"
+        "handle_commit()/handle_rollback() updated for the nested-BEGIN/"
+        "savepoint decision rule; new handle_savepoint()/"
+        "handle_release_savepoint()/handle_rollback_to_savepoint(); the "
+        "prior whole-transaction-only undo helper generalized to "
+        "undo_transaction_writes_from(txn, boundary_index), so a "
+        "savepoint-bounded rollback reuses the exact same per-record "
+        "undo logic as a full ROLLBACK.",
+        "",
         "## Test results (ctest)",
         "630/630 tests passed (~8.2s total), up from 610/610 at the "
         "start of this session:",
@@ -184,6 +226,39 @@ if __name__ == "__main__":
         "minidb.exe across a restart with an index present also "
         "confirmed no regressions in everyday usage.",
         "",
+        "## Test results (ctest) - Phase 3",
+        "667/667 tests passed, up from 630/630 after Phase 2:",
+        "- 7 new Transaction unit tests (savepoint push/shadowing/"
+        "find/erase, write-set truncation)",
+        "- 6 new tokenizer tests for the 5 new keywords",
+        "- 13 new parser tests (BEGIN TRANSACTION/START TRANSACTION "
+        "equivalence, bare START error, SAVEPOINT/RELEASE SAVEPOINT/"
+        "ROLLBACK TO SAVEPOINT happy paths and error cases)",
+        "- 11 new end-to-end ExecutorEngine tests against a real table: "
+        "named-savepoint rollback, repeatable rollback-to-the-same-"
+        "savepoint, release-does-not-undo-data, cascading release of "
+        "nested savepoints, nested BEGIN/COMMIT closing only the inner "
+        "level, nested BEGIN/ROLLBACK undoing only the inner level's "
+        "writes (with a mid-transaction visibility check), a named "
+        "savepoint on top still letting a bare COMMIT end the whole "
+        "transaction, no-active-transaction errors, unknown-savepoint-"
+        "name errors",
+        "- One pre-existing test's expectation was intentionally changed "
+        "(flagged explicitly, not silently): a nested BEGIN previously "
+        "had to throw ExecutionError; it now succeeds (pushes an "
+        "implicit savepoint), so that test was renamed and its "
+        "assertion flipped from EXPECT_THROW to EXPECT_NO_THROW, with "
+        "the rest of its original behavior check (original transaction "
+        "stays usable, COMMIT persists both rows) kept intact",
+        "- 630/630 pre-existing tests still pass otherwise (no other "
+        "regressions)",
+        "Manually smoke-tested via the real minidb.exe REPL (not just "
+        "ctest): SAVEPOINT + ROLLBACK TO SAVEPOINT correctly discarded "
+        "only the row inserted after the savepoint; a nested BEGIN/"
+        "ROLLBACK correctly discarded only its own row while the outer "
+        "transaction's earlier row survived to COMMIT; both results "
+        "were re-verified identical after a full process restart.",
+        "",
         "## Security and validation checks",
         "- No new user-facing input surface - recovery runs "
         "automatically at startup with no new parameters from the user.",
@@ -196,16 +271,16 @@ if __name__ == "__main__":
         "v1.15.2 (FetchContent), unchanged from prior sessions.",
         "",
         "## Open tasks / next steps",
-        "- Phase 2 (2a + 2b) complete. Next: Phase 3 (SAVEPOINT/nested "
-        "transactions) or Phase 4 (JOIN/GROUP BY) - awaiting user "
-        "choice and permission to start.",
-        "- No nested/savepoint transactions and no BEGIN TRANSACTION/"
-        "START TRANSACTION syntax variants yet.",
+        "- Phase 2 (2a + 2b) and Phase 3 (SAVEPOINT/nested transactions) "
+        "complete. Next: Phase 4 (JOIN/GROUP BY/HAVING/aggregate "
+        "functions) - by far the largest remaining phase, spanning "
+        "tokenizer -> parser -> planner -> executor - awaiting "
+        "permission to start.",
         "- No JOIN/GROUP BY support yet at the parser level.",
     ]
 
     polku = luo_sessioraportti(
-        "MiniDB - coding session: crash recovery REDO pass, table rows + indexes (Phase 2)",
+        "MiniDB - coding session: crash recovery REDO (Phase 2) + SAVEPOINT/nested transactions (Phase 3)",
         rivit,
         project_root / "reports",
     )
