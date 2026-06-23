@@ -635,3 +635,42 @@ TEST_F(PlannerTest, DropNonexistentTableThrows) {
 
     EXPECT_THROW(planner_->plan(*stmt), PlanError);
 }
+
+// ===========================================================================
+// DROP INDEX planning
+// ===========================================================================
+
+// Dropping an index by name resolves cleanly to a DropIndexPlanNode with an
+// empty output_schema, matching plan_node.hpp's leaf-node convention for
+// DML/DDL statements that produce no result rows.
+TEST_F(PlannerTest, DropIndexProducesDropIndexPlanNode) {
+    auto stmt = parse_sql("DROP INDEX idx1;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::DropIndex);
+
+    auto& drop = static_cast<DropIndexPlanNode&>(*plan);
+    EXPECT_EQ(drop.index_name, "idx1");
+    EXPECT_EQ(drop.output_schema.get_column_count(), 0u);
+    EXPECT_TRUE(drop.children.empty());
+}
+
+// Unlike DROP TABLE, dropping an index that does not exist must NOT raise
+// PlanError - Planner::plan_drop_index() deliberately performs no Catalog
+// lookup (see planner.hpp's documented rationale), since
+// Catalog::drop_index() is already a silent no-op for a missing index. This
+// test pins down the intentional asymmetry with DropNonexistentTableThrows
+// above.
+TEST_F(PlannerTest, DropNonexistentIndexDoesNotThrow) {
+    auto stmt = parse_sql("DROP INDEX no_such_index;");
+    ASSERT_NE(stmt, nullptr);
+
+    std::unique_ptr<PlanNode> plan;
+    EXPECT_NO_THROW(plan = planner_->plan(*stmt));
+    ASSERT_NE(plan, nullptr);
+    ASSERT_EQ(plan->type(), PlanNodeType::DropIndex);
+
+    auto& drop = static_cast<DropIndexPlanNode&>(*plan);
+    EXPECT_EQ(drop.index_name, "no_such_index");
+}

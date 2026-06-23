@@ -420,6 +420,28 @@ struct IndexInfo {
     index_oid_t oid;
 
     /**
+     * @brief The `leaf_max_size` this index's `BPlusTree` was constructed
+     *        with.
+     *
+     * Stored here (rather than only living inside the `BPlusTree` object)
+     * so `Catalog::persist_catalog()` can serialize it - reopening the
+     * tree after a restart via the `existing_root_page_id` constructor
+     * parameter (see `b_plus_tree.hpp`) must pass the exact same
+     * `leaf_max_size` the tree was originally built with, since this
+     * value is only used by the in-memory `BPlusTree` object when
+     * deciding to split a NEW leaf page; it is not itself re-derived
+     * from any already-written page's header.
+     */
+    int leaf_max_size;
+
+    /**
+     * @brief The `internal_max_size` this index's `BPlusTree` was
+     *        constructed with. Same persistence rationale as
+     *        `leaf_max_size`.
+     */
+    int internal_max_size;
+
+    /**
      * @brief The in-memory B+Tree that implements the index.
      *
      * Owned by this `IndexInfo` (via `unique_ptr`). Maps `int64_t` keys
@@ -511,14 +533,20 @@ struct IndexInfo {
  * per DDL statement is cheap and avoids ever having to reason about
  * partial/incremental on-disk updates.
  *
- * **Indexes are NOT persisted this round.** `IndexInfo`/`BPlusTree` are
- * unaffected - `create_index()` still works exactly as before, but an
- * index's existence and content live only in memory and do not survive a
- * restart (its `BPlusTree` would need a way to reopen an existing root
- * page rather than always starting empty, which is a separate, larger
- * change to the Phase 1 index module). A reopened database therefore knows
- * about all its tables and their rows, but no indexes - any indexes a
- * workload depends on must be recreated via `CREATE INDEX` after restart.
+ * ## Index metadata persistence
+ *
+ * Every index's `name`/`table_name`/`column_name`/`oid`/`leaf_max_size`/
+ * `internal_max_size`/current root `page_id` is written to the same
+ * `kCatalogPageId` page chain, immediately after the table section.
+ * `BPlusTree`'s own pages (leaf/internal nodes) are ordinary pages in the
+ * same buffer pool/file as everything else, so they are already durable
+ * without any extra work here - only the in-memory `IndexInfo`/`BPlusTree`
+ * *handle* needs to be recreated on load, by passing the persisted root
+ * `page_id` to `BPlusTree`'s `existing_root_page_id` constructor parameter
+ * (see `b_plus_tree.hpp`). `create_index()` and `drop_index()` both call
+ * `persist_catalog()` (the same full-rewrite method tables use - the index
+ * section is serialized right alongside the table section in one rewrite,
+ * not as a separate file/page region).
  */
 class Catalog {
 public:
@@ -654,6 +682,9 @@ public:
      *     `internal_max_size`.
      *  4. Wraps everything in an `IndexInfo`, stores it (owned) in
      *     `indexes_` and `index_oids_`, and returns a non-owning pointer.
+     *  5. Calls `persist_catalog()` so the new index's metadata (and
+     *     current, still-empty root `page_id`) survives a restart - see
+     *     this class's "Index metadata persistence" docs.
      *
      * @param index_name   The new index's name. Must be non-empty and
      *        unique across all indexes in this Catalog.
@@ -739,7 +770,8 @@ public:
      *
      * Silent no-op if no index named `name` exists (same rationale as
      * `drop_table`). Any `IndexInfo*` previously returned for this index
-     * becomes dangling after this call.
+     * becomes dangling after this call. If an index was actually removed,
+     * calls `persist_catalog()` so the on-disk catalog no longer lists it.
      *
      * NOTE: does not flush or deallocate the index's B+Tree pages on disk
      * — page-level cleanup is deferred, consistent with `drop_table`.
@@ -747,6 +779,28 @@ public:
      * @param name The name of the index to drop.
      */
     void drop_index(const std::string& name);
+
+    /**
+     * @brief Re-serializes every table's and index's current metadata to
+     *        the on-disk system catalog.
+     *
+     * Equivalent to whatever `create_table()`/`create_index()` already do
+     * internally on success - exposed publicly so a caller that grows an
+     * existing index's `BPlusTree` directly (bypassing `create_index()`,
+     * e.g. backfilling a newly created index over a table's pre-existing
+     * rows) can force a fresh on-disk snapshot afterward. Without this,
+     * the index's root `page_id` captured at `create_index()` time (still
+     * `INVALID_PAGE_ID` for a brand-new, not-yet-backfilled index) would
+     * remain stale on disk, and a later restart would reopen the index as
+     * permanently empty even though its in-memory tree was fully usable
+     * for the rest of that process's lifetime.
+     *
+     * Safe to call at any time, including when nothing has actually
+     * changed since the last call (it always rewrites everything - see
+     * this class's "Table metadata persistence" docs for why a full
+     * rewrite is an acceptable, deliberately simple choice here).
+     */
+    void persist_metadata();
 
 private:
     /**
@@ -756,29 +810,39 @@ private:
     static constexpr page_id_t kCatalogPageId = 1;
 
     /**
-     * @brief Loads every table's metadata from the on-disk system catalog
-     *        (starting at `kCatalogPageId`) into `tables_`/`table_oids_`/
-     *        `next_table_oid_`.
+     * @brief Loads every table's and every index's metadata from the
+     *        on-disk system catalog (starting at `kCatalogPageId`) into
+     *        `tables_`/`table_oids_`/`next_table_oid_` and
+     *        `indexes_`/`index_oids_`/`next_index_oid_`.
      *
      * Called once, from the constructor, when `bpm_->get_num_pages() > 1`
      * (an existing database file). Follows the catalog page's
      * `next_page_id` chain (mirroring `TablePage`) if the metadata spans
-     * more than one page.
+     * more than one page. Reads the table section first, then the index
+     * section (see this class's "Index metadata persistence" docs) -
+     * every index's `table_name` must already be loadable by the time the
+     * index section is read, which the table-section-first layout
+     * guarantees. Each persisted index is recreated via the `BPlusTree`
+     * constructor's `existing_root_page_id` parameter, so its on-disk
+     * leaf/internal pages (already durable, like any other page) are
+     * reused as-is rather than rebuilt.
      */
     void load_catalog();
 
     /**
-     * @brief Serializes every table currently in `tables_` and rewrites
-     *        the on-disk system catalog (starting at `kCatalogPageId`).
+     * @brief Serializes every table in `tables_` and every index in
+     *        `indexes_`, and rewrites the on-disk system catalog (starting
+     *        at `kCatalogPageId`).
      *
-     * Called by `create_table()` and `drop_table()` after they update
-     * `tables_`, so the on-disk catalog never reflects a state older than
-     * the in-memory one. Always rewrites everything (see this class's
-     * "Table metadata persistence" docs for why this is an acceptable,
-     * deliberately simple choice at this project's scale) - allocates
-     * additional chained pages via `bpm_->new_page()` if the current set
-     * of tables no longer fits on the pages already chained from
-     * `kCatalogPageId`.
+     * Called by `create_table()`/`drop_table()`/`create_index()`/
+     * `drop_index()` after each updates its respective in-memory map, so
+     * the on-disk catalog never reflects a state older than the in-memory
+     * one. Always rewrites everything - both the table section and the
+     * index section - in one pass (see this class's "Table metadata
+     * persistence" docs for why this full-rewrite choice is acceptable at
+     * this project's scale) - allocates additional chained pages via
+     * `bpm_->new_page()` if the current set of tables and indexes no
+     * longer fits on the pages already chained from `kCatalogPageId`.
      */
     void persist_catalog();
 

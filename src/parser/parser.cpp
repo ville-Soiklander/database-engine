@@ -284,15 +284,36 @@ std::unique_ptr<CreateIndexStatement> Parser::parse_create_index() {
     return stmt;
 }
 
-std::unique_ptr<DropTableStatement> Parser::parse_drop() {
+std::unique_ptr<Stmt> Parser::parse_drop() {
     // parse() dispatches on peek_type() WITHOUT consuming, so every
     // statement parser is responsible for consuming its own leading
     // keyword(s) — DROP here, mirroring SELECT/INSERT/UPDATE/DELETE/CREATE.
     consume(TokenType::DROP);
+
+    if (peek_type() == TokenType::TABLE) {
+        return parse_drop_table();
+    }
+    if (peek_type() == TokenType::INDEX) {
+        return parse_drop_index();
+    }
+    throw_error("expected TABLE or INDEX after DROP");
+}
+
+std::unique_ptr<DropTableStatement> Parser::parse_drop_table() {
     consume(TokenType::TABLE);
 
     auto stmt = std::make_unique<DropTableStatement>();
     stmt->table = consume_identifier();
+
+    try_consume(TokenType::SEMICOLON);
+    return stmt;
+}
+
+std::unique_ptr<DropIndexStatement> Parser::parse_drop_index() {
+    consume(TokenType::INDEX);
+
+    auto stmt = std::make_unique<DropIndexStatement>();
+    stmt->index_name = consume_identifier();
 
     try_consume(TokenType::SEMICOLON);
     return stmt;

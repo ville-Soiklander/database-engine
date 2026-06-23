@@ -368,6 +368,20 @@ private:
     std::unique_ptr<CreateIndexStatement> parse_create_index();
 
     /**
+     * @brief Parses a DROP statement, dispatching on the next keyword.
+     *
+     * Consumes the DROP keyword, then the keyword after it to determine
+     * whether to call parse_drop_table() (TABLE keyword) or
+     * parse_drop_index() (INDEX keyword). Mirrors parse_create()'s
+     * dispatch pattern exactly.
+     *
+     * @return Heap-allocated DropTableStatement or DropIndexStatement node.
+     *
+     * @throws ParseError if the keyword after DROP is neither TABLE nor INDEX.
+     */
+    std::unique_ptr<Stmt> parse_drop();
+
+    /**
      * @brief Parses a DROP TABLE statement starting after the DROP keyword.
      *
      * Consumes the TABLE keyword and the table name.
@@ -376,7 +390,18 @@ private:
      *
      * @throws ParseError on any syntax violation.
      */
-    std::unique_ptr<DropTableStatement> parse_drop();
+    std::unique_ptr<DropTableStatement> parse_drop_table();
+
+    /**
+     * @brief Parses a DROP INDEX statement starting after the DROP keyword.
+     *
+     * Consumes the INDEX keyword and the index name.
+     *
+     * @return Heap-allocated DropIndexStatement node.
+     *
+     * @throws ParseError on any syntax violation.
+     */
+    std::unique_ptr<DropIndexStatement> parse_drop_index();
 
     /**
      * @brief Parses a BEGIN statement starting after the BEGIN keyword.

@@ -58,6 +58,18 @@ bool CreateIndexExecutor::next(Tuple* /*tuple*/) {
         }
     }
 
+    // Re-persist the catalog now that the backfill above may have grown the
+    // tree from its initial empty state (root_page_id == INVALID_PAGE_ID, as
+    // captured by create_index()'s own persist_catalog() call) to a tree with
+    // an actual root page. Without this, the on-disk catalog would keep
+    // pointing at an empty tree forever, even though the in-memory tree is
+    // fully populated - a later restart would reload the index as
+    // permanently empty. Called unconditionally (even if `found` was false or
+    // the table was empty, in which case this is a cheap no-op rewrite) so
+    // this call site can never silently regress if the backfill logic above
+    // changes in the future.
+    ctx_->catalog->persist_metadata();
+
     return false;
 }
 

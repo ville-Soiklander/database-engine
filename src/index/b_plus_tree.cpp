@@ -53,15 +53,23 @@ using LeafPage = BPlusTreeLeafPage<KeyType, ValueType, KeyComparator>;
  * @param cmp   Key comparator defining ascending order.
  * @param leaf_max_size     Capacity of each leaf page before splitting.
  * @param internal_max_size Capacity of each internal page before splitting.
+ * @param existing_root_page_id Root page_id of an already-populated tree to
+ *        reopen, or INVALID_PAGE_ID (the default) to start an empty tree.
  */
 template <typename KeyType, typename ValueType, typename KeyComparator>
 BPlusTree<KeyType, ValueType, KeyComparator>::BPlusTree(const std::string& name,
                                                          BufferPoolManager* bpm,
                                                          KeyComparator cmp,
                                                          int leaf_max_size,
-                                                         int internal_max_size)
+                                                         int internal_max_size,
+                                                         page_id_t existing_root_page_id)
     : index_name_(name),
-      root_page_id_(INVALID_PAGE_ID),
+      // WHY: passing existing_root_page_id lets a caller (e.g.
+      // Catalog::load_catalog()) reattach this handle to a tree whose pages
+      // are already durable on disk from a prior process, instead of always
+      // starting empty. The default value (INVALID_PAGE_ID) preserves the
+      // original "start empty, allocate lazily on first insert" behavior.
+      root_page_id_(existing_root_page_id),
       buffer_pool_manager_(bpm),
       comparator_(cmp),
       leaf_max_size_(leaf_max_size),
@@ -309,6 +317,16 @@ bool BPlusTree<KeyType, ValueType, KeyComparator>::get_value(const KeyType& key,
 
     buffer_pool_manager_->unpin_page(leaf_page->page_id, /*is_dirty=*/false);
     return found;
+}
+
+// ---------------------------------------------------------------------------
+// get_root_page_id
+// ---------------------------------------------------------------------------
+
+/** @brief Returns root_page_id_. See b_plus_tree.hpp for the full contract. */
+template <typename KeyType, typename ValueType, typename KeyComparator>
+page_id_t BPlusTree<KeyType, ValueType, KeyComparator>::get_root_page_id() const {
+    return root_page_id_;
 }
 
 // ---------------------------------------------------------------------------

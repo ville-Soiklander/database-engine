@@ -7,6 +7,7 @@
 #include "executor/create_index_executor.hpp"
 #include "executor/create_table_executor.hpp"
 #include "executor/delete_executor.hpp"
+#include "executor/drop_index_executor.hpp"
 #include "executor/drop_table_executor.hpp"
 #include "executor/execution_error.hpp"
 #include "executor/filter_executor.hpp"
@@ -95,6 +96,8 @@ std::unique_ptr<Executor> ExecutorEngine::create_executor(const PlanNode* plan) 
             return std::make_unique<CreateIndexExecutor>(&ctx_, static_cast<const CreateIndexPlanNode*>(plan));
         case PlanNodeType::DropTable:
             return std::make_unique<DropTableExecutor>(&ctx_, static_cast<const DropTablePlanNode*>(plan));
+        case PlanNodeType::DropIndex:
+            return std::make_unique<DropIndexExecutor>(&ctx_, static_cast<const DropIndexPlanNode*>(plan));
     }
     // Unreachable if the switch above stays exhaustive against PlanNodeType;
     // kept as a defensive fallback rather than relying solely on compiler

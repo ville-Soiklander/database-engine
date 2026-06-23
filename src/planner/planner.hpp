@@ -178,6 +178,22 @@ private:
     std::unique_ptr<PlanNode> plan_drop_table(const DropTableStatement& stmt);
 
     /**
+     * @brief Builds the plan tree for a DROP INDEX statement.
+     *
+     * Produces a single DropIndexPlanNode leaf carrying @p stmt's index
+     * name. Unlike plan_drop_table(), this does not validate the index's
+     * existence against the Catalog - Catalog::drop_index() is already
+     * documented as a silent no-op for a missing index (consistent with
+     * DROP TABLE semantics elsewhere in this codebase), so there is no
+     * Catalog-lookup failure mode to surface as a PlanError here.
+     *
+     * @param stmt The DROP INDEX statement to plan.
+     *
+     * @return The resulting DropIndexPlanNode, as a PlanNode root.
+     */
+    std::unique_ptr<PlanNode> plan_drop_index(const DropIndexStatement& stmt);
+
+    /**
      * @brief Looks up @p table_name in the Catalog or throws PlanError.
      *
      * Centralizes the "table not found" check so every plan_* method can

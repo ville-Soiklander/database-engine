@@ -802,17 +802,17 @@ TEST_F(CatalogTest, ManyTablesForcingMultiPageChainRoundTripCorrectly) {
     }
 }
 
-// Test 9: indexes are confirmed NOT to persist (documented, accepted
-// limitation - see catalog.hpp's "Indexes are NOT persisted this round").
-// This test exists so that if index persistence is added in a future
-// session, this test will need a deliberate update rather than nobody
-// noticing the behavior silently changed.
-TEST_F(CatalogTest, IndexesDoNotSurviveReloadDocumentedLimitation) {
+// Test 9: indexes now DO persist across a reload (see catalog.hpp's "Index
+// metadata persistence" docs). Basic round-trip: create a table, create an
+// index on it with a non-empty column_name, reload, and confirm get_index()
+// finds it with the correct table_name/column_name/oid.
+TEST_F(CatalogTest, IndexMetadataSurvivesCleanReloadBasicRoundTrip) {
     Schema schema = make_sample_schema();
     ASSERT_NE(catalog_->create_table("indexed_table", schema), nullptr);
 
     IndexInfo* index = catalog_->create_index("idx_id", "indexed_table", "id");
     ASSERT_NE(index, nullptr);
+    const index_oid_t expected_oid = index->oid;
     ASSERT_EQ(catalog_->get_table_indexes("indexed_table").size(), 1u);
 
     catalog_.reset();
@@ -820,14 +820,284 @@ TEST_F(CatalogTest, IndexesDoNotSurviveReloadDocumentedLimitation) {
     bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
     catalog_ = std::make_unique<Catalog>(bpm_.get());
 
-    // The table itself survives the reload...
+    // The table survives the reload, as before.
     ASSERT_NE(catalog_->get_table("indexed_table"), nullptr);
 
-    // ...but the index does not - this is the documented, accepted
-    // limitation, not a bug. If this assertion ever fails because index
-    // persistence was implemented, update this test deliberately.
-    EXPECT_TRUE(catalog_->get_table_indexes("indexed_table").empty());
-    EXPECT_EQ(catalog_->get_index("idx_id"), nullptr);
+    // The index now also survives the reload, with its metadata intact.
+    IndexInfo* reloaded = catalog_->get_index("idx_id");
+    ASSERT_NE(reloaded, nullptr);
+    EXPECT_EQ(reloaded->name, "idx_id");
+    EXPECT_EQ(reloaded->table_name, "indexed_table");
+    EXPECT_EQ(reloaded->column_name, "id");
+    EXPECT_EQ(reloaded->oid, expected_oid);
+    ASSERT_NE(reloaded->index, nullptr);
+
+    ASSERT_EQ(catalog_->get_table_indexes("indexed_table").size(), 1u);
+}
+
+// Test 9b: (key, RID) pairs inserted into an index's BPlusTree before a
+// reload must still be findable via get_value() on the RELOADED IndexInfo's
+// tree - proving the reopened BPlusTree resumes from the correct, durable
+// root_page_id rather than starting as an empty tree.
+TEST_F(CatalogTest, IndexEntriesSurviveReloadAndAreFindable) {
+    Schema schema = make_sample_schema();
+    ASSERT_NE(catalog_->create_table("kv_table", schema), nullptr);
+
+    IndexInfo* index = catalog_->create_index("idx_kv", "kv_table", "id");
+    ASSERT_NE(index, nullptr);
+
+    // Insert a few (key, RID) pairs directly into the tree before reloading.
+    ASSERT_TRUE(index->index->insert(10, RID{1, 0}));
+    ASSERT_TRUE(index->index->insert(20, RID{1, 1}));
+    ASSERT_TRUE(index->index->insert(30, RID{2, 0}));
+
+    // Persist the post-insert root_page_id (insert() does not itself call
+    // persist_catalog() - only create_index()/drop_index() do), so the
+    // reload below sees a tree that actually has a root page.
+    catalog_->create_index("idx_kv_helper_noop", "kv_table");  // forces a persist_catalog() call
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    IndexInfo* reloaded = catalog_->get_index("idx_kv");
+    ASSERT_NE(reloaded, nullptr);
+    ASSERT_NE(reloaded->index, nullptr);
+
+    std::vector<RID> result;
+    ASSERT_TRUE(reloaded->index->get_value(10, &result));
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_EQ(result[0], (RID{1, 0}));
+
+    result.clear();
+    ASSERT_TRUE(reloaded->index->get_value(20, &result));
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_EQ(result[0], (RID{1, 1}));
+
+    result.clear();
+    ASSERT_TRUE(reloaded->index->get_value(30, &result));
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_EQ(result[0], (RID{2, 0}));
+}
+
+// Test 9c: after reloading, the reopened index remains fully WRITABLE, not
+// just readable - inserting a brand-new key must succeed and be findable.
+TEST_F(CatalogTest, ReloadedIndexRemainsWritable) {
+    Schema schema = make_sample_schema();
+    ASSERT_NE(catalog_->create_table("writable_table", schema), nullptr);
+
+    IndexInfo* index = catalog_->create_index("idx_writable", "writable_table", "id");
+    ASSERT_NE(index, nullptr);
+    ASSERT_TRUE(index->index->insert(1, RID{5, 0}));
+
+    // create_index already calls persist_catalog() once for idx_writable
+    // (capturing root_page_id at that time, before the insert above). Create
+    // a second harmless index to force another persist_catalog() call that
+    // captures the up-to-date root_page_id after the insert.
+    ASSERT_NE(catalog_->create_index("idx_writable_helper", "writable_table"), nullptr);
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    IndexInfo* reloaded = catalog_->get_index("idx_writable");
+    ASSERT_NE(reloaded, nullptr);
+
+    // Insert a brand-new key into the reopened tree.
+    ASSERT_TRUE(reloaded->index->insert(2, RID{6, 0}));
+
+    std::vector<RID> result;
+    ASSERT_TRUE(reloaded->index->get_value(1, &result));
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_EQ(result[0], (RID{5, 0}));
+
+    result.clear();
+    ASSERT_TRUE(reloaded->index->get_value(2, &result));
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_EQ(result[0], (RID{6, 0}));
+}
+
+// Test 9d: multiple indexes (on the same and on different tables) all
+// survive a reload, each with its own correct table_name/column_name pairing
+// - not mixed up with another index's metadata.
+TEST_F(CatalogTest, MultipleIndexesSurviveReloadWithCorrectPairings) {
+    Schema schema = make_sample_schema();
+    ASSERT_NE(catalog_->create_table("multi_table_a", schema), nullptr);
+    ASSERT_NE(catalog_->create_table("multi_table_b", schema), nullptr);
+
+    IndexInfo* idx1 = catalog_->create_index("idx_a_id", "multi_table_a", "id");
+    IndexInfo* idx2 = catalog_->create_index("idx_a_name", "multi_table_a", "name");
+    IndexInfo* idx3 = catalog_->create_index("idx_b_id", "multi_table_b", "id");
+    ASSERT_NE(idx1, nullptr);
+    ASSERT_NE(idx2, nullptr);
+    ASSERT_NE(idx3, nullptr);
+
+    ASSERT_TRUE(idx1->index->insert(100, RID{1, 0}));
+    ASSERT_TRUE(idx3->index->insert(200, RID{2, 0}));
+
+    // Force one more persist_catalog() call to capture root_page_ids after
+    // the inserts above.
+    ASSERT_NE(catalog_->create_index("idx_force_persist", "multi_table_b"), nullptr);
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    IndexInfo* r1 = catalog_->get_index("idx_a_id");
+    IndexInfo* r2 = catalog_->get_index("idx_a_name");
+    IndexInfo* r3 = catalog_->get_index("idx_b_id");
+    ASSERT_NE(r1, nullptr);
+    ASSERT_NE(r2, nullptr);
+    ASSERT_NE(r3, nullptr);
+
+    EXPECT_EQ(r1->table_name, "multi_table_a");
+    EXPECT_EQ(r1->column_name, "id");
+    EXPECT_EQ(r2->table_name, "multi_table_a");
+    EXPECT_EQ(r2->column_name, "name");
+    EXPECT_EQ(r3->table_name, "multi_table_b");
+    EXPECT_EQ(r3->column_name, "id");
+
+    std::vector<RID> result;
+    ASSERT_TRUE(r1->index->get_value(100, &result));
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_EQ(result[0], (RID{1, 0}));
+
+    result.clear();
+    ASSERT_TRUE(r3->index->get_value(200, &result));
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_EQ(result[0], (RID{2, 0}));
+
+    EXPECT_EQ(catalog_->get_table_indexes("multi_table_a").size(), 2u);
+}
+
+// Test 9e: drop_index() followed by a reload genuinely removes the dropped
+// index - it must not reappear - while any OTHER index that was NOT dropped
+// remains present and correct.
+TEST_F(CatalogTest, DroppedIndexDoesNotReappearAfterReloadOthersSurvive) {
+    Schema schema = make_sample_schema();
+    ASSERT_NE(catalog_->create_table("drop_idx_table", schema), nullptr);
+
+    ASSERT_NE(catalog_->create_index("idx_keep", "drop_idx_table", "id"), nullptr);
+    ASSERT_NE(catalog_->create_index("idx_drop", "drop_idx_table", "name"), nullptr);
+
+    catalog_->drop_index("idx_drop");
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    EXPECT_EQ(catalog_->get_index("idx_drop"), nullptr);
+
+    IndexInfo* kept = catalog_->get_index("idx_keep");
+    ASSERT_NE(kept, nullptr);
+    EXPECT_EQ(kept->table_name, "drop_idx_table");
+    EXPECT_EQ(kept->column_name, "id");
+
+    EXPECT_EQ(catalog_->get_table_indexes("drop_idx_table").size(), 1u);
+}
+
+// Test 9f: "deep tree" reload - enough keys are inserted before reloading to
+// force at least one BPlusTree split (root becomes an internal page, not a
+// leaf). Uses small leaf_max_size/internal_max_size (3) so a split happens
+// with very few inserts, keeping the test fast. Confirms reloading still
+// resolves every key correctly even when the root is an internal page.
+TEST_F(CatalogTest, DeepTreeWithInternalRootSurvivesReload) {
+    Schema schema = make_sample_schema();
+    ASSERT_NE(catalog_->create_table("deep_tree_table", schema), nullptr);
+
+    IndexInfo* index = catalog_->create_index(
+        "idx_deep", "deep_tree_table", "id", /*leaf_max_size=*/3, /*internal_max_size=*/3);
+    ASSERT_NE(index, nullptr);
+
+    // Insert enough keys to force at least one leaf split, which then forces
+    // the tree to grow an internal root above the original leaf.
+    constexpr int kNumKeys = 20;
+    for (int i = 0; i < kNumKeys; ++i) {
+        ASSERT_TRUE(index->index->insert(i, RID{i, 0})) << "insert failed for key " << i;
+    }
+
+    // The root must no longer be the lone original leaf page_id - a split
+    // necessarily allocates new pages, so get_root_page_id() alone can't
+    // directly prove "internal" from here, but inserting 20 keys into a
+    // leaf_max_size=3 tree mathematically guarantees at least one split (a
+    // single leaf cannot hold more than 3 entries).
+
+    // Force a persist_catalog() call so the post-insert root_page_id (after
+    // all splits) is what gets serialized, not the original empty-tree
+    // sentinel from index creation time.
+    ASSERT_NE(catalog_->create_index("idx_deep_helper", "deep_tree_table"), nullptr);
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    IndexInfo* reloaded = catalog_->get_index("idx_deep");
+    ASSERT_NE(reloaded, nullptr);
+    ASSERT_NE(reloaded->index, nullptr);
+
+    for (int i = 0; i < kNumKeys; ++i) {
+        std::vector<RID> result;
+        ASSERT_TRUE(reloaded->index->get_value(i, &result)) << "key " << i << " not found after reload";
+        ASSERT_EQ(result.size(), 1u);
+        EXPECT_EQ(result[0], (RID{i, 0})) << "key " << i << " mapped to wrong RID after reload";
+    }
+}
+
+// Test 9g: a database file containing ONLY tables and no indexes still
+// reloads correctly with indexes_ empty - no regression / no crash when the
+// index section of a page is entirely absent.
+TEST_F(CatalogTest, TablesOnlyDatabaseReloadsWithEmptyIndexes) {
+    Schema schema = make_sample_schema();
+    ASSERT_NE(catalog_->create_table("only_table_a", schema), nullptr);
+    ASSERT_NE(catalog_->create_table("only_table_b", schema), nullptr);
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    ASSERT_NE(catalog_->get_table("only_table_a"), nullptr);
+    ASSERT_NE(catalog_->get_table("only_table_b"), nullptr);
+
+    EXPECT_TRUE(catalog_->get_table_indexes("only_table_a").empty());
+    EXPECT_TRUE(catalog_->get_table_indexes("only_table_b").empty());
+    EXPECT_EQ(catalog_->get_index("anything"), nullptr);
+
+    // The catalog must remain usable: a fresh index can still be created
+    // normally after a tables-only reload.
+    IndexInfo* fresh = catalog_->create_index("idx_fresh", "only_table_a", "id");
+    ASSERT_NE(fresh, nullptr);
+    EXPECT_EQ(fresh->oid, 0u);
+}
+
+// Test 9h: next_index_oid_ correctly continues from the right value after a
+// reload - an index created after reloading must not receive an oid that
+// collides with any previously-loaded index's oid.
+TEST_F(CatalogTest, NextIndexOidContinuesAfterReloadWithoutCollision) {
+    Schema schema = make_sample_schema();
+    ASSERT_NE(catalog_->create_table("oid_table", schema), nullptr);
+
+    IndexInfo* i1 = catalog_->create_index("idx_oid_1", "oid_table", "id");
+    IndexInfo* i2 = catalog_->create_index("idx_oid_2", "oid_table", "name");
+    ASSERT_NE(i1, nullptr);
+    ASSERT_NE(i2, nullptr);
+
+    const index_oid_t max_oid_before_reload = std::max(i1->oid, i2->oid);
+
+    catalog_.reset();
+    bpm_.reset();
+    bpm_ = std::make_unique<BufferPoolManager>(kDefaultPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+
+    IndexInfo* post_reload = catalog_->create_index("idx_oid_post_reload", "oid_table", "created_at");
+    ASSERT_NE(post_reload, nullptr);
+
+    EXPECT_GT(post_reload->oid, max_oid_before_reload);
 }
 
 // Test 10a: edge case - a VARCHAR column at exactly kMaxVarcharLength

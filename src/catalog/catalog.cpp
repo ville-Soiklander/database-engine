@@ -25,15 +25,24 @@ namespace minidb {
 namespace {
 
 // ---------------------------------------------------------------------------
-// On-disk table-metadata serialization helpers (anonymous namespace: these
-// are implementation details private to this translation unit, shared
+// On-disk table/index-metadata serialization helpers (anonymous namespace:
+// these are implementation details private to this translation unit, shared
 // between persist_catalog() and load_catalog() so the byte layout is defined
 // in exactly one place and cannot drift between the write side and the read
 // side).
 //
-// Byte layout of one serialized table entry (see catalog.hpp's "Table
-// metadata persistence" docs for the page-level chaining this is packed
-// into):
+// Every serialized entry (table or index) is prefixed with a single tag byte
+// so that load_catalog()'s single sequential read pass over the page chain
+// can tell the two kinds of blob apart without needing a separate count per
+// kind in the page header - the packing loop in persist_catalog() does not
+// care what is inside a blob, only its total byte size, so mixing both kinds
+// into one flat "entries" list works unchanged.
+//
+//   tag             (uint8_t) - kTableEntryTag or kIndexEntryTag
+//
+// Byte layout of one serialized table entry, following the tag byte (see
+// catalog.hpp's "Table metadata persistence" docs for the page-level
+// chaining this is packed into):
 //
 //   oid             (uint32_t)
 //   first_page_id   (int32_t / page_id_t)
@@ -46,7 +55,28 @@ namespace {
 //     nullable      (uint8_t)  - 0 or 1
 //     primary_key   (uint8_t)  - 0 or 1
 //   }
+//
+// Byte layout of one serialized index entry, following the tag byte (see
+// catalog.hpp's "Index metadata persistence" docs):
+//
+//   oid                 (uint32_t)
+//   name_len + name bytes        (length-prefixed string)
+//   table_name_len + table_name bytes
+//   column_name_len + column_name bytes (may be zero-length)
+//   leaf_max_size       (int32_t)
+//   internal_max_size   (int32_t)
+//   root_page_id        (int32_t) - the tree's CURRENT root page_id at the
+//                                   time persist_catalog() was called, read
+//                                   fresh via BPlusTree::get_root_page_id()
+//                                   (never cached, since it changes as the
+//                                   tree grows)
 // ---------------------------------------------------------------------------
+
+/** @brief Tag byte identifying a serialized table entry (see layout above). */
+constexpr char kTableEntryTag = 0x00;
+
+/** @brief Tag byte identifying a serialized index entry (see layout above). */
+constexpr char kIndexEntryTag = 0x01;
 
 /**
  * @brief Appends a length-prefixed string to a byte buffer.
@@ -105,6 +135,10 @@ void append_column(std::vector<char>& buf, const Column& column) {
 std::vector<char> serialize_table_entry(const TableInfo& info) {
     std::vector<char> entry;
 
+    // Tag byte first, so load_catalog() can branch on entry kind before
+    // reading any further bytes - see the file-level layout comment above.
+    entry.push_back(kTableEntryTag);
+
     const uint32_t oid = info.oid;
     const char* oid_bytes = reinterpret_cast<const char*>(&oid);
     entry.insert(entry.end(), oid_bytes, oid_bytes + sizeof(uint32_t));
@@ -122,6 +156,56 @@ std::vector<char> serialize_table_entry(const TableInfo& info) {
     for (uint32_t i = 0; i < column_count; ++i) {
         append_column(entry, info.schema.get_column(i));
     }
+
+    return entry;
+}
+
+/**
+ * @brief Serializes one complete index entry (oid, name, table_name,
+ *        column_name, leaf_max_size, internal_max_size, current root
+ *        page_id) into a standalone byte blob.
+ *
+ * Mirrors serialize_table_entry()'s style: a self-contained blob whose size
+ * is known up front via `.size()`, so persist_catalog()'s packing loop can
+ * treat it identically to a table entry.
+ *
+ * WHY root_page_id is read fresh here (via `index->get_root_page_id()`)
+ * rather than being cached anywhere on `IndexInfo`: it is the one field that
+ * changes over the index's lifetime as the tree grows and splits, so the
+ * only correct value to persist is whatever the live `BPlusTree` reports at
+ * the moment of this particular `persist_catalog()` call.
+ *
+ * @param info The index to serialize.
+ * @return The index's serialized bytes, in the format documented above.
+ */
+std::vector<char> serialize_index_entry(const IndexInfo& info) {
+    std::vector<char> entry;
+
+    // Tag byte first - see the file-level layout comment above.
+    entry.push_back(kIndexEntryTag);
+
+    const uint32_t oid = info.oid;
+    const char* oid_bytes = reinterpret_cast<const char*>(&oid);
+    entry.insert(entry.end(), oid_bytes, oid_bytes + sizeof(uint32_t));
+
+    append_string(entry, info.name);
+    append_string(entry, info.table_name);
+    append_string(entry, info.column_name);
+
+    const int32_t leaf_max_size = info.leaf_max_size;
+    const char* leaf_bytes = reinterpret_cast<const char*>(&leaf_max_size);
+    entry.insert(entry.end(), leaf_bytes, leaf_bytes + sizeof(int32_t));
+
+    const int32_t internal_max_size = info.internal_max_size;
+    const char* internal_bytes = reinterpret_cast<const char*>(&internal_max_size);
+    entry.insert(entry.end(), internal_bytes, internal_bytes + sizeof(int32_t));
+
+    // Read the tree's CURRENT root page_id at serialization time - this is
+    // the one field whose correct value can only be known by asking the
+    // live BPlusTree, not by reading any cached IndexInfo field.
+    const int32_t root_page_id = info.index->get_root_page_id();
+    const char* root_bytes = reinterpret_cast<const char*>(&root_page_id);
+    entry.insert(entry.end(), root_bytes, root_bytes + sizeof(int32_t));
 
     return entry;
 }
@@ -476,11 +560,13 @@ IndexInfo* Catalog::create_index(
     // Package all index metadata into an IndexInfo; the unique_ptr to the
     // BPlusTree is moved in so IndexInfo owns the tree's lifetime.
     auto info = std::make_unique<IndexInfo>();
-    info->name        = index_name;
-    info->table_name  = table_name;
-    info->column_name = column_name;
-    info->oid         = oid;
-    info->index       = std::move(tree);
+    info->name              = index_name;
+    info->table_name        = table_name;
+    info->column_name       = column_name;
+    info->oid               = oid;
+    info->leaf_max_size     = leaf_max_size;
+    info->internal_max_size = internal_max_size;
+    info->index             = std::move(tree);
 
     // WHY raw pointer is captured before the move: std::move transfers
     // ownership of info into indexes_, so info.get() would be null afterward.
@@ -489,6 +575,11 @@ IndexInfo* Catalog::create_index(
     IndexInfo* raw = info.get();
     indexes_[index_name] = std::move(info);
     index_oids_[oid]     = raw;
+
+    // Persist the new index-set (and the table-set, rewritten alongside it)
+    // to the on-disk system catalog so that a future restart sees this
+    // index - mirrors create_table()'s identical persist-on-success call.
+    persist_catalog();
 
     return raw;
 }
@@ -528,6 +619,12 @@ void Catalog::drop_index(const std::string& name) {
 
     index_oids_.erase(oid);
     indexes_.erase(it);
+
+    // Rewrite the on-disk system catalog now that indexes_ no longer
+    // contains this index - only reached when an index actually existed and
+    // was removed (the early return above handles the no-op case), mirroring
+    // drop_table()'s identical persist-on-success call.
+    persist_catalog();
 }
 
 /** @brief Returns all indexes built on the given table. See catalog.hpp::Catalog::get_table_indexes for the full contract. */
@@ -561,12 +658,15 @@ std::vector<std::string> Catalog::get_table_names() const {
  *        catalog.hpp::Catalog::load_catalog for the full contract.
  */
 void Catalog::load_catalog() {
-    // Tracks the highest oid seen across every loaded table, so that
-    // next_table_oid_ can be set to one past it after the full load - this
-    // guarantees the next create_table() call assigns a fresh oid that was
-    // never used by any table that existed before this restart.
+    // Tracks the highest oid seen across every loaded table/index, so that
+    // next_table_oid_/next_index_oid_ can each be set to one past their own
+    // maximum after the full load - this guarantees the next
+    // create_table()/create_index() call assigns a fresh oid that was never
+    // used by any table/index that existed before this restart.
     bool any_table_loaded = false;
-    table_oid_t max_oid = 0;
+    table_oid_t max_table_oid = 0;
+    bool any_index_loaded = false;
+    index_oid_t max_index_oid = 0;
 
     page_id_t page_id = kCatalogPageId;
 
@@ -579,76 +679,140 @@ void Catalog::load_catalog() {
         std::memcpy(&next_page_id, data + offset, sizeof(int32_t));
         offset += sizeof(int32_t);
 
-        uint32_t table_count_on_this_page = 0;
-        std::memcpy(&table_count_on_this_page, data + offset, sizeof(uint32_t));
+        // Renamed from "table_count_on_this_page" now that this field counts
+        // BOTH table and index entries on this page - the tag byte at the
+        // start of each entry (read below) is what distinguishes the two
+        // kinds, not separate per-kind counters.
+        uint32_t entry_count_on_this_page = 0;
+        std::memcpy(&entry_count_on_this_page, data + offset, sizeof(uint32_t));
         offset += sizeof(uint32_t);
 
-        for (uint32_t i = 0; i < table_count_on_this_page; ++i) {
-            uint32_t oid = 0;
-            std::memcpy(&oid, data + offset, sizeof(uint32_t));
-            offset += sizeof(uint32_t);
+        for (uint32_t i = 0; i < entry_count_on_this_page; ++i) {
+            // Read the tag byte first to determine which of the two entry
+            // formats follows - see the file-level layout comment near
+            // serialize_table_entry()/serialize_index_entry() above.
+            uint8_t tag_byte = 0;
+            std::memcpy(&tag_byte, data + offset, sizeof(uint8_t));
+            offset += sizeof(uint8_t);
 
-            int32_t first_page_id = 0;
-            std::memcpy(&first_page_id, data + offset, sizeof(int32_t));
-            offset += sizeof(int32_t);
-
-            const std::string name = read_string(data, &offset);
-
-            uint32_t column_count = 0;
-            std::memcpy(&column_count, data + offset, sizeof(uint32_t));
-            offset += sizeof(uint32_t);
-
-            std::vector<Column> columns;
-            columns.reserve(column_count);
-            for (uint32_t c = 0; c < column_count; ++c) {
-                const std::string col_name = read_string(data, &offset);
-
-                uint8_t type_byte = 0;
-                std::memcpy(&type_byte, data + offset, sizeof(uint8_t));
-                offset += sizeof(uint8_t);
-                const TypeId type = static_cast<TypeId>(type_byte);
-
-                uint32_t length = 0;
-                std::memcpy(&length, data + offset, sizeof(uint32_t));
+            if (tag_byte == static_cast<uint8_t>(kTableEntryTag)) {
+                uint32_t oid = 0;
+                std::memcpy(&oid, data + offset, sizeof(uint32_t));
                 offset += sizeof(uint32_t);
 
-                uint8_t nullable_byte = 0;
-                std::memcpy(&nullable_byte, data + offset, sizeof(uint8_t));
-                offset += sizeof(uint8_t);
+                int32_t first_page_id = 0;
+                std::memcpy(&first_page_id, data + offset, sizeof(int32_t));
+                offset += sizeof(int32_t);
 
-                uint8_t primary_key_byte = 0;
-                std::memcpy(&primary_key_byte, data + offset, sizeof(uint8_t));
-                offset += sizeof(uint8_t);
+                const std::string name = read_string(data, &offset);
 
-                const bool nullable = (nullable_byte != 0);
-                const bool primary_key = (primary_key_byte != 0);
+                uint32_t column_count = 0;
+                std::memcpy(&column_count, data + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
 
-                // WHY the explicit type-read drives constructor choice
-                // rather than re-deriving it: VARCHAR is the only TypeId
-                // whose Column constructor signature differs (it takes
-                // `length` instead of `type`), so the on-disk `type` byte
-                // must be branched on directly to reconstruct the Column
-                // exactly as it was serialized.
-                if (type == TypeId::VARCHAR) {
-                    columns.emplace_back(col_name, length, nullable, primary_key);
-                } else {
-                    columns.emplace_back(col_name, type, nullable, primary_key);
+                std::vector<Column> columns;
+                columns.reserve(column_count);
+                for (uint32_t c = 0; c < column_count; ++c) {
+                    const std::string col_name = read_string(data, &offset);
+
+                    uint8_t type_byte = 0;
+                    std::memcpy(&type_byte, data + offset, sizeof(uint8_t));
+                    offset += sizeof(uint8_t);
+                    const TypeId type = static_cast<TypeId>(type_byte);
+
+                    uint32_t length = 0;
+                    std::memcpy(&length, data + offset, sizeof(uint32_t));
+                    offset += sizeof(uint32_t);
+
+                    uint8_t nullable_byte = 0;
+                    std::memcpy(&nullable_byte, data + offset, sizeof(uint8_t));
+                    offset += sizeof(uint8_t);
+
+                    uint8_t primary_key_byte = 0;
+                    std::memcpy(&primary_key_byte, data + offset, sizeof(uint8_t));
+                    offset += sizeof(uint8_t);
+
+                    const bool nullable = (nullable_byte != 0);
+                    const bool primary_key = (primary_key_byte != 0);
+
+                    // WHY the explicit type-read drives constructor choice
+                    // rather than re-deriving it: VARCHAR is the only TypeId
+                    // whose Column constructor signature differs (it takes
+                    // `length` instead of `type`), so the on-disk `type` byte
+                    // must be branched on directly to reconstruct the Column
+                    // exactly as it was serialized.
+                    if (type == TypeId::VARCHAR) {
+                        columns.emplace_back(col_name, length, nullable, primary_key);
+                    } else {
+                        columns.emplace_back(col_name, type, nullable, primary_key);
+                    }
                 }
-            }
 
-            // TableInfo has no user-declared constructor (an aggregate),
-            // so brace-initialization in declared field order
-            // (name, schema, first_page_id, oid) constructs it directly.
-            auto table_info = std::make_unique<TableInfo>(TableInfo{
-                name, Schema(std::move(columns)), first_page_id, oid});
-            TableInfo* raw = table_info.get();
+                // TableInfo has no user-declared constructor (an aggregate),
+                // so brace-initialization in declared field order
+                // (name, schema, first_page_id, oid) constructs it directly.
+                auto table_info = std::make_unique<TableInfo>(TableInfo{
+                    name, Schema(std::move(columns)), first_page_id, oid});
+                TableInfo* raw = table_info.get();
 
-            tables_[name] = std::move(table_info);
-            table_oids_[oid] = raw;
+                tables_[name] = std::move(table_info);
+                table_oids_[oid] = raw;
 
-            if (!any_table_loaded || oid > max_oid) {
-                max_oid = oid;
-                any_table_loaded = true;
+                if (!any_table_loaded || oid > max_table_oid) {
+                    max_table_oid = oid;
+                    any_table_loaded = true;
+                }
+            } else {
+                // tag_byte == kIndexEntryTag. By the time any index entry is
+                // read, every table has already been loaded above (see this
+                // class's "table section first" persist_catalog() ordering
+                // contract), so table_name lookups below are always safe.
+                uint32_t oid = 0;
+                std::memcpy(&oid, data + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+
+                const std::string name = read_string(data, &offset);
+                const std::string table_name = read_string(data, &offset);
+                const std::string column_name = read_string(data, &offset);
+
+                int32_t leaf_max_size = 0;
+                std::memcpy(&leaf_max_size, data + offset, sizeof(int32_t));
+                offset += sizeof(int32_t);
+
+                int32_t internal_max_size = 0;
+                std::memcpy(&internal_max_size, data + offset, sizeof(int32_t));
+                offset += sizeof(int32_t);
+
+                int32_t root_page_id = 0;
+                std::memcpy(&root_page_id, data + offset, sizeof(int32_t));
+                offset += sizeof(int32_t);
+
+                // Reopen the tree handle against its already-durable pages:
+                // passing the persisted root_page_id as the trailing
+                // existing_root_page_id constructor argument means no new
+                // leaf/internal page is allocated - the existing on-disk
+                // pages are reused as-is.
+                auto tree = std::make_unique<BPlusTree<int64_t, RID, std::less<int64_t>>>(
+                    name, bpm_, std::less<int64_t>{}, leaf_max_size, internal_max_size,
+                    root_page_id);
+
+                auto index_info = std::make_unique<IndexInfo>();
+                index_info->name              = name;
+                index_info->table_name        = table_name;
+                index_info->column_name       = column_name;
+                index_info->oid               = oid;
+                index_info->leaf_max_size     = leaf_max_size;
+                index_info->internal_max_size = internal_max_size;
+                index_info->index             = std::move(tree);
+
+                IndexInfo* raw = index_info.get();
+                indexes_[name] = std::move(index_info);
+                index_oids_[oid] = raw;
+
+                if (!any_index_loaded || oid > max_index_oid) {
+                    max_index_oid = oid;
+                    any_index_loaded = true;
+                }
             }
         }
 
@@ -661,11 +825,12 @@ void Catalog::load_catalog() {
         page_id = next_page_id;
     }
 
-    // The next table created after a restart must receive an oid that was
-    // never used by any table loaded above - one past the maximum seen, or
-    // 0 if no table was loaded at all (a freshly-emptied or never-populated
-    // catalog).
-    next_table_oid_ = any_table_loaded ? (max_oid + 1) : 0;
+    // The next table/index created after a restart must receive an oid that
+    // was never used by any table/index loaded above - one past the maximum
+    // seen, or 0 if none of that kind was loaded at all (a freshly-emptied
+    // or never-populated catalog).
+    next_table_oid_ = any_table_loaded ? (max_table_oid + 1) : 0;
+    next_index_oid_ = any_index_loaded ? (max_index_oid + 1) : 0;
 }
 
 /**
@@ -674,14 +839,26 @@ void Catalog::load_catalog() {
  *        contract.
  */
 void Catalog::persist_catalog() {
-    // Step 1: serialize every table into its own self-contained byte blob.
-    // Keeping each table's bytes as a separate vector (rather than one flat
-    // buffer) is what lets the packing loop below place whole entries onto
-    // pages without ever splitting one mid-way through by raw byte offset.
+    // Step 1: serialize every table into its own self-contained byte blob,
+    // followed by every index. Keeping each entry's bytes as a separate
+    // vector (rather than one flat buffer) is what lets the packing loop
+    // below place whole entries onto pages without ever splitting one
+    // mid-way through by raw byte offset.
+    //
+    // WHY tables MUST be pushed before indexes: load_catalog() reads entries
+    // in a single sequential pass over the page chain and reconstructs each
+    // index's BPlusTree as soon as its entry is read - an index entry's
+    // table_name must already be resolvable in tables_ by that point. Pushing
+    // every table entry first guarantees this ordering invariant holds
+    // regardless of how the packing loop below later distributes entries
+    // across pages.
     std::vector<std::vector<char>> entries;
-    entries.reserve(tables_.size());
+    entries.reserve(tables_.size() + indexes_.size());
     for (const auto& [name, info] : tables_) {
         entries.push_back(serialize_table_entry(*info));
+    }
+    for (const auto& [name, info] : indexes_) {
+        entries.push_back(serialize_index_entry(*info));
     }
 
     // Bytes available for table entries on one page, after reserving space
@@ -784,9 +961,9 @@ void Catalog::persist_catalog() {
         std::memcpy(data + offset, &next_page_id_to_write, sizeof(int32_t));
         offset += sizeof(int32_t);
 
-        const uint32_t table_count_on_this_page =
+        const uint32_t entry_count_on_this_page =
             static_cast<uint32_t>(page_entry_indices[p].size());
-        std::memcpy(data + offset, &table_count_on_this_page, sizeof(uint32_t));
+        std::memcpy(data + offset, &entry_count_on_this_page, sizeof(uint32_t));
         offset += sizeof(uint32_t);
 
         for (size_t idx : page_entry_indices[p]) {
@@ -811,16 +988,21 @@ void Catalog::persist_catalog() {
     // class-level "Table metadata persistence" docs' shrinking edge case.
 }
 
+/** @brief Re-serializes every table's and index's current metadata to disk. See catalog.hpp::Catalog::persist_metadata for the full contract. */
+void Catalog::persist_metadata() {
+    persist_catalog();
+}
+
 /**
  * @brief Writes an empty (zero-table) system catalog. See
  *        catalog.hpp::Catalog::initialize_empty_catalog for the full
  *        contract.
  */
 void Catalog::initialize_empty_catalog() {
-    // tables_ is still empty at construction time, so persist_catalog()'s
-    // general packing logic naturally produces exactly one page (zero
-    // entries to pack still yields one page_entry_indices group, the
-    // initial empty one) with table_count_on_this_page = 0 and
+    // tables_ and indexes_ are both still empty at construction time, so
+    // persist_catalog()'s general packing logic naturally produces exactly
+    // one page (zero entries to pack still yields one page_entry_indices
+    // group, the initial empty one) with entry_count_on_this_page = 0 and
     // next_page_id = INVALID_PAGE_ID - i.e. fetch_page(kCatalogPageId) here
     // requires that page to already exist. Since page 1 has never been
     // allocated yet on a brand-new file, allocate it explicitly first.

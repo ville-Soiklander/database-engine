@@ -268,6 +268,7 @@ add_library(minidb_executor
     src/executor/create_table_executor.cpp
     src/executor/create_index_executor.cpp
     src/executor/drop_table_executor.cpp
+    src/executor/drop_index_executor.cpp
     src/executor/executor_engine.cpp
 )
 target_include_directories(minidb_executor PUBLIC src)

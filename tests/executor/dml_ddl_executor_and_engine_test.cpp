@@ -33,6 +33,7 @@
 #include "executor/create_index_executor.hpp"
 #include "executor/create_table_executor.hpp"
 #include "executor/delete_executor.hpp"
+#include "executor/drop_index_executor.hpp"
 #include "executor/drop_table_executor.hpp"
 #include "executor/execution_error.hpp"
 #include "executor/executor.hpp"
@@ -649,6 +650,48 @@ TEST_F(DmlDdlExecutorTest, DropTableExecutor_MissingTableIsNoOp) {
 }
 
 // ===========================================================================
+// DropIndexExecutor
+// ===========================================================================
+
+/**
+ * @brief DROP INDEX removes the index; a subsequent Catalog lookup returns
+ *        nullptr, while the underlying table and its rows are unaffected.
+ */
+TEST_F(DmlDdlExecutorTest, DropIndexExecutor_RemovesIndex) {
+    insert_user_row(1, "Alice", 30);
+
+    CreateIndexPlanNode create_plan("idx_id", "users", "id");
+    CreateIndexExecutor create_exec(ctx_.get(), &create_plan);
+    create_exec.init();
+    Tuple unused;
+    EXPECT_FALSE(create_exec.next(&unused));
+    ASSERT_NE(catalog_->get_index("idx_id"), nullptr);
+
+    DropIndexPlanNode drop_plan("idx_id");
+    DropIndexExecutor drop_exec(ctx_.get(), &drop_plan);
+    drop_exec.init();
+    EXPECT_FALSE(drop_exec.next(&unused));
+
+    EXPECT_EQ(catalog_->get_index("idx_id"), nullptr);
+
+    // The table itself, and its rows, must be completely unaffected.
+    TableInfo* table = catalog_->get_table("users");
+    ASSERT_NE(table, nullptr);
+}
+
+/**
+ * @brief Dropping a nonexistent index does not throw, matching
+ *        Catalog::drop_index's documented silent-no-op contract.
+ */
+TEST_F(DmlDdlExecutorTest, DropIndexExecutor_MissingIndexIsNoOp) {
+    DropIndexPlanNode plan("no_such_index");
+    DropIndexExecutor exec(ctx_.get(), &plan);
+    exec.init();
+    Tuple unused;
+    EXPECT_NO_THROW(EXPECT_FALSE(exec.next(&unused)));
+}
+
+// ===========================================================================
 // ExecutorEngine end-to-end (real SQL strings)
 // ===========================================================================
 
@@ -744,4 +787,128 @@ TEST_F(DmlDdlExecutorTest, ExecutorEngine_SelectUsesIndexScan) {
     TableInfo* table = catalog_->get_table("users");
     EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 2);
     EXPECT_EQ(rows[0].get_value(&table->schema, 1).get_varchar(), "Bob");
+}
+
+/**
+ * @brief CREATE INDEX on a table that already has rows survives a full
+ *        engine restart: rows that existed BEFORE the CREATE INDEX (and were
+ *        only added to the tree via CreateIndexExecutor's backfill loop, not
+ *        via Catalog::create_index() itself) must still be findable by an
+ *        index lookup after the Catalog/BufferPoolManager/DiskManager stack
+ *        is destroyed and reconstructed against the same on-disk file.
+ *
+ * This reproduces the exact bug scenario: without
+ * Catalog::persist_metadata() being called after the backfill loop, the
+ * on-disk catalog would keep pointing at the index's original, still-empty
+ * root_page_id (captured by create_index() before any row was backfilled),
+ * so reloading after a restart would reconstruct the tree as permanently
+ * empty even though every pre-existing row is still present in the table
+ * itself.
+ */
+TEST_F(DmlDdlExecutorTest, ExecutorEngine_IndexBackfillSurvivesRestart) {
+    engine_->execute("INSERT INTO users VALUES (1, 'Alice', 30);");
+    engine_->execute("INSERT INTO users VALUES (2, 'Bob', 25);");
+    engine_->execute("INSERT INTO users VALUES (3, 'Carl', 40);");
+
+    // CREATE INDEX runs AFTER the rows above already exist, so
+    // CreateIndexExecutor's backfill loop is what populates the tree with
+    // these three keys - none of them go through Catalog::create_index()
+    // itself.
+    EXPECT_TRUE(engine_->execute("CREATE INDEX idx_id ON users (id);").empty());
+
+    // Tear down and reconstruct the entire stack against the same on-disk
+    // file, mirroring the restart pattern used by
+    // tests/catalog/catalog_test.cpp's reload tests.
+    engine_.reset();
+    ctx_.reset();
+    catalog_.reset();
+    bpm_.reset();
+
+    bpm_     = std::make_unique<BufferPoolManager>(kPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+    ctx_     = std::make_unique<ExecutorContext>(ExecutorContext{catalog_.get(), bpm_.get()});
+    engine_  = std::make_unique<ExecutorEngine>(catalog_.get(), bpm_.get());
+
+    // id = 2 ("Bob") existed BEFORE CREATE INDEX ran - this is exactly the
+    // row that a stale, never-repersisted root_page_id would lose after
+    // reload.
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM users WHERE id = 2;");
+    ASSERT_EQ(rows.size(), 1u);
+    TableInfo* table = catalog_->get_table("users");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 2);
+    EXPECT_EQ(rows[0].get_value(&table->schema, 1).get_varchar(), "Bob");
+}
+
+/**
+ * @brief Regression guard for the part of the index that already worked
+ *        correctly before the fix: a row inserted AFTER the post-restart
+ *        reload (i.e. into the reopened, reconstructed BPlusTree handle)
+ *        must still be findable by an index lookup in the same process.
+ */
+TEST_F(DmlDdlExecutorTest, ExecutorEngine_IndexFindsRowInsertedAfterRestart) {
+    engine_->execute("INSERT INTO users VALUES (1, 'Alice', 30);");
+    engine_->execute("INSERT INTO users VALUES (2, 'Bob', 25);");
+
+    EXPECT_TRUE(engine_->execute("CREATE INDEX idx_id ON users (id);").empty());
+
+    engine_.reset();
+    ctx_.reset();
+    catalog_.reset();
+    bpm_.reset();
+
+    bpm_     = std::make_unique<BufferPoolManager>(kPoolSize, disk_manager_.get());
+    catalog_ = std::make_unique<Catalog>(bpm_.get());
+    ctx_     = std::make_unique<ExecutorContext>(ExecutorContext{catalog_.get(), bpm_.get()});
+    engine_  = std::make_unique<ExecutorEngine>(catalog_.get(), bpm_.get());
+
+    // Insert a brand-new row AFTER the restart, into the reloaded tree.
+    engine_->execute("INSERT INTO users VALUES (3, 'Carl', 40);");
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM users WHERE id = 3;");
+    ASSERT_EQ(rows.size(), 1u);
+    TableInfo* table = catalog_->get_table("users");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 3);
+    EXPECT_EQ(rows[0].get_value(&table->schema, 1).get_varchar(), "Carl");
+}
+
+/**
+ * @brief CREATE INDEX -> DROP INDEX round trip through real SQL strings:
+ *        after the DROP INDEX, the index is gone from the Catalog, but the
+ *        underlying table and its rows are completely unaffected - a SELECT
+ *        against the table returns the identical result before and after.
+ */
+TEST_F(DmlDdlExecutorTest, ExecutorEngine_CreateThenDropIndexLeavesTableIntact) {
+    engine_->execute("INSERT INTO users VALUES (1, 'Alice', 30);");
+    engine_->execute("INSERT INTO users VALUES (2, 'Bob', 25);");
+
+    EXPECT_TRUE(engine_->execute("CREATE INDEX idx_id ON users (id);").empty());
+    ASSERT_NE(catalog_->get_index("idx_id"), nullptr);
+
+    std::vector<Tuple> before = engine_->execute("SELECT * FROM users WHERE id = 2;");
+    ASSERT_EQ(before.size(), 1u);
+
+    EXPECT_TRUE(engine_->execute("DROP INDEX idx_id;").empty());
+    EXPECT_EQ(catalog_->get_index("idx_id"), nullptr);
+
+    // The table and its rows must be entirely unaffected by dropping the
+    // index built on top of them.
+    std::vector<Tuple> after = engine_->execute("SELECT * FROM users WHERE id = 2;");
+    ASSERT_EQ(after.size(), 1u);
+    TableInfo* table = catalog_->get_table("users");
+    EXPECT_EQ(after[0].get_value(&table->schema, 0).get_integer(), 2);
+    EXPECT_EQ(after[0].get_value(&table->schema, 1).get_varchar(), "Bob");
+    EXPECT_EQ(after[0].get_value(&table->schema, 2).get_integer(), 25);
+
+    std::vector<Tuple> all_rows = engine_->execute("SELECT * FROM users;");
+    EXPECT_EQ(all_rows.size(), 2u);
+}
+
+/**
+ * @brief DROP INDEX on a nonexistent index name does not throw, matching
+ *        Catalog::drop_index's documented silent-no-op contract, when run
+ *        through the full ExecutorEngine pipeline (Parser -> Planner ->
+ *        Optimizer -> Executor).
+ */
+TEST_F(DmlDdlExecutorTest, ExecutorEngine_DropNonexistentIndexIsNoOp) {
+    EXPECT_NO_THROW(EXPECT_TRUE(engine_->execute("DROP INDEX no_such_idx;").empty()));
 }

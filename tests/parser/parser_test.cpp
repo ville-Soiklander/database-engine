@@ -507,6 +507,44 @@ TEST(ParserDropTableError, MissingTableKeywordThrows) {
 }
 
 // ===========================================================================
+// DROP INDEX statements
+// ===========================================================================
+
+TEST(ParserDropIndex, BasicDrop) {
+    auto stmt = parse_sql("DROP INDEX idx_id;");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::DropIndex);
+    auto& drop = static_cast<DropIndexStatement&>(*stmt);
+    EXPECT_EQ(drop.index_name, "idx_id");
+}
+
+TEST(ParserDropIndex, TrailingGarbageAfterValidStatementIgnored) {
+    // Mirrors ParserErrorEdge.TrailingGarbageAfterValidStatementIgnored for
+    // DROP TABLE: DROP INDEX carries a real argument (the index name), so it
+    // follows the general grammar's tolerance for unrelated trailing noise
+    // after the first statement's terminating SEMICOLON, rather than the
+    // stricter "nothing may follow" rule used by the no-argument
+    // transaction-control statements (BEGIN/COMMIT/ROLLBACK).
+    auto stmt = parse_sql("DROP INDEX idx_id; this is not valid sql at all !!!");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::DropIndex);
+    auto& drop = static_cast<DropIndexStatement&>(*stmt);
+    EXPECT_EQ(drop.index_name, "idx_id");
+}
+
+TEST(ParserDropIndexError, MissingIndexKeywordThrows) {
+    expect_parse_error("DROP idx_id;");
+}
+
+TEST(ParserDropIndexError, MissingIndexNameThrows) {
+    expect_parse_error("DROP INDEX;");
+}
+
+TEST(ParserDropError, NeitherTableNorIndexThrows) {
+    expect_parse_error("DROP nonsense;");
+}
+
+// ===========================================================================
 // CREATE INDEX statements
 // ===========================================================================
 

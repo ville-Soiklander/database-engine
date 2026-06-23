@@ -41,6 +41,7 @@
  * | CreateTableStatement   | CreateTable | CREATE TABLE ... (...)            |
  * | DropTableStatement     | DropTable   | DROP TABLE ...                    |
  * | CreateIndexStatement   | CreateIndex | CREATE INDEX ... ON ... (...)     |
+ * | DropIndexStatement     | DropIndex   | DROP INDEX ...                    |
  * | BeginStatement         | Begin       | BEGIN                             |
  * | CommitStatement        | Commit      | COMMIT                            |
  * | RollbackStatement      | Rollback    | ROLLBACK                          |
@@ -330,6 +331,7 @@ enum class StmtKind {
     CreateTable, ///< CreateTableStatement — CREATE TABLE ...
     DropTable,   ///< DropTableStatement   — DROP TABLE ...
     CreateIndex, ///< CreateIndexStatement — CREATE INDEX ...
+    DropIndex,   ///< DropIndexStatement   — DROP INDEX ...
     Begin,       ///< BeginStatement       — BEGIN
     Commit,      ///< CommitStatement      — COMMIT
     Rollback     ///< RollbackStatement    — ROLLBACK
@@ -736,6 +738,29 @@ struct CreateIndexStatement : Stmt {
      * @return StmtKind::CreateIndex.
      */
     StmtKind kind() const override { return StmtKind::CreateIndex; }
+};
+
+/**
+ * @brief AST node for a DROP INDEX statement.
+ *
+ * Represents: DROP INDEX index_name
+ *
+ * The executor removes the index's metadata from the Catalog and destroys
+ * its in-memory BPlusTree by calling Catalog::drop_index(). Unlike DROP
+ * TABLE, this never references a table name directly - an index name alone
+ * is enough to look it up (the Catalog enforces unique index names across
+ * the whole database, not just per table).
+ */
+struct DropIndexStatement : Stmt {
+    /** @brief Name of the index to drop. */
+    std::string index_name;
+
+    /**
+     * @brief Returns StmtKind::DropIndex.
+     *
+     * @return StmtKind::DropIndex.
+     */
+    StmtKind kind() const override { return StmtKind::DropIndex; }
 };
 
 // ===========================================================================

@@ -566,3 +566,145 @@ TEST_F(BPlusTreeTest, LargeScale_Insert100_Remove50_AllConsistent) {
     }
     EXPECT_EQ(count, 50) << "iterator must yield exactly 50 entries";
 }
+
+// ===========================================================================
+// get_root_page_id() / existing_root_page_id reopening
+// ===========================================================================
+
+/// A freshly constructed, never-inserted-into tree must report
+/// get_root_page_id() == INVALID_PAGE_ID.
+TEST_F(BPlusTreeTest, GetRootPageId_FreshTree_IsInvalid) {
+    auto tree = make_tree();
+    EXPECT_EQ(tree->get_root_page_id(), INVALID_PAGE_ID);
+}
+
+/// After at least one successful insert, get_root_page_id() must report a
+/// valid (non-INVALID_PAGE_ID) page_id — the root leaf allocated lazily by
+/// start_new_tree().
+TEST_F(BPlusTreeTest, GetRootPageId_AfterInsert_IsValid) {
+    auto tree = make_tree();
+    ASSERT_TRUE(tree->insert(1, rid_for(1)));
+    EXPECT_NE(tree->get_root_page_id(), INVALID_PAGE_ID);
+}
+
+/// Constructing a tree WITHOUT the trailing existing_root_page_id argument
+/// must preserve the original "start empty, allocate lazily" behavior —
+/// confirms the new defaulted parameter introduces no behavior change for
+/// every pre-existing call site (all of which omit the argument).
+TEST_F(BPlusTreeTest, GetRootPageId_DefaultConstruction_StartsEmptyThenAllocatesLazily) {
+    auto tree = make_tree();
+    // Before any insert: still empty, exactly like the pre-existing behavior.
+    EXPECT_EQ(tree->get_root_page_id(), INVALID_PAGE_ID);
+
+    ASSERT_TRUE(tree->insert(5, rid_for(5)));
+    // After the first insert: a root leaf page must now exist.
+    EXPECT_NE(tree->get_root_page_id(), INVALID_PAGE_ID);
+
+    std::vector<RID> res;
+    EXPECT_TRUE(tree->get_value(5, &res));
+    ASSERT_EQ(res.size(), 1u);
+    EXPECT_EQ(res[0], rid_for(5));
+}
+
+/**
+ * @brief Core reopening scenario: a second, independent BPlusTree handle
+ *        constructed with existing_root_page_id == tree_a's root must see
+ *        every key inserted via tree_a, and must remain fully writable.
+ *
+ * WHY this simulates a restart: tree_a and tree_b are two distinct C++
+ * objects, but they share the same BufferPoolManager/DiskManager — i.e. the
+ * same underlying on-disk pages. This is exactly the situation after a
+ * process restart, where the original BPlusTree object is gone (destructed)
+ * but its pages are still durable on disk; Catalog::load_catalog() would
+ * recreate the BPlusTree handle by passing the previously-persisted root
+ * page_id as existing_root_page_id.
+ */
+TEST_F(BPlusTreeTest, Reopen_SecondHandle_SeesEntriesFromFirstHandle) {
+    auto tree_a = make_tree(/*leaf_max=*/4, /*internal_max=*/4);
+    for (int64_t k = 0; k < 3; ++k) {
+        ASSERT_TRUE(tree_a->insert(k, rid_for(k)));
+    }
+
+    const page_id_t root_id = tree_a->get_root_page_id();
+    ASSERT_NE(root_id, INVALID_PAGE_ID);
+
+    // tree_b is an independent handle over the SAME buffer pool, reopened at
+    // tree_a's root page_id — it must see tree_a's data without any of
+    // tree_a's inserts having gone through it.
+    Tree tree_b("test_index_reopened", bpm_.get(), std::less<int64_t>{},
+                /*leaf_max_size=*/4, /*internal_max_size=*/4, root_id);
+
+    EXPECT_EQ(tree_b.get_root_page_id(), root_id);
+
+    for (int64_t k = 0; k < 3; ++k) {
+        std::vector<RID> res;
+        EXPECT_TRUE(tree_b.get_value(k, &res)) << "k=" << k;
+        ASSERT_EQ(res.size(), 1u) << "k=" << k;
+        EXPECT_EQ(res[0], rid_for(k)) << "k=" << k;
+    }
+}
+
+/// The reopened handle (tree_b) must remain fully functional, not just
+/// read-only: a brand-new key inserted via tree_b must be findable via
+/// tree_b afterward.
+TEST_F(BPlusTreeTest, Reopen_SecondHandle_RemainsWritable) {
+    auto tree_a = make_tree(/*leaf_max=*/4, /*internal_max=*/4);
+    for (int64_t k = 0; k < 3; ++k) {
+        ASSERT_TRUE(tree_a->insert(k, rid_for(k)));
+    }
+    const page_id_t root_id = tree_a->get_root_page_id();
+
+    Tree tree_b("test_index_reopened", bpm_.get(), std::less<int64_t>{},
+                /*leaf_max_size=*/4, /*internal_max_size=*/4, root_id);
+
+    // Insert a brand-new key through the reopened handle.
+    ASSERT_TRUE(tree_b.insert(100, rid_for(100)));
+
+    std::vector<RID> res;
+    EXPECT_TRUE(tree_b.get_value(100, &res));
+    ASSERT_EQ(res.size(), 1u);
+    EXPECT_EQ(res[0], rid_for(100));
+
+    // The pre-existing keys inserted via tree_a must still be findable too.
+    for (int64_t k = 0; k < 3; ++k) {
+        res.clear();
+        EXPECT_TRUE(tree_b.get_value(k, &res)) << "k=" << k;
+    }
+}
+
+/**
+ * @brief Deep-tree variant: reopening must also work when the root is an
+ *        INTERNAL page (i.e. at least one split has already promoted a
+ *        separator key up past the original leaf root).
+ *
+ * leaf_max=4/internal_max=4 with 20 sequential inserts forces multiple leaf
+ * splits (see MultiLeaf_SequentialInsert_GetValue above, which uses the same
+ * sizing), guaranteeing the root is internal by the time we record its
+ * page_id for reopening.
+ */
+TEST_F(BPlusTreeTest, Reopen_SecondHandle_WorksWithInternalRoot) {
+    auto tree_a = make_tree(/*leaf_max=*/4, /*internal_max=*/4);
+    for (int64_t k = 0; k < 20; ++k) {
+        ASSERT_TRUE(tree_a->insert(k, rid_for(k)));
+    }
+    const page_id_t root_id = tree_a->get_root_page_id();
+    ASSERT_NE(root_id, INVALID_PAGE_ID);
+
+    Tree tree_b("test_index_reopened", bpm_.get(), std::less<int64_t>{},
+                /*leaf_max_size=*/4, /*internal_max_size=*/4, root_id);
+
+    // Spread checks across keys that necessarily live on different leaves
+    // after multiple splits (0, 5, 10, 15, 19 cover the low/mid/high range).
+    for (int64_t k : {0, 5, 10, 15, 19}) {
+        std::vector<RID> res;
+        EXPECT_TRUE(tree_b.get_value(k, &res)) << "k=" << k;
+        ASSERT_EQ(res.size(), 1u) << "k=" << k;
+        EXPECT_EQ(res[0], rid_for(k)) << "k=" << k;
+    }
+
+    // Every one of the 20 originally-inserted keys must be reachable.
+    for (int64_t k = 0; k < 20; ++k) {
+        std::vector<RID> res;
+        EXPECT_TRUE(tree_b.get_value(k, &res)) << "k=" << k;
+    }
+}

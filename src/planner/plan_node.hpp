@@ -99,7 +99,8 @@ enum class PlanNodeType {
     Delete,      ///< DeletePlanNode      — DELETE FROM ... (leaf, no children).
     CreateTable, ///< CreateTablePlanNode — CREATE TABLE ... (leaf, no children).
     CreateIndex, ///< CreateIndexPlanNode — CREATE INDEX ... (leaf, no children).
-    DropTable    ///< DropTablePlanNode   — DROP TABLE ... (leaf, no children).
+    DropTable,   ///< DropTablePlanNode   — DROP TABLE ... (leaf, no children).
+    DropIndex    ///< DropIndexPlanNode   — DROP INDEX ... (leaf, no children).
 };
 
 // ===========================================================================
@@ -580,6 +581,32 @@ struct DropTablePlanNode : PlanNode {
      * @return PlanNodeType::DropTable.
      */
     PlanNodeType type() const override { return PlanNodeType::DropTable; }
+};
+
+/**
+ * @brief DROP INDEX index_name.
+ *
+ * Leaf node — no children. output_schema is always `Schema({})` since a
+ * DROP INDEX does not produce a row set for the caller.
+ */
+struct DropIndexPlanNode : PlanNode {
+    /** @brief Name of the index to drop. */
+    std::string index_name;
+
+    /**
+     * @brief Constructs a DropIndexPlanNode.
+     *
+     * @param index_name Name of the index to drop.
+     */
+    explicit DropIndexPlanNode(std::string index_name)
+        : PlanNode(Schema({})), index_name(std::move(index_name)) {}
+
+    /**
+     * @brief Returns PlanNodeType::DropIndex.
+     *
+     * @return PlanNodeType::DropIndex.
+     */
+    PlanNodeType type() const override { return PlanNodeType::DropIndex; }
 };
 
 }  // namespace minidb

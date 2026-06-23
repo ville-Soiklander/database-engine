@@ -145,9 +145,20 @@ public:
      *        pairs an internal page may hold before it is split. Passed
      *        to `BPlusTreeInternalPage::init` whenever a new internal page
      *        is created.
+     * @param existing_root_page_id Reopens an already-populated tree whose
+     *        root page (leaf or internal) is already at this `page_id` -
+     *        used by `Catalog::load_catalog()` to restore a persisted
+     *        index after a restart, since every B+Tree page allocated by
+     *        a prior process is already durable on disk (ordinary pages
+     *        in the same file/buffer pool as everything else) and only
+     *        the in-memory `BPlusTree` handle itself needs to be
+     *        recreated. Defaults to `INVALID_PAGE_ID`, which preserves the
+     *        original "start empty, allocate the first leaf lazily on the
+     *        first `insert`" behavior for every existing caller.
      */
     BPlusTree(const std::string& name, BufferPoolManager* bpm, KeyComparator cmp,
-              int leaf_max_size, int internal_max_size);
+              int leaf_max_size, int internal_max_size,
+              page_id_t existing_root_page_id = INVALID_PAGE_ID);
 
     /**
      * @brief Inserts a (key, value) pair into the index.
@@ -205,6 +216,20 @@ public:
      *         found.
      */
     bool get_value(const KeyType& key, std::vector<ValueType>* result);
+
+    /**
+     * @brief Returns this tree's current root page_id.
+     *
+     * Used by `Catalog::persist_catalog()` to serialize an index's current
+     * root page so a later process can pass it back to the
+     * `existing_root_page_id` constructor parameter and resume using the
+     * same on-disk tree without rebuilding it.
+     *
+     * @return `root_page_id_` - `INVALID_PAGE_ID` if the tree is empty
+     *         (no `insert` has ever succeeded), otherwise the page_id of
+     *         the current root (leaf or internal) page.
+     */
+    page_id_t get_root_page_id() const;
 
     /**
      * @brief Forward iterator over (key, value) pairs in ascending key

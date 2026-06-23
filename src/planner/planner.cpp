@@ -147,6 +147,8 @@ std::unique_ptr<PlanNode> Planner::plan(const Stmt& stmt) {
             return plan_drop_table(static_cast<const DropTableStatement&>(stmt));
         case StmtKind::CreateIndex:
             return plan_create_index(static_cast<const CreateIndexStatement&>(stmt));
+        case StmtKind::DropIndex:
+            return plan_drop_index(static_cast<const DropIndexStatement&>(stmt));
         case StmtKind::Begin:
         case StmtKind::Commit:
         case StmtKind::Rollback:
@@ -344,6 +346,18 @@ std::unique_ptr<PlanNode> Planner::plan_drop_table(const DropTableStatement& stm
     resolve_table(stmt.table);
 
     return std::make_unique<DropTablePlanNode>(stmt.table);
+}
+
+// ===========================================================================
+// DROP INDEX
+// ===========================================================================
+
+std::unique_ptr<PlanNode> Planner::plan_drop_index(const DropIndexStatement& stmt) {
+    // Unlike plan_drop_table(), no Catalog lookup is performed here —
+    // Catalog::drop_index() is already a documented silent no-op for a
+    // missing index name, so there is no failure mode to surface as a
+    // PlanError at this stage.
+    return std::make_unique<DropIndexPlanNode>(stmt.index_name);
 }
 
 }  // namespace minidb
