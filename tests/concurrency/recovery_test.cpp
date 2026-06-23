@@ -1164,3 +1164,248 @@ TEST_F(RecoveryTest, FreshTableFirstCommittedInsertSurvivesUnflushedRowData) {
     TableInfo* table = post_catalog_->get_table("widgets");
     EXPECT_EQ(rows[0].get_value(&table->schema, 1).get_integer(), 42);
 }
+
+// ===========================================================================
+// 19. A committed INSERT's index entry, with the INDEX's own pages never
+//     flushed, is reconstructed by redo - the headline index-redo scenario
+// ===========================================================================
+
+/**
+ * @brief Creates a table, creates an index on an INTEGER column, then
+ *        commits an INSERT that the index-maintenance code indexes - with
+ *        the crash happening before the INDEX's own B+Tree pages (not just
+ *        the table's heap page) are ever flushed. Confirms
+ *        redo_write_record()'s new index-maintenance code reconstructs the
+ *        index entry, not just the table row (already covered by test 13).
+ */
+TEST_F(RecoveryTest, CommittedInsertIndexEntryNeverFlushedIsReconstructedByRedo) {
+    build_pre_crash_stack(/*pool_size=*/50);
+
+    // Index creation itself touches catalog/index pages - flush those first
+    // so this test isolates the INSERT's own (row + index) effect.
+    ASSERT_NE(pre_catalog_->create_index("idx_accounts_id", "accounts", "id"), nullptr);
+    pre_bpm_->flush_all_pages();
+
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (40, 4000);");
+    // Flush only the WAL - the table's row page AND the index's B+Tree pages
+    // (the root leaf gaining its first entry) stay purely in-memory, dirty,
+    // at the simulated crash point.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    IndexInfo* index = post_catalog_->get_index("idx_accounts_id");
+    ASSERT_NE(index, nullptr);
+    std::vector<RID> result;
+    EXPECT_TRUE(index->index->get_value(40, &result))
+        << "redo_write_record() must replay the committed INSERT's effect onto the index too";
+    ASSERT_EQ(result.size(), 1u);
+
+    std::vector<Tuple> rows = post_engine_->execute("SELECT * FROM accounts WHERE id = 40;");
+    ASSERT_EQ(rows.size(), 1u);
+}
+
+// ===========================================================================
+// 20. A committed UPDATE that changed the indexed column's value, with the
+//     index's pages never flushed, finds the row under the NEW key only
+// ===========================================================================
+
+/**
+ * @brief Insert+commit a row (indexed), then in a separate committed
+ *        transaction UPDATE the indexed column to a new value, crashing
+ *        before any of this is flushed. Confirms the index finds the row
+ *        under the NEW key and not the OLD key - proving the remove-old/
+ *        insert-new logic works purely from the LogRecord's old_tuple/
+ *        new_tuple, without any page read.
+ */
+TEST_F(RecoveryTest, CommittedUpdateChangingIndexedColumnIndexReflectsNewKeyOnly) {
+    build_pre_crash_stack(/*pool_size=*/50);
+
+    ASSERT_NE(pre_catalog_->create_index("idx_accounts_id", "accounts", "id"), nullptr);
+    pre_bpm_->flush_all_pages();
+
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (41, 4100);");
+    pre_engine_->execute("COMMIT;");
+    pre_bpm_->flush_all_pages();
+
+    // A separate committed transaction that changes the INDEXED column
+    // itself (id), not just balance - this is what forces the index's
+    // remove-old/insert-new path, rather than leaving the key untouched.
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("UPDATE accounts SET id = 42 WHERE id = 41;");
+    pre_engine_->execute("COMMIT;");
+    // Flush only the WAL - neither the table's page nor the index's pages
+    // reflect this UPDATE before the simulated crash.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    IndexInfo* index = post_catalog_->get_index("idx_accounts_id");
+    ASSERT_NE(index, nullptr);
+
+    std::vector<RID> new_key_result;
+    EXPECT_TRUE(index->index->get_value(42, &new_key_result))
+        << "the index must find the row under the NEW key after redo";
+    ASSERT_EQ(new_key_result.size(), 1u);
+
+    std::vector<RID> old_key_result;
+    EXPECT_FALSE(index->index->get_value(41, &old_key_result))
+        << "the index must NOT still find the row under the OLD key after redo";
+}
+
+// ===========================================================================
+// 21. A committed DELETE's index entry removal, with the index's pages
+//     never flushed, is reflected after recovery
+// ===========================================================================
+
+/**
+ * @brief Insert+commit a row (indexed), delete+commit it in a separate
+ *        transaction, crashing before any of this is flushed. Confirms the
+ *        index does NOT find the row after recovery - the key was
+ *        correctly removed by redo_write_record()'s Delete case.
+ */
+TEST_F(RecoveryTest, CommittedDeleteIndexEntryRemovalNeverFlushedIsReflectedAfterRecovery) {
+    build_pre_crash_stack(/*pool_size=*/50);
+
+    ASSERT_NE(pre_catalog_->create_index("idx_accounts_id", "accounts", "id"), nullptr);
+    pre_bpm_->flush_all_pages();
+
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (43, 4300);");
+    pre_engine_->execute("COMMIT;");
+    pre_bpm_->flush_all_pages();
+
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("DELETE FROM accounts WHERE id = 43;");
+    pre_engine_->execute("COMMIT;");
+    // Flush only the WAL - the index's pages still show id=43 present at
+    // the simulated crash point.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    IndexInfo* index = post_catalog_->get_index("idx_accounts_id");
+    ASSERT_NE(index, nullptr);
+    std::vector<RID> result;
+    EXPECT_FALSE(index->index->get_value(43, &result))
+        << "redo_write_record() must replay the committed DELETE's removal from the index too";
+
+    std::vector<Tuple> rows = post_engine_->execute("SELECT * FROM accounts WHERE id = 43;");
+    EXPECT_TRUE(rows.empty());
+}
+
+// ===========================================================================
+// 22. A winner and a loser INSERT, both indexed, on the same never-flushed
+//     index/page: the winner's key survives, the loser's does not
+// ===========================================================================
+
+/**
+ * @brief Index-level analogue of test 17: a committed INSERT (row A,
+ *        indexed) and an uncommitted/loser INSERT (row B, indexed) on the
+ *        SAME table, both unflushed before the simulated crash. Confirms
+ *        redo_pass() (which redoes both, winners and losers alike) followed
+ *        by undo_pass() (which removes the loser's effect again) leaves the
+ *        INDEX - not just the table - correctly consistent: row A's key is
+ *        findable, row B's key is not.
+ */
+TEST_F(RecoveryTest, MixedWinnerAndLoserInsertBothIndexedNetCorrectlyOnIndex) {
+    build_pre_crash_stack(/*pool_size=*/50);
+
+    ASSERT_NE(pre_catalog_->create_index("idx_accounts_id", "accounts", "id"), nullptr);
+    pre_bpm_->flush_all_pages();
+
+    // Row A: a committed INSERT (the winner).
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (44, 4400);");
+    pre_engine_->execute("COMMIT;");
+
+    // Row B: an uncommitted INSERT (the loser), via a second engine sharing
+    // the same pre-crash stack (matching test 17's established pattern).
+    ExecutorEngine second_engine(pre_catalog_, pre_bpm_, pre_txn_manager_);
+    second_engine.execute("BEGIN;");
+    second_engine.execute("INSERT INTO accounts (id, balance) VALUES (45, 4500);");
+    // Deliberately never committed/rolled back.
+
+    // Flush only the WAL - both rows' table page AND the index's pages stay
+    // purely in-memory, dirty, at the simulated crash point.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    IndexInfo* index = post_catalog_->get_index("idx_accounts_id");
+    ASSERT_NE(index, nullptr);
+
+    std::vector<RID> winner_result;
+    EXPECT_TRUE(index->index->get_value(44, &winner_result))
+        << "the committed row's index entry must be reconstructed by redo_pass()";
+    ASSERT_EQ(winner_result.size(), 1u);
+
+    std::vector<RID> loser_result;
+    EXPECT_FALSE(index->index->get_value(45, &loser_result))
+        << "the uncommitted row's index entry must be redone then immediately undone again";
+
+    TableInfo* table = post_catalog_->get_table("accounts");
+    std::vector<Tuple> winner_row = post_engine_->execute("SELECT * FROM accounts WHERE id = 44;");
+    ASSERT_EQ(winner_row.size(), 1u);
+    EXPECT_EQ(winner_row[0].get_value(&table->schema, 1).get_integer(), 4400);
+
+    std::vector<Tuple> loser_row = post_engine_->execute("SELECT * FROM accounts WHERE id = 45;");
+    EXPECT_TRUE(loser_row.empty());
+}
+
+// ===========================================================================
+// 23. A leaf split forced during original execution, entirely unflushed,
+//     is correctly reconstructed by replaying every insert in order
+// ===========================================================================
+
+/**
+ * @brief Creates an index with a small leaf_max_size/internal_max_size (3),
+ *        then inserts+commits enough rows in sequence to force at least one
+ *        leaf split - with the crash happening before ANY of the index's
+ *        pages (including the pre-split state) are ever flushed. Confirms
+ *        EVERY inserted key is still findable via the index after recovery -
+ *        directly exercising the "replay in order reconstructs the same
+ *        split" correctness argument documented in recovery_manager.hpp's
+ *        "How index redo works without any B+Tree-level WAL logging"
+ *        section, not just simple no-split inserts (already covered by
+ *        test 19).
+ */
+TEST_F(RecoveryTest, ForcedLeafSplitEntirelyUnflushedIsReconstructedByRedo) {
+    build_pre_crash_stack(/*pool_size=*/50);
+
+    ASSERT_NE(pre_catalog_->create_index("idx_accounts_id", "accounts", "id",
+                                          /*leaf_max_size=*/3, /*internal_max_size=*/3),
+              nullptr);
+    pre_bpm_->flush_all_pages();
+
+    // leaf_max_size=3 mathematically guarantees at least one split well
+    // before 10 sequential keys are inserted (mirrors catalog_test.cpp's
+    // own "idx_deep" forced-split test convention).
+    for (int i = 50; i < 60; ++i) {
+        pre_engine_->execute("BEGIN;");
+        pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (" + std::to_string(i) + ", 1);");
+        pre_engine_->execute("COMMIT;");
+    }
+    // Flush only the WAL - every row's table page AND every index page the
+    // splits touched (old root, new root, both halves of any split leaf)
+    // stay purely in-memory, dirty, at the simulated crash point.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    IndexInfo* index = post_catalog_->get_index("idx_accounts_id");
+    ASSERT_NE(index, nullptr);
+    for (int i = 50; i < 60; ++i) {
+        std::vector<RID> result;
+        EXPECT_TRUE(index->index->get_value(i, &result)) << "key " << i << " not found after recovery";
+    }
+
+    std::vector<Tuple> rows = post_engine_->execute("SELECT * FROM accounts WHERE id >= 50;");
+    EXPECT_EQ(rows.size(), 10u);
+}

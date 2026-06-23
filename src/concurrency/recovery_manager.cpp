@@ -142,6 +142,12 @@ void RecoveryManager::redo_pass() {
     }
 }
 
+// See recovery_manager.hpp's Doxygen comment on redo_write_record() for the
+// exact per-case contract (Insert/Update/Delete dispatch, index-eligibility
+// gate, and field names) this implementation follows, and the class-level
+// "How index redo works without any B+Tree-level WAL logging" section for
+// why replaying these index operations via the ordinary BPlusTree::insert()/
+// remove() API, in original chronological order, is correct.
 void RecoveryManager::redo_write_record(const LogRecord& record) {
     TableInfo* info = catalog_->get_table(record.table_name);
     if (info == nullptr) {
@@ -152,29 +158,119 @@ void RecoveryManager::redo_write_record(const LogRecord& record) {
         // target table.
         return;
     }
+    const Schema& schema = info->schema;
+    std::vector<IndexInfo*> indexes = catalog_->get_table_indexes(record.table_name);
     TableHeap table_heap(bpm_, info->first_page_id);
 
     switch (record.type) {
-        case LogRecordType::Insert:
+        case LogRecordType::Insert: {
             // redo_insert_tuple() lands the row back at its exact original
             // RID (idempotently - a no-op if that slot already holds this
             // row, e.g. because it reached disk before the crash via an
             // unrelated buffer-pool eviction), unlike insert_tuple()'s
             // scan-for-free-space-and-assign-a-new-RID behavior.
             table_heap.redo_insert_tuple(record.new_tuple, record.rid);
+
+            // Recompute each eligible index's key directly from
+            // record.new_tuple - the same value this Insert originally
+            // indexed - and replay the insert. No page read is needed (unlike
+            // undo_write_record()'s Insert case, which must read the row back
+            // to find its current value): the value an Insert indexes is, by
+            // definition, exactly what new_tuple already carries.
+            for (IndexInfo* idx : indexes) {
+                uint32_t col_idx = 0;
+                bool found = false;
+                for (uint32_t c = 0; c < schema.get_column_count(); ++c) {
+                    if (schema.get_column(c).name == idx->column_name) {
+                        col_idx = c;
+                        found = true;
+                        break;
+                    }
+                }
+                // Same INTEGER/BIGINT eligibility gate as undo_write_record()
+                // - Phase 1's B+Tree only supports those key types, and an
+                // index on an ineligible column never received an entry for
+                // this row in the first place (the original write's own
+                // index-maintenance loop would have skipped it the same way).
+                if (found && (schema.get_column(col_idx).type == TypeId::INTEGER ||
+                              schema.get_column(col_idx).type == TypeId::BIGINT)) {
+                    int64_t key = value_to_index_key(record.new_tuple.get_value(&schema, col_idx));
+                    // insert() rejects an already-present key as a safe,
+                    // side-effect-free no-op (e.g. this exact insert already
+                    // reached disk before the crash) - the return value is
+                    // therefore not checked.
+                    idx->index->insert(key, record.rid);
+                }
+            }
             break;
-        case LogRecordType::Update:
+        }
+        case LogRecordType::Update: {
+            // Compute both keys BEFORE applying the row update - old_tuple
+            // and new_tuple are both already captured on this record, so
+            // (unlike undo_write_record()'s Update case) no TableHeap::
+            // get_tuple() call is needed to learn either value.
+            for (IndexInfo* idx : indexes) {
+                uint32_t col_idx = 0;
+                bool found = false;
+                for (uint32_t c = 0; c < schema.get_column_count(); ++c) {
+                    if (schema.get_column(c).name == idx->column_name) {
+                        col_idx = c;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found && (schema.get_column(col_idx).type == TypeId::INTEGER ||
+                              schema.get_column(col_idx).type == TypeId::BIGINT)) {
+                    int64_t old_key = value_to_index_key(record.old_tuple.get_value(&schema, col_idx));
+                    int64_t new_key = value_to_index_key(record.new_tuple.get_value(&schema, col_idx));
+                    // Only touch the index if the indexed column's value
+                    // actually changed - an Update that left this column
+                    // alone must not remove-then-reinsert the same key
+                    // (idempotent either way, but skipping is the cheaper,
+                    // clearer match for what the original write actually did).
+                    if (old_key != new_key) {
+                        idx->index->remove(old_key);
+                        idx->index->insert(new_key, record.rid);
+                    }
+                }
+            }
+
             // The slot already exists by now - its own Insert record was
             // necessarily redone earlier in this same forward pass - so the
             // ordinary update_tuple() (keyed on RID, same as undo's) is
             // sufficient; no new TablePage capability is needed here.
             table_heap.update_tuple(record.new_tuple, record.rid);
             break;
-        case LogRecordType::Delete:
+        }
+        case LogRecordType::Delete: {
+            // The value being removed from each index is old_tuple - the
+            // row's content immediately before this Delete - already
+            // captured on this record, so again no page read is needed.
+            for (IndexInfo* idx : indexes) {
+                uint32_t col_idx = 0;
+                bool found = false;
+                for (uint32_t c = 0; c < schema.get_column_count(); ++c) {
+                    if (schema.get_column(c).name == idx->column_name) {
+                        col_idx = c;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found && (schema.get_column(col_idx).type == TypeId::INTEGER ||
+                              schema.get_column(col_idx).type == TypeId::BIGINT)) {
+                    int64_t key = value_to_index_key(record.old_tuple.get_value(&schema, col_idx));
+                    // remove() rejects an already-absent key as a safe no-op
+                    // (e.g. this exact delete already reached disk before the
+                    // crash) - the return value is therefore not checked.
+                    idx->index->remove(key);
+                }
+            }
+
             // Likewise already exists; mark_delete() is itself idempotent
             // against a slot that was already deleted before the crash.
             table_heap.mark_delete(record.rid);
             break;
+        }
         default:
             // analysis_pass() only ever appends Insert/Delete/Update
             // records into all_writes_ (Begin/Commit/Abort/Checkpoint

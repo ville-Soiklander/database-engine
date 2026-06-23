@@ -8,7 +8,7 @@ namespace minidb {
 
 /**
  * @brief ARIES-style crash recovery: analysis + redo + undo passes over the
- *        WAL, for table-row data.
+ *        WAL, for both table rows and their indexes.
  *
  * Intended to run exactly once, at startup, after LogManager/Catalog/
  * BufferPoolManager have been constructed against an existing database's
@@ -16,7 +16,7 @@ namespace minidb {
  * database that is concurrently being written to is out of scope and would
  * race with this class's own table mutations.
  *
- * ## Scope: table-row redo + undo; no index (B+Tree) redo yet
+ * ## Scope: table-row redo + undo, plus index (B+Tree) redo via logical replay
  *
  * A full ARIES recovery has three passes: analysis (figure out which
  * transactions were active at crash time), redo (replay every operation -
@@ -24,14 +24,35 @@ namespace minidb {
  * history"), and undo (roll back the transactions that never committed).
  * This class implements all three for table-row data (`Insert`/`Update`/
  * `Delete` `LogRecord`s, replayed against `TablePage`s via `Catalog`-resolved
- * `TableInfo`s). It does **not** yet redo B+Tree index structural changes
- * (page splits, internal-node updates, coalesce/redistribute on removal) -
- * an index's on-disk pages can still end up inconsistent after a real crash
- * (one that does not reach `BufferPoolManager`'s clean-shutdown
- * `flush_all_pages()`), since `BPlusTree` does not yet write any WAL records
- * of its own. This is a deliberately scoped, separate follow-up - it would
- * need WAL logging threaded through every `BPlusTree` mutation, not just a
- * new low-level read/write primitive the way table-row redo needed.
+ * `TableInfo`s).
+ *
+ * ## How index redo works without any B+Tree-level WAL logging
+ *
+ * `BPlusTree` does not write any WAL records of its own, and never needs
+ * to: every index mutation a caller ever performs (`create_index()`'s
+ * backfill, `InsertExecutor`/`UpdateExecutor`/`DeleteExecutor`'s index
+ * maintenance) is *driven by* a table-row write that is already fully
+ * captured in that row's own `LogRecord` (`new_tuple` carries the value an
+ * Insert/Update indexes; `old_tuple` carries the value a Delete/Update
+ * removes from an index). `redo_write_record()` therefore recomputes each
+ * affected index's key directly from the SAME `LogRecord` it is already
+ * redoing the table-row effect from - mirroring `undo_write_record()`'s
+ * existing index-maintenance code almost exactly, just with insert/remove
+ * swapped to match redo instead of undo.
+ *
+ * This is correct - not merely "good enough" - because `BPlusTree::insert()`/
+ * `remove()` are deterministic functions of (current persistent tree state,
+ * key/value): replaying every index mutation implied by `all_writes_`, in
+ * original chronological order, against whatever subset of pages happened
+ * to survive the crash, converges to the EXACT same final tree structure
+ * (including every split/coalesce/redistribute the original execution
+ * triggered) by the same induction that makes table-row redo correct - each
+ * operation runs against a tree state that, by the time redo reaches it, has
+ * already been brought up to exactly where it was immediately before that
+ * operation originally ran, regardless of which pages were actually flushed
+ * before the crash. `insert()` rejects an already-present key as a safe,
+ * side-effect-free no-op; `remove()` rejects an already-absent key the same
+ * way - both exactly the idempotency redo needs.
  *
  * ## Why table-row redo needed a new low-level TablePage capability
  *
@@ -182,23 +203,43 @@ private:
     void redo_pass();
 
     /**
-     * @brief Replays a single LogRecord's effect onto the real table data,
-     *        for redo_pass().
-     *
-     * - Insert: `TablePage::redo_insert_tuple(record.rid.slot_num,
-     *   record.new_tuple)` on the page `record.rid.page_id`.
-     * - Update: `TablePage::update_tuple(record.new_tuple,
-     *   record.rid.slot_num)` - the slot already exists (its Insert record
-     *   was necessarily redone earlier in this same forward pass), so no
-     *   new TablePage capability is needed here.
-     * - Delete: `TablePage::mark_delete(record.rid.slot_num)` - likewise
-     *   already exists.
+     * @brief Replays a single LogRecord's effect onto the real table data
+     *        AND every index built on the affected column, for redo_pass().
      *
      * Resolves `record.table_name` via `catalog_` to find the `TableInfo`
      * (and thus the `BufferPoolManager` page) the record's `rid` refers to,
-     * exactly as `undo_write_record()` does. Unlike `undo_write_record()`,
-     * this method does not touch any index - see this class's class-level
-     * docs on why B+Tree redo is a separate, not-yet-implemented follow-up.
+     * exactly as `undo_write_record()` does, and likewise calls
+     * `catalog_->get_table_indexes()` to find every index that might need
+     * updating. Table-row effect and index effect for each case:
+     *
+     * - Insert: `TableHeap::redo_insert_tuple(record.new_tuple, record.rid)`
+     *   for the row. For each INTEGER/BIGINT-keyed index on the indexed
+     *   column (same type-eligibility gate `undo_write_record()` uses),
+     *   computes the key from `record.new_tuple` and calls
+     *   `idx->index->insert(key, record.rid)` - a safe no-op if that key is
+     *   already present (e.g. from an earlier, already-flushed redo of this
+     *   same record).
+     * - Update: for each eligible index, computes `old_key` from
+     *   `record.old_tuple` and `new_key` from `record.new_tuple` - both
+     *   already captured in this record, so no page read is needed before
+     *   applying the update (unlike `undo_write_record()`, which must read
+     *   the row's pre-undo value because undo's LogRecord alone does not
+     *   carry it). If `old_key != new_key`, calls `idx->index->remove(old_key)`
+     *   then `idx->index->insert(new_key, record.rid)` (both idempotent no-ops
+     *   if already applied). Then applies `TableHeap::update_tuple(
+     *   record.new_tuple, record.rid)` for the row.
+     * - Delete: for each eligible index, computes the key from
+     *   `record.old_tuple` (the value being removed - again already
+     *   captured in the record, no page read needed) and calls
+     *   `idx->index->remove(key)` (idempotent no-op if already removed).
+     *   Then applies `TableHeap::mark_delete(record.rid)` for the row.
+     *
+     * See this class's "How index redo works without any B+Tree-level WAL
+     * logging" docs for why replaying these exact key-level operations,
+     * via the ordinary `BPlusTree::insert()`/`remove()` API, in original
+     * chronological order, correctly reconstructs the exact same tree
+     * structure (splits and all) regardless of which index pages had
+     * already been flushed before the crash.
      *
      * @param record One Insert/Delete/Update record from `all_writes_`.
      */
