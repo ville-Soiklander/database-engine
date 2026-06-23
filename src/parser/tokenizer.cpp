@@ -44,9 +44,14 @@ static const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
     {"DELETE",     TokenType::DELETE},
 
     // Transaction control keywords
-    {"BEGIN",      TokenType::BEGIN},
-    {"COMMIT",     TokenType::COMMIT},
-    {"ROLLBACK",   TokenType::ROLLBACK},
+    {"BEGIN",       TokenType::BEGIN},
+    {"COMMIT",      TokenType::COMMIT},
+    {"ROLLBACK",    TokenType::ROLLBACK},
+    {"TRANSACTION", TokenType::TRANSACTION},
+    {"START",       TokenType::START},
+    {"SAVEPOINT",   TokenType::SAVEPOINT},
+    {"RELEASE",     TokenType::RELEASE},
+    {"TO",          TokenType::TO},
 
     // DDL keywords
     {"CREATE",     TokenType::CREATE},

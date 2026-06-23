@@ -42,9 +42,12 @@
  * | DropTableStatement     | DropTable   | DROP TABLE ...                    |
  * | CreateIndexStatement   | CreateIndex | CREATE INDEX ... ON ... (...)     |
  * | DropIndexStatement     | DropIndex   | DROP INDEX ...                    |
- * | BeginStatement         | Begin       | BEGIN                             |
- * | CommitStatement        | Commit      | COMMIT                            |
- * | RollbackStatement      | Rollback    | ROLLBACK                          |
+ * | BeginStatement              | Begin              | BEGIN [TRANSACTION] / START TRANSACTION |
+ * | CommitStatement             | Commit             | COMMIT                            |
+ * | RollbackStatement           | Rollback           | ROLLBACK                          |
+ * | SavepointStatement          | Savepoint          | SAVEPOINT name                    |
+ * | ReleaseSavepointStatement   | ReleaseSavepoint   | RELEASE SAVEPOINT name            |
+ * | RollbackToSavepointStatement| RollbackToSavepoint| ROLLBACK TO SAVEPOINT name        |
  *
  * ## Dispatch pattern
  *
@@ -332,9 +335,12 @@ enum class StmtKind {
     DropTable,   ///< DropTableStatement   — DROP TABLE ...
     CreateIndex, ///< CreateIndexStatement — CREATE INDEX ...
     DropIndex,   ///< DropIndexStatement   — DROP INDEX ...
-    Begin,       ///< BeginStatement       — BEGIN
-    Commit,      ///< CommitStatement      — COMMIT
-    Rollback     ///< RollbackStatement    — ROLLBACK
+    Begin,               ///< BeginStatement              — BEGIN [TRANSACTION] / START TRANSACTION
+    Commit,              ///< CommitStatement             — COMMIT
+    Rollback,            ///< RollbackStatement            — ROLLBACK
+    Savepoint,           ///< SavepointStatement           — SAVEPOINT name
+    ReleaseSavepoint,    ///< ReleaseSavepointStatement    — RELEASE SAVEPOINT name
+    RollbackToSavepoint  ///< RollbackToSavepointStatement — ROLLBACK TO SAVEPOINT name
 };
 
 // ===========================================================================
@@ -770,20 +776,23 @@ struct DropIndexStatement : Stmt {
 /**
  * @brief AST node for a BEGIN statement.
  *
- * Represents: BEGIN
+ * Represents: BEGIN, BEGIN TRANSACTION, or START TRANSACTION (all three are
+ * synonyms with identical effect - the optional TRANSACTION keyword and the
+ * START/BEGIN choice carry no semantic difference, so Parser::parse_begin()
+ * folds all three spellings into this same node).
  *
  * Carries no data of its own - ExecutorEngine::run() (Module 9) recognizes
- * this StmtKind immediately after parsing and starts a new explicit
- * Transaction via TransactionManager, bypassing the Planner/Optimizer/
- * Executor pipeline entirely (a transaction-control statement does not
- * reference any table, so there is nothing to plan). See
- * executor_engine.hpp's class-level docs for the full explicit-transaction
- * lifecycle this enables.
- *
- * WHY only bare "BEGIN" is supported (no "BEGIN TRANSACTION"/"START
- * TRANSACTION" variants): keeps the Tokenizer/Parser grammar minimal for
- * this round; the extra keywords can be added later as synonyms without
- * changing this node's shape.
+ * this StmtKind immediately after parsing. If no explicit transaction is
+ * already open, it starts a new one via TransactionManager, bypassing the
+ * Planner/Optimizer/Executor pipeline entirely (a transaction-control
+ * statement does not reference any table, so there is nothing to plan). If
+ * an explicit transaction is ALREADY open, this is a *nested* BEGIN -
+ * ExecutorEngine::handle_begin() pushes an unnamed (implicit) savepoint
+ * onto that Transaction instead of erroring, so the next bare COMMIT/
+ * ROLLBACK closes just this nested level rather than the whole transaction.
+ * See executor_engine.hpp's class-level docs for the full explicit-
+ * transaction lifecycle this enables, and Transaction::push_savepoint()'s
+ * docs for the implicit-savepoint mechanics.
  */
 struct BeginStatement : Stmt {
     /**
@@ -800,8 +809,17 @@ struct BeginStatement : Stmt {
  * Represents: COMMIT
  *
  * Carries no data of its own - ExecutorEngine::run() recognizes this
- * StmtKind and commits the currently-open explicit Transaction (an error if
- * none is open), bypassing the Planner/Optimizer/Executor pipeline.
+ * StmtKind. If the currently-open explicit Transaction has an *implicit*
+ * (unnamed) savepoint on top of its savepoint stack - i.e. this COMMIT is
+ * closing a nested BEGIN rather than the outermost one - it only pops that
+ * savepoint, leaving the real Transaction open. Otherwise it commits the
+ * Transaction for real (an error if none is open), bypassing the Planner/
+ * Optimizer/Executor pipeline. See executor_engine.hpp's
+ * ExecutorEngine::handle_commit() docs for the full decision rule,
+ * including why a *named* savepoint on top does NOT trigger the nested-pop
+ * behavior (matching standard SQL: SAVEPOINT never changes what a bare
+ * COMMIT/ROLLBACK does - only ROLLBACK TO SAVEPOINT/RELEASE SAVEPOINT,
+ * which target a savepoint by explicit name, do).
  */
 struct CommitStatement : Stmt {
     /**
@@ -813,15 +831,21 @@ struct CommitStatement : Stmt {
 };
 
 /**
- * @brief AST node for a ROLLBACK statement.
+ * @brief AST node for a ROLLBACK statement (whole-transaction form).
  *
  * Represents: ROLLBACK
  *
- * Carries no data of its own - ExecutorEngine::run() recognizes this
- * StmtKind, undoes every write the currently-open explicit Transaction made
- * (an error if none is open) by replaying its write set in reverse, then
- * aborts it - see executor_engine.hpp's class-level docs for why this undo
- * logic lives there rather than in TransactionManager::abort().
+ * Carries no data of its own. Mirrors CommitStatement's nested-vs-outermost
+ * decision rule (see its docs): if the currently-open explicit Transaction
+ * has an implicit savepoint on top, this only undoes writes back to that
+ * savepoint and pops it; otherwise it undoes every write the Transaction
+ * made (an error if none is open) and aborts it - see
+ * executor_engine.hpp's class-level docs for why this undo logic lives
+ * there rather than in TransactionManager::abort().
+ *
+ * Distinct from RollbackToSavepointStatement ("ROLLBACK TO SAVEPOINT
+ * name"), which always targets a specific *named* savepoint regardless of
+ * nesting and never ends the transaction.
  */
 struct RollbackStatement : Stmt {
     /**
@@ -830,6 +854,80 @@ struct RollbackStatement : Stmt {
      * @return StmtKind::Rollback.
      */
     StmtKind kind() const override { return StmtKind::Rollback; }
+};
+
+/**
+ * @brief AST node for a SAVEPOINT statement.
+ *
+ * Represents: SAVEPOINT name
+ *
+ * ExecutorEngine::handle_savepoint() pushes a new, *named* savepoint onto
+ * the currently-open explicit Transaction's savepoint stack (an error if no
+ * explicit transaction is open). If a savepoint with this name already
+ * exists, the new one shadows it - ROLLBACK TO SAVEPOINT/RELEASE SAVEPOINT
+ * always target the MOST RECENTLY pushed savepoint with a given name,
+ * matching SQLite's behavior. Does not itself change any data.
+ */
+struct SavepointStatement : Stmt {
+    /** Name of the savepoint to create. Never empty (the parser requires an identifier). */
+    std::string name;
+
+    /**
+     * @brief Returns StmtKind::Savepoint.
+     *
+     * @return StmtKind::Savepoint.
+     */
+    StmtKind kind() const override { return StmtKind::Savepoint; }
+};
+
+/**
+ * @brief AST node for a RELEASE SAVEPOINT statement.
+ *
+ * Represents: RELEASE SAVEPOINT name
+ *
+ * ExecutorEngine::handle_release_savepoint() discards the named savepoint
+ * AND every savepoint pushed after it (matching standard SQL: releasing an
+ * outer savepoint also releases everything nested inside it), without
+ * undoing any data - the writes made since that savepoint remain part of
+ * the enclosing transaction. An error if no explicit transaction is open,
+ * or if no savepoint with this name exists.
+ */
+struct ReleaseSavepointStatement : Stmt {
+    /** Name of the savepoint to release. Never empty (the parser requires an identifier). */
+    std::string name;
+
+    /**
+     * @brief Returns StmtKind::ReleaseSavepoint.
+     *
+     * @return StmtKind::ReleaseSavepoint.
+     */
+    StmtKind kind() const override { return StmtKind::ReleaseSavepoint; }
+};
+
+/**
+ * @brief AST node for a ROLLBACK TO SAVEPOINT statement.
+ *
+ * Represents: ROLLBACK TO SAVEPOINT name
+ *
+ * ExecutorEngine::handle_rollback_to_savepoint() undoes every write made
+ * since the named savepoint was created (in reverse order, reusing the
+ * same per-record undo logic as a whole-transaction ROLLBACK) and discards
+ * every savepoint pushed after it - but, unlike RELEASE SAVEPOINT, keeps
+ * the named savepoint itself active, so it can be rolled back to again
+ * later. Does not end the transaction and does not release any locks. An
+ * error if no explicit transaction is open, or if no savepoint with this
+ * name exists.
+ */
+struct RollbackToSavepointStatement : Stmt {
+    /** Name of the savepoint to roll back to. Never empty (the parser requires an identifier). */
+    std::string name;
+
+    /**
+     * @brief Returns StmtKind::RollbackToSavepoint.
+     *
+     * @return StmtKind::RollbackToSavepoint.
+     */
+    StmtKind kind() const override { return StmtKind::RollbackToSavepoint; }
 };
 
 }  // namespace minidb

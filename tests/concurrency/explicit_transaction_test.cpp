@@ -292,16 +292,19 @@ TEST_F(ExplicitTransactionTest, RollbackUndoesInsertWithIndexPresent) {
 // ===========================================================================
 
 /**
- * @brief A second BEGIN while one is already open throws ExecutionError (per
- *        handle_begin()'s documented contract), and does not disturb the
- *        first, still-open transaction - a subsequent COMMIT on it still
- *        works and its effects are visible afterward.
+ * @brief A second BEGIN while one is already open no longer throws - it
+ *        pushes an implicit savepoint onto the already-open transaction
+ *        (see ExecutorEngine::handle_begin()'s updated contract: nested
+ *        BEGIN/COMMIT pairs now behave like a nested transaction rather
+ *        than erroring). The original transaction stays open throughout,
+ *        and a subsequent COMMIT closes the WHOLE thing (since this is the
+ *        OUTER COMMIT, not the inner one) and makes everything visible.
  */
-TEST_F(ExplicitTransactionTest, NestedBeginThrowsAndOriginalTransactionUnaffected) {
+TEST_F(ExplicitTransactionTest, NestedBeginPushesImplicitSavepointAndOriginalTransactionUnaffected) {
     engine_->execute("BEGIN;");
     engine_->execute("INSERT INTO accounts (id, balance) VALUES (6, 60);");
 
-    EXPECT_THROW(engine_->execute("BEGIN;"), ExecutionError);
+    EXPECT_NO_THROW(engine_->execute("BEGIN;"));
 
     // The original explicit transaction must still be open and usable.
     EXPECT_NO_THROW(engine_->execute("INSERT INTO accounts (id, balance) VALUES (7, 70);"));
@@ -653,4 +656,241 @@ TEST_F(ExplicitTransactionTest, SelectInsideOpenExplicitTransactionSeesOwnUncomm
     EXPECT_EQ(rows[0].get_value(&catalog_->get_table("accounts")->schema, 1).get_integer(), 25);
 
     engine_->execute("COMMIT;");
+}
+
+// ===========================================================================
+// SAVEPOINT / RELEASE SAVEPOINT / ROLLBACK TO SAVEPOINT
+// ===========================================================================
+
+/**
+ * @brief A named savepoint plus ROLLBACK TO SAVEPOINT undoes only the
+ *        writes made after the savepoint - the row inserted before it
+ *        survives the rollback and is committed.
+ */
+TEST_F(ExplicitTransactionTest, RollbackToNamedSavepointUndoesOnlyWritesAfterIt) {
+    engine_->execute("BEGIN;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (100, 1);");
+    engine_->execute("SAVEPOINT sp1;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (101, 2);");
+    EXPECT_NO_THROW(engine_->execute("ROLLBACK TO SAVEPOINT sp1;"));
+    engine_->execute("COMMIT;");
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM accounts ORDER BY id;");
+    ASSERT_EQ(rows.size(), 1u);
+    TableInfo* table = catalog_->get_table("accounts");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 100);
+}
+
+/**
+ * @brief ROLLBACK TO SAVEPOINT keeps both the transaction AND the named
+ *        savepoint itself alive - a second ROLLBACK TO SAVEPOINT targeting
+ *        the SAME name later in the same transaction must still succeed
+ *        and undo whatever was written since the first rollback-to.
+ */
+TEST_F(ExplicitTransactionTest, RollbackToSavepointCanBeRepeatedAgainstTheSameSavepoint) {
+    engine_->execute("BEGIN;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (102, 1);");
+    engine_->execute("SAVEPOINT sp1;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (103, 2);");
+    EXPECT_NO_THROW(engine_->execute("ROLLBACK TO SAVEPOINT sp1;"));
+
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (104, 3);");
+    EXPECT_NO_THROW(engine_->execute("ROLLBACK TO SAVEPOINT sp1;"));
+
+    engine_->execute("COMMIT;");
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM accounts ORDER BY id;");
+    ASSERT_EQ(rows.size(), 1u);
+    TableInfo* table = catalog_->get_table("accounts");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 102);
+}
+
+/**
+ * @brief RELEASE SAVEPOINT discards the savepoint marker WITHOUT undoing
+ *        any data - both rows made before and after the savepoint survive
+ *        the commit. A later ROLLBACK TO SAVEPOINT (in a fresh transaction)
+ *        naming the released savepoint must throw, since it no longer
+ *        exists.
+ */
+TEST_F(ExplicitTransactionTest, ReleaseSavepointDoesNotUndoData) {
+    engine_->execute("BEGIN;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (105, 1);");
+    engine_->execute("SAVEPOINT sp1;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (106, 2);");
+    EXPECT_NO_THROW(engine_->execute("RELEASE SAVEPOINT sp1;"));
+    engine_->execute("COMMIT;");
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM accounts ORDER BY id;");
+    ASSERT_EQ(rows.size(), 2u);
+    TableInfo* table = catalog_->get_table("accounts");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 105);
+    EXPECT_EQ(rows[1].get_value(&table->schema, 0).get_integer(), 106);
+
+    // sp1 no longer exists - a fresh transaction targeting it must throw.
+    engine_->execute("BEGIN;");
+    EXPECT_THROW(engine_->execute("ROLLBACK TO SAVEPOINT sp1;"), ExecutionError);
+    engine_->execute("ROLLBACK;");
+}
+
+/**
+ * @brief RELEASE SAVEPOINT on an outer savepoint also discards every
+ *        savepoint nested inside it - a later ROLLBACK TO SAVEPOINT naming
+ *        the now-discarded inner savepoint must throw. The data made under
+ *        both savepoints is still committed normally (release never undoes
+ *        data, even when cascading over nested savepoints).
+ */
+TEST_F(ExplicitTransactionTest, ReleaseSavepointCascadesToNestedSavepoints) {
+    engine_->execute("BEGIN;");
+    engine_->execute("SAVEPOINT outer_sp;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (107, 1);");
+    engine_->execute("SAVEPOINT inner_sp;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (108, 2);");
+
+    EXPECT_NO_THROW(engine_->execute("RELEASE SAVEPOINT outer_sp;"));
+    EXPECT_THROW(engine_->execute("ROLLBACK TO SAVEPOINT inner_sp;"), ExecutionError);
+
+    engine_->execute("COMMIT;");
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM accounts ORDER BY id;");
+    ASSERT_EQ(rows.size(), 2u);
+    TableInfo* table = catalog_->get_table("accounts");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 107);
+    EXPECT_EQ(rows[1].get_value(&table->schema, 0).get_integer(), 108);
+}
+
+/**
+ * @brief A nested BEGIN/COMMIT pair closes only the inner level: after the
+ *        inner BEGIN...COMMIT, the transaction is still open (a following
+ *        statement succeeds without a fresh BEGIN), and the outer COMMIT
+ *        later persists everything written at both levels.
+ */
+TEST_F(ExplicitTransactionTest, NestedBeginCommitPairClosesOnlyInnerLevel) {
+    engine_->execute("BEGIN;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (109, 1);");
+
+    EXPECT_NO_THROW(engine_->execute("BEGIN;"));
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (110, 2);");
+    EXPECT_NO_THROW(engine_->execute("COMMIT;"));
+
+    // The transaction must still be open - a normal statement, including a
+    // fresh nested BEGIN, must succeed without "no transaction in progress".
+    EXPECT_NO_THROW(engine_->execute("INSERT INTO accounts (id, balance) VALUES (111, 3);"));
+
+    // The OUTER commit closes the whole thing.
+    EXPECT_NO_THROW(engine_->execute("COMMIT;"));
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM accounts ORDER BY id;");
+    ASSERT_EQ(rows.size(), 3u);
+    TableInfo* table = catalog_->get_table("accounts");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 109);
+    EXPECT_EQ(rows[1].get_value(&table->schema, 0).get_integer(), 110);
+    EXPECT_EQ(rows[2].get_value(&table->schema, 0).get_integer(), 111);
+}
+
+/**
+ * @brief A nested BEGIN/ROLLBACK pair undoes only the inner level's
+ *        writes: row B (inserted after the inner BEGIN) is gone immediately
+ *        after the inner ROLLBACK, while the transaction stays open and row
+ *        A (inserted before the inner BEGIN) is untouched. The outer COMMIT
+ *        then persists only row A.
+ */
+TEST_F(ExplicitTransactionTest, NestedBeginRollbackPairUndoesOnlyInnerLevelWrites) {
+    engine_->execute("BEGIN;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (112, 1);");
+
+    EXPECT_NO_THROW(engine_->execute("BEGIN;"));
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (113, 2);");
+    EXPECT_NO_THROW(engine_->execute("ROLLBACK;"));
+
+    // Mid-transaction: only row A (112) must be visible now - row B (113)
+    // was undone by the inner ROLLBACK, and the transaction is still open
+    // (this SELECT runs against the SAME still-open Transaction).
+    std::vector<Tuple> mid_rows = engine_->execute("SELECT * FROM accounts ORDER BY id;");
+    ASSERT_EQ(mid_rows.size(), 1u);
+    TableInfo* table = catalog_->get_table("accounts");
+    EXPECT_EQ(mid_rows[0].get_value(&table->schema, 0).get_integer(), 112);
+
+    EXPECT_NO_THROW(engine_->execute("COMMIT;"));
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM accounts ORDER BY id;");
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 112);
+}
+
+/**
+ * @brief A named savepoint sitting on top of the savepoint stack does NOT
+ *        make a bare COMMIT behave like the nested-BEGIN-closing case - the
+ *        documented exception to the nested-BEGIN rule (see
+ *        ExecutorEngine's "Nested BEGIN and savepoints" docs: a bare
+ *        COMMIT/ROLLBACK only takes the "close just the innermost level"
+ *        branch when the MOST RECENT savepoint is implicit). Here the most
+ *        recent savepoint is the NAMED sp1, so bare COMMIT must commit the
+ *        WHOLE transaction and fully close it.
+ */
+TEST_F(ExplicitTransactionTest, BareCommitWithNamedSavepointOnTopEndsWholeTransaction) {
+    engine_->execute("BEGIN;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (114, 1);");
+    engine_->execute("SAVEPOINT sp1;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (115, 2);");
+
+    EXPECT_NO_THROW(engine_->execute("COMMIT;"));
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM accounts ORDER BY id;");
+    ASSERT_EQ(rows.size(), 2u);
+    TableInfo* table = catalog_->get_table("accounts");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 114);
+    EXPECT_EQ(rows[1].get_value(&table->schema, 0).get_integer(), 115);
+
+    // The transaction is now fully closed - a bare COMMIT/ROLLBACK with no
+    // new BEGIN must throw "no transaction in progress", same as today's
+    // pre-existing behavior for a transaction with no savepoints at all.
+    EXPECT_THROW(engine_->execute("COMMIT;"), ExecutionError);
+    EXPECT_THROW(engine_->execute("ROLLBACK;"), ExecutionError);
+}
+
+/**
+ * @brief SAVEPOINT/RELEASE SAVEPOINT/ROLLBACK TO SAVEPOINT each throw
+ *        ExecutionError when issued with no active transaction at all (no
+ *        prior BEGIN in this session).
+ */
+TEST_F(ExplicitTransactionTest, SavepointStatementsThrowWithNoActiveTransaction) {
+    EXPECT_THROW(engine_->execute("SAVEPOINT sp1;"), ExecutionError);
+    EXPECT_THROW(engine_->execute("RELEASE SAVEPOINT sp1;"), ExecutionError);
+    EXPECT_THROW(engine_->execute("ROLLBACK TO SAVEPOINT sp1;"), ExecutionError);
+}
+
+/**
+ * @brief ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT naming a savepoint that
+ *        does not exist in the currently-open transaction both throw
+ *        ExecutionError.
+ */
+TEST_F(ExplicitTransactionTest, SavepointStatementsThrowForUnknownNameInsideActiveTransaction) {
+    engine_->execute("BEGIN;");
+    engine_->execute("INSERT INTO accounts (id, balance) VALUES (116, 1);");
+
+    EXPECT_THROW(engine_->execute("ROLLBACK TO SAVEPOINT nosuch;"), ExecutionError);
+    EXPECT_THROW(engine_->execute("RELEASE SAVEPOINT nosuch;"), ExecutionError);
+
+    engine_->execute("COMMIT;");
+}
+
+/**
+ * @brief BEGIN TRANSACTION and START TRANSACTION work identically to bare
+ *        BEGIN end-to-end - one full INSERT+COMMIT cycle using each
+ *        spelling makes the row persist normally.
+ */
+TEST_F(ExplicitTransactionTest, BeginTransactionAndStartTransactionWorkLikeBareBegin) {
+    EXPECT_NO_THROW(engine_->execute("BEGIN TRANSACTION;"));
+    EXPECT_NO_THROW(engine_->execute("INSERT INTO accounts (id, balance) VALUES (117, 1);"));
+    EXPECT_NO_THROW(engine_->execute("COMMIT;"));
+
+    EXPECT_NO_THROW(engine_->execute("START TRANSACTION;"));
+    EXPECT_NO_THROW(engine_->execute("INSERT INTO accounts (id, balance) VALUES (118, 2);"));
+    EXPECT_NO_THROW(engine_->execute("COMMIT;"));
+
+    std::vector<Tuple> rows = engine_->execute("SELECT * FROM accounts ORDER BY id;");
+    ASSERT_EQ(rows.size(), 2u);
+    TableInfo* table = catalog_->get_table("accounts");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 117);
+    EXPECT_EQ(rows[1].get_value(&table->schema, 0).get_integer(), 118);
 }

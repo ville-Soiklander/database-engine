@@ -404,16 +404,21 @@ private:
     std::unique_ptr<DropIndexStatement> parse_drop_index();
 
     /**
-     * @brief Parses a BEGIN statement starting after the BEGIN keyword.
+     * @brief Parses a BEGIN/START statement starting after the BEGIN or
+     *        START keyword.
      *
-     * Represents: BEGIN
-     *
-     * No table name or other tokens may follow; only an optional trailing
-     * SEMICOLON is permitted before end-of-statement.
+     * Represents: BEGIN, BEGIN TRANSACTION, or START TRANSACTION - all
+     * three produce an identical BeginStatement node (see its docs for why
+     * these are pure synonyms). If the current token (right after BEGIN)
+     * is TRANSACTION, consumes it; if the statement started with START,
+     * TRANSACTION is mandatory (there is no bare "START" form). Only an
+     * optional trailing SEMICOLON is permitted after that, before
+     * end-of-statement.
      *
      * @return Heap-allocated BeginStatement node. Carries no data.
      *
-     * @throws ParseError if any unexpected token follows BEGIN.
+     * @throws ParseError if any unexpected token follows, or if START is
+     *         not followed by TRANSACTION.
      */
     std::unique_ptr<BeginStatement> parse_begin();
 
@@ -434,16 +439,52 @@ private:
     /**
      * @brief Parses a ROLLBACK statement starting after the ROLLBACK keyword.
      *
-     * Represents: ROLLBACK
+     * Represents: ROLLBACK, or ROLLBACK TO SAVEPOINT name.
      *
-     * No table name or other tokens may follow; only an optional trailing
-     * SEMICOLON is permitted before end-of-statement.
+     * If the token right after ROLLBACK is TO, this is the savepoint form:
+     * consumes TO, then the mandatory SAVEPOINT keyword, then an IDENTIFIER
+     * (the savepoint name), and returns a RollbackToSavepointStatement.
+     * Otherwise, no further tokens may follow except an optional trailing
+     * SEMICOLON, and a plain RollbackStatement is returned.
      *
-     * @return Heap-allocated RollbackStatement node. Carries no data.
+     * @return Heap-allocated RollbackStatement or RollbackToSavepointStatement node.
      *
-     * @throws ParseError if any unexpected token follows ROLLBACK.
+     * @throws ParseError if any unexpected token follows ROLLBACK (or
+     *         ROLLBACK TO), or if TO is not followed by SAVEPOINT + an
+     *         identifier.
      */
-    std::unique_ptr<RollbackStatement> parse_rollback();
+    std::unique_ptr<Stmt> parse_rollback();
+
+    /**
+     * @brief Parses a SAVEPOINT statement starting after the SAVEPOINT keyword.
+     *
+     * Represents: SAVEPOINT name
+     *
+     * Consumes a single IDENTIFIER (the savepoint name); only an optional
+     * trailing SEMICOLON is permitted after that.
+     *
+     * @return Heap-allocated SavepointStatement node.
+     *
+     * @throws ParseError if no IDENTIFIER follows SAVEPOINT, or if any
+     *         unexpected token follows the name.
+     */
+    std::unique_ptr<SavepointStatement> parse_savepoint();
+
+    /**
+     * @brief Parses a RELEASE statement starting after the RELEASE keyword.
+     *
+     * Represents: RELEASE SAVEPOINT name
+     *
+     * Consumes the mandatory SAVEPOINT keyword, then a single IDENTIFIER
+     * (the savepoint name); only an optional trailing SEMICOLON is
+     * permitted after that.
+     *
+     * @return Heap-allocated ReleaseSavepointStatement node.
+     *
+     * @throws ParseError if RELEASE is not followed by SAVEPOINT + an
+     *         identifier, or if any unexpected token follows the name.
+     */
+    std::unique_ptr<ReleaseSavepointStatement> parse_release_savepoint();
 
     // -----------------------------------------------------------------------
     // Clause and definition parsers

@@ -111,6 +111,63 @@ TEST(TokenizerTransactionKeywords, CaseInsensitive) {
     EXPECT_EQ(t[2].type, TokenType::ROLLBACK);
 }
 
+TEST(TokenizerTransactionKeywords, SavepointKeywords) {
+    auto t = tok("TRANSACTION START SAVEPOINT RELEASE TO");
+    ASSERT_EQ(t.size(), 5u);
+    EXPECT_EQ(t[0].type, TokenType::TRANSACTION);
+    EXPECT_EQ(t[1].type, TokenType::START);
+    EXPECT_EQ(t[2].type, TokenType::SAVEPOINT);
+    EXPECT_EQ(t[3].type, TokenType::RELEASE);
+    EXPECT_EQ(t[4].type, TokenType::TO);
+}
+
+TEST(TokenizerTransactionKeywords, SavepointKeywordsCaseInsensitive) {
+    // Mirrors TokenizerTransactionKeywords.CaseInsensitive for BEGIN/COMMIT/
+    // ROLLBACK - the same case-insensitivity applies to every new keyword.
+    auto t = tok("transaction Start savepoint Release to");
+    ASSERT_EQ(t.size(), 5u);
+    EXPECT_EQ(t[0].type, TokenType::TRANSACTION);
+    EXPECT_EQ(t[1].type, TokenType::START);
+    EXPECT_EQ(t[2].type, TokenType::SAVEPOINT);
+    EXPECT_EQ(t[3].type, TokenType::RELEASE);
+    EXPECT_EQ(t[4].type, TokenType::TO);
+}
+
+TEST(TokenizerTransactionKeywords, BeginTransactionSequence) {
+    // "BEGIN TRANSACTION" must tokenize as two separate keyword tokens -
+    // the Parser decides whether TRANSACTION is optional/mandatory.
+    auto t = tok("BEGIN TRANSACTION");
+    ASSERT_EQ(t.size(), 2u);
+    EXPECT_EQ(t[0].type, TokenType::BEGIN);
+    EXPECT_EQ(t[1].type, TokenType::TRANSACTION);
+}
+
+TEST(TokenizerTransactionKeywords, StartTransactionSequence) {
+    auto t = tok("START TRANSACTION");
+    ASSERT_EQ(t.size(), 2u);
+    EXPECT_EQ(t[0].type, TokenType::START);
+    EXPECT_EQ(t[1].type, TokenType::TRANSACTION);
+}
+
+TEST(TokenizerTransactionKeywords, RollbackToSavepointSequence) {
+    auto t = tok("ROLLBACK TO SAVEPOINT sp1");
+    ASSERT_EQ(t.size(), 4u);
+    EXPECT_EQ(t[0].type, TokenType::ROLLBACK);
+    EXPECT_EQ(t[1].type, TokenType::TO);
+    EXPECT_EQ(t[2].type, TokenType::SAVEPOINT);
+    EXPECT_EQ(t[3].type, TokenType::IDENTIFIER);
+    EXPECT_EQ(t[3].value, "sp1");
+}
+
+TEST(TokenizerTransactionKeywords, ReleaseSavepointSequence) {
+    auto t = tok("RELEASE SAVEPOINT sp1");
+    ASSERT_EQ(t.size(), 3u);
+    EXPECT_EQ(t[0].type, TokenType::RELEASE);
+    EXPECT_EQ(t[1].type, TokenType::SAVEPOINT);
+    EXPECT_EQ(t[2].type, TokenType::IDENTIFIER);
+    EXPECT_EQ(t[2].value, "sp1");
+}
+
 TEST(TokenizerTransactionKeywords, ValuePreservesCanonicalUppercase) {
     // Keyword tokens carry the canonical uppercase spelling in value,
     // regardless of how they were cased in the source (see Token::value docs

@@ -62,9 +62,14 @@ enum class TokenType {
     // Transaction control keywords
     // ------------------------------------------------------------------
 
-    BEGIN,    ///< BEGIN
-    COMMIT,   ///< COMMIT
-    ROLLBACK, ///< ROLLBACK
+    BEGIN,       ///< BEGIN
+    COMMIT,      ///< COMMIT
+    ROLLBACK,    ///< ROLLBACK
+    TRANSACTION, ///< TRANSACTION (BEGIN/START TRANSACTION)
+    START,       ///< START (START TRANSACTION)
+    SAVEPOINT,   ///< SAVEPOINT
+    RELEASE,     ///< RELEASE (RELEASE SAVEPOINT)
+    TO,          ///< TO (ROLLBACK TO SAVEPOINT)
 
     // ------------------------------------------------------------------
     // DDL keywords

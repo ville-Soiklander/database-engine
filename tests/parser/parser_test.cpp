@@ -604,6 +604,100 @@ TEST(ParserRollback, BasicRollbackWithoutSemicolon) {
     EXPECT_EQ(stmt->kind(), StmtKind::Rollback);
 }
 
+TEST(ParserBegin, BeginTransactionWithSemicolon) {
+    // BEGIN TRANSACTION is a synonym for bare BEGIN - TRANSACTION is
+    // optional after BEGIN, but when present it must still parse to the
+    // same BeginStatement node.
+    auto stmt = parse_sql("BEGIN TRANSACTION;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(stmt->kind(), StmtKind::Begin);
+}
+
+TEST(ParserBegin, StartTransactionWithSemicolon) {
+    // START TRANSACTION is the third synonym - TRANSACTION is mandatory
+    // after START (there is no bare "START" statement).
+    auto stmt = parse_sql("START TRANSACTION;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(stmt->kind(), StmtKind::Begin);
+}
+
+TEST(ParserBegin, StartTransactionWithoutSemicolon) {
+    auto stmt = parse_sql("START TRANSACTION");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(stmt->kind(), StmtKind::Begin);
+}
+
+TEST(ParserTransactionControlError, BareStartWithoutTransactionThrows) {
+    // Unlike BEGIN, START's TRANSACTION keyword is mandatory - "START;"
+    // alone is not a valid statement.
+    expect_parse_error("START;");
+}
+
+TEST(ParserSavepoint, BasicSavepointWithSemicolon) {
+    auto stmt = parse_sql("SAVEPOINT sp1;");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::Savepoint);
+    EXPECT_EQ(static_cast<SavepointStatement&>(*stmt).name, "sp1");
+}
+
+TEST(ParserSavepoint, BasicSavepointWithoutSemicolon) {
+    auto stmt = parse_sql("SAVEPOINT sp1");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::Savepoint);
+    EXPECT_EQ(static_cast<SavepointStatement&>(*stmt).name, "sp1");
+}
+
+TEST(ParserReleaseSavepoint, BasicReleaseSavepointWithSemicolon) {
+    auto stmt = parse_sql("RELEASE SAVEPOINT sp1;");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::ReleaseSavepoint);
+    EXPECT_EQ(static_cast<ReleaseSavepointStatement&>(*stmt).name, "sp1");
+}
+
+TEST(ParserReleaseSavepoint, BasicReleaseSavepointWithoutSemicolon) {
+    auto stmt = parse_sql("RELEASE SAVEPOINT sp1");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::ReleaseSavepoint);
+    EXPECT_EQ(static_cast<ReleaseSavepointStatement&>(*stmt).name, "sp1");
+}
+
+TEST(ParserRollbackToSavepoint, BasicRollbackToSavepointWithSemicolon) {
+    auto stmt = parse_sql("ROLLBACK TO SAVEPOINT sp1;");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::RollbackToSavepoint);
+    EXPECT_EQ(static_cast<RollbackToSavepointStatement&>(*stmt).name, "sp1");
+}
+
+TEST(ParserRollbackToSavepoint, BasicRollbackToSavepointWithoutSemicolon) {
+    auto stmt = parse_sql("ROLLBACK TO SAVEPOINT sp1");
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(stmt->kind(), StmtKind::RollbackToSavepoint);
+    EXPECT_EQ(static_cast<RollbackToSavepointStatement&>(*stmt).name, "sp1");
+}
+
+TEST(ParserRollback, PlainRollbackStillProducesRollbackStatement) {
+    // ROLLBACK (no "TO SAVEPOINT" suffix) must still produce the plain
+    // RollbackStatement node, not RollbackToSavepointStatement, even though
+    // parse_rollback() now returns unique_ptr<Stmt>.
+    auto stmt = parse_sql("ROLLBACK;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(stmt->kind(), StmtKind::Rollback);
+}
+
+TEST(ParserTransactionControlError, SavepointWithoutNameThrows) {
+    expect_parse_error("SAVEPOINT;");
+}
+
+TEST(ParserTransactionControlError, ReleaseWithoutSavepointKeywordThrows) {
+    // RELEASE requires the mandatory SAVEPOINT keyword before the name.
+    expect_parse_error("RELEASE sp1;");
+}
+
+TEST(ParserTransactionControlError, RollbackToWithoutSavepointKeywordThrows) {
+    // ROLLBACK TO requires the mandatory SAVEPOINT keyword before the name.
+    expect_parse_error("ROLLBACK TO sp1;");
+}
+
 TEST(ParserTransactionControlError, BeginWithTrailingGarbageThrows) {
     // Unlike a fully-parsed statement followed by a SECOND statement
     // (which parse() simply never visits — see

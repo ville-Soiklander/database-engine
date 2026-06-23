@@ -126,6 +126,15 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::run(const std::string& sql
     if (stmt->kind() == StmtKind::Rollback) {
         return handle_rollback();
     }
+    if (stmt->kind() == StmtKind::Savepoint) {
+        return handle_savepoint(static_cast<const SavepointStatement&>(*stmt).name);
+    }
+    if (stmt->kind() == StmtKind::ReleaseSavepoint) {
+        return handle_release_savepoint(static_cast<const ReleaseSavepointStatement&>(*stmt).name);
+    }
+    if (stmt->kind() == StmtKind::RollbackToSavepoint) {
+        return handle_rollback_to_savepoint(static_cast<const RollbackToSavepointStatement&>(*stmt).name);
+    }
 
     Planner planner(ctx_.catalog);
     std::unique_ptr<PlanNode> plan = planner.plan(*stmt);
@@ -186,7 +195,7 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::run(const std::string& sql
         // explicit COMMIT/ROLLBACK closes it" contract documented on this
         // class.
         if (is_implicit_txn) {
-            // WHY undo is wrapped in its own try/catch: undo_transaction_writes()
+            // WHY undo is wrapped in its own try/catch: undo_transaction_writes_from()
             // must never be allowed to prevent abort() from running below.
             // abort() is what releases txn's locks - if undo throws (e.g.
             // an unexpected secondary failure) and that exception were left
@@ -198,8 +207,12 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::run(const std::string& sql
             // deliberately discarded rather than replacing it, since the
             // caller asked about the ORIGINAL failure, not a best-effort
             // cleanup step's own trouble.
+            //
+            // boundary_index is always 0 here: an implicit transaction
+            // (one auto-begun for a single statement) never has any
+            // savepoints, so the whole write set must be undone.
             try {
-                undo_transaction_writes(txn);
+                undo_transaction_writes_from(txn, 0);
             } catch (...) {
                 // Intentionally swallowed - see the WHY above. abort() must
                 // still run unconditionally next.
@@ -226,8 +239,13 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_begin() {
         throw ExecutionError("BEGIN requires a TransactionManager, but this ExecutorEngine has none");
     }
     if (active_txn_ != nullptr) {
-        throw ExecutionError(
-            "a transaction is already in progress; COMMIT or ROLLBACK it before starting a new one with BEGIN");
+        // A nested BEGIN does not start a second, independent Transaction -
+        // it pushes an unnamed (implicit) savepoint onto the one already
+        // open, so the next bare COMMIT/ROLLBACK closes just this nested
+        // level instead of erroring - see this class's "Nested BEGIN and
+        // savepoints" docs.
+        active_txn_->push_savepoint("", /*is_implicit=*/true);
+        return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
     }
     active_txn_ = txn_manager_->begin();
     return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
@@ -237,6 +255,15 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_commit() {
     if (active_txn_ == nullptr) {
         throw ExecutionError("no transaction is in progress; nothing to COMMIT");
     }
+    const std::vector<Savepoint>& savepoints = active_txn_->get_savepoints();
+    if (!savepoints.empty() && savepoints.back().is_implicit) {
+        // The most recently pushed savepoint is an implicit one (a nested
+        // BEGIN) - this bare COMMIT only closes that nested level, popping
+        // the savepoint marker. The real Transaction stays open; a named
+        // savepoint underneath (if any) is untouched.
+        active_txn_->erase_savepoints_from(savepoints.size() - 1);
+        return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
+    }
     txn_manager_->commit(active_txn_);
     active_txn_ = nullptr;
     return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
@@ -245,6 +272,17 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_commit() {
 std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_rollback() {
     if (active_txn_ == nullptr) {
         throw ExecutionError("no transaction is in progress; nothing to ROLLBACK");
+    }
+    const std::vector<Savepoint>& savepoints_before = active_txn_->get_savepoints();
+    if (!savepoints_before.empty() && savepoints_before.back().is_implicit) {
+        // Mirrors handle_commit()'s nested-vs-outermost decision rule: the
+        // most recently pushed savepoint is implicit (a nested BEGIN), so
+        // this bare ROLLBACK only undoes writes back to that savepoint and
+        // pops it - active_txn_ stays open, no abort().
+        const size_t boundary = savepoints_before.back().write_set_index;
+        undo_transaction_writes_from(active_txn_, boundary);
+        active_txn_->erase_savepoints_from(active_txn_->get_savepoints().size() - 1);
+        return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
     }
     // Undo every write before aborting, while this transaction's exclusive
     // locks are still held - see this method's docs in executor_engine.hpp
@@ -259,7 +297,7 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_rollback() {
     // failing IS the noteworthy event here, so it is rethrown after the
     // locks are safely released.
     try {
-        undo_transaction_writes(active_txn_);
+        undo_transaction_writes_from(active_txn_, 0);
     } catch (...) {
         txn_manager_->abort(active_txn_);
         active_txn_ = nullptr;
@@ -270,9 +308,54 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_rollback() {
     return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
 }
 
-void ExecutorEngine::undo_transaction_writes(Transaction* txn) {
-    // Undo every write in REVERSE order (the most recent write must be
-    // undone first, in case an earlier write touched the same row).
+std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_savepoint(const std::string& name) {
+    if (active_txn_ == nullptr) {
+        throw ExecutionError("SAVEPOINT requires an active transaction; use BEGIN first");
+    }
+    active_txn_->push_savepoint(name, /*is_implicit=*/false);
+    return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
+}
+
+std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_release_savepoint(const std::string& name) {
+    if (active_txn_ == nullptr) {
+        throw ExecutionError("RELEASE SAVEPOINT requires an active transaction; use BEGIN first");
+    }
+    const size_t found = active_txn_->find_savepoint(name);
+    if (found == active_txn_->get_savepoints().size()) {
+        throw ExecutionError("no savepoint named '" + name + "' exists in the current transaction");
+    }
+    // Discards the named savepoint AND everything pushed after it, without
+    // undoing any data - the writes made since that savepoint remain part
+    // of the enclosing transaction (see ReleaseSavepointStatement's docs).
+    active_txn_->erase_savepoints_from(found);
+    return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
+}
+
+std::pair<std::vector<Tuple>, Schema> ExecutorEngine::handle_rollback_to_savepoint(const std::string& name) {
+    if (active_txn_ == nullptr) {
+        throw ExecutionError("ROLLBACK TO SAVEPOINT requires an active transaction; use BEGIN first");
+    }
+    const size_t found = active_txn_->find_savepoint(name);
+    if (found == active_txn_->get_savepoints().size()) {
+        throw ExecutionError("no savepoint named '" + name + "' exists in the current transaction");
+    }
+    // Read the boundary BEFORE erasing anything - erase_savepoints_from()
+    // below removes the Savepoint entries (including any pushed after
+    // `found`), so the write_set_index must be captured first.
+    const size_t boundary = active_txn_->get_savepoints()[found].write_set_index;
+    undo_transaction_writes_from(active_txn_, boundary);
+    // Discard every savepoint pushed AFTER the named one (index found + 1
+    // onward), but keep the named one itself so it can be rolled back to
+    // again later.
+    active_txn_->erase_savepoints_from(found + 1);
+    return {std::vector<Tuple>{}, Schema(std::vector<Column>{})};
+}
+
+void ExecutorEngine::undo_transaction_writes_from(Transaction* txn, size_t boundary_index) {
+    // Undo write_set()[boundary_index..end) in REVERSE order (the most
+    // recent write must be undone first, in case an earlier write touched
+    // the same row), then truncate the write set so a later undo never
+    // replays these same records again.
     //
     // WHY rid_remap: this storage engine never reuses a deleted slot's
     // index (TablePage::insert_tuple always appends a new slot), so
@@ -285,12 +368,17 @@ void ExecutorEngine::undo_transaction_writes(Transaction* txn) {
     // is gone) rather than restore the row. rid_remap tracks "this
     // original RID's row now lives at this RID instead" so every
     // subsequent undo step in the loop redirects to the row's current
-    // physical location.
+    // physical location. Starting rid_remap empty on every call is still
+    // correct when boundary_index > 0: a savepoint-bounded undo only ever
+    // walks records AT OR AFTER boundary_index, so it never needs to "see"
+    // (or remap) a WriteRecord from before the boundary - those rows are
+    // untouched by this undo pass.
     std::unordered_map<RID, RID> rid_remap;
     const std::vector<WriteRecord>& write_set = txn->get_write_set();
-    for (auto it = write_set.rbegin(); it != write_set.rend(); ++it) {
-        undo_write_record(*it, rid_remap);
+    for (size_t i = write_set.size(); i > boundary_index; --i) {
+        undo_write_record(write_set[i - 1], rid_remap);
     }
+    txn->truncate_write_set(boundary_index);
 }
 
 void ExecutorEngine::undo_write_record(const WriteRecord& record, std::unordered_map<RID, RID>& rid_remap) {
@@ -348,7 +436,7 @@ void ExecutorEngine::undo_write_record(const WriteRecord& record, std::unordered
                     // the first place. Undo must not call
                     // value_to_index_key() on it either - doing so would
                     // throw a SECOND time, this time from inside undo
-                    // itself, which would abort undo_transaction_writes()
+                    // itself, which would abort undo_transaction_writes_from()
                     // partway through and skip the abort()/lock-release
                     // step that must always run (see run()'s catch block).
                     if (found && (schema.get_column(col_idx).type == TypeId::INTEGER ||

@@ -898,3 +898,152 @@ TEST(TransactionTest, RemoveLockClearsBothSetsAtOnce) {
     EXPECT_EQ(txn.get_shared_locks().count(rid), 0u);
     EXPECT_EQ(txn.get_exclusive_locks().count(rid), 0u);
 }
+
+// ===========================================================================
+// Transaction: savepoints and write-set truncation
+// ===========================================================================
+
+/**
+ * @brief push_savepoint() appends entries to get_savepoints() in the order
+ *        they were pushed, each recording write_set_.size() at push time.
+ */
+TEST(TransactionTest, PushSavepointPreservesOrderingAndWriteSetIndex) {
+    Transaction txn(1);
+
+    WriteRecord rec;
+    rec.rid = RID{1, 0};
+    rec.type = LogRecordType::Insert;
+    rec.table_name = "t";
+
+    txn.push_savepoint("sp1", /*is_implicit=*/false);
+    txn.add_write_record(rec);
+    txn.push_savepoint("sp2", /*is_implicit=*/false);
+    txn.add_write_record(rec);
+    txn.add_write_record(rec);
+    txn.push_savepoint("", /*is_implicit=*/true);
+
+    const auto& savepoints = txn.get_savepoints();
+    ASSERT_EQ(savepoints.size(), 3u);
+    EXPECT_EQ(savepoints[0].name, "sp1");
+    EXPECT_FALSE(savepoints[0].is_implicit);
+    EXPECT_EQ(savepoints[0].write_set_index, 0u);
+
+    EXPECT_EQ(savepoints[1].name, "sp2");
+    EXPECT_FALSE(savepoints[1].is_implicit);
+    EXPECT_EQ(savepoints[1].write_set_index, 1u);
+
+    EXPECT_EQ(savepoints[2].name, "");
+    EXPECT_TRUE(savepoints[2].is_implicit);
+    EXPECT_EQ(savepoints[2].write_set_index, 3u);
+}
+
+/**
+ * @brief find_savepoint() resolves a duplicated name to the MOST RECENTLY
+ *        pushed savepoint with that name (shadowing), not the first.
+ */
+TEST(TransactionTest, FindSavepointReturnsMostRecentMatchForShadowedName) {
+    Transaction txn(1);
+
+    txn.push_savepoint("sp", /*is_implicit=*/false);  // index 0
+    txn.push_savepoint("other", /*is_implicit=*/false);  // index 1
+    txn.push_savepoint("sp", /*is_implicit=*/false);  // index 2 - shadows index 0
+
+    EXPECT_EQ(txn.find_savepoint("sp"), 2u);
+    EXPECT_EQ(txn.find_savepoint("other"), 1u);
+}
+
+/**
+ * @brief find_savepoint() returns get_savepoints().size() when no savepoint
+ *        with the given name exists - including on an empty stack.
+ */
+TEST(TransactionTest, FindSavepointReturnsSizeWhenNotFound) {
+    Transaction txn(1);
+    EXPECT_EQ(txn.find_savepoint("nosuch"), txn.get_savepoints().size());
+    EXPECT_EQ(txn.find_savepoint("nosuch"), 0u);
+
+    txn.push_savepoint("sp1", /*is_implicit=*/false);
+    EXPECT_EQ(txn.find_savepoint("sp2"), txn.get_savepoints().size());
+    EXPECT_EQ(txn.find_savepoint("sp2"), 1u);
+}
+
+/**
+ * @brief erase_savepoints_from(index) removes exactly the suffix starting
+ *        at @p index, leaving everything before it untouched.
+ */
+TEST(TransactionTest, EraseSavepointsFromRemovesCorrectSuffix) {
+    Transaction txn(1);
+    txn.push_savepoint("sp1", /*is_implicit=*/false);
+    txn.push_savepoint("sp2", /*is_implicit=*/false);
+    txn.push_savepoint("sp3", /*is_implicit=*/false);
+    ASSERT_EQ(txn.get_savepoints().size(), 3u);
+
+    txn.erase_savepoints_from(1);
+
+    const auto& savepoints = txn.get_savepoints();
+    ASSERT_EQ(savepoints.size(), 1u);
+    EXPECT_EQ(savepoints[0].name, "sp1");
+}
+
+/**
+ * @brief erase_savepoints_from(get_savepoints().size()) is a no-op (erasing
+ *        an empty suffix at the end).
+ */
+TEST(TransactionTest, EraseSavepointsFromEndIsNoOp) {
+    Transaction txn(1);
+    txn.push_savepoint("sp1", /*is_implicit=*/false);
+
+    txn.erase_savepoints_from(txn.get_savepoints().size());
+
+    EXPECT_EQ(txn.get_savepoints().size(), 1u);
+}
+
+/**
+ * @brief truncate_write_set() shrinks the write set to the requested size,
+ *        discarding everything from that index onward.
+ */
+TEST(TransactionTest, TruncateWriteSetShrinksWriteSet) {
+    Transaction txn(1);
+
+    WriteRecord rec1;
+    rec1.rid = RID{1, 0};
+    rec1.type = LogRecordType::Insert;
+    rec1.table_name = "a";
+
+    WriteRecord rec2;
+    rec2.rid = RID{2, 0};
+    rec2.type = LogRecordType::Insert;
+    rec2.table_name = "b";
+
+    WriteRecord rec3;
+    rec3.rid = RID{3, 0};
+    rec3.type = LogRecordType::Insert;
+    rec3.table_name = "c";
+
+    txn.add_write_record(rec1);
+    txn.add_write_record(rec2);
+    txn.add_write_record(rec3);
+    ASSERT_EQ(txn.get_write_set().size(), 3u);
+
+    txn.truncate_write_set(1);
+
+    const auto& write_set = txn.get_write_set();
+    ASSERT_EQ(write_set.size(), 1u);
+    EXPECT_EQ(write_set[0].table_name, "a");
+}
+
+/**
+ * @brief truncate_write_set(0) empties the write set entirely.
+ */
+TEST(TransactionTest, TruncateWriteSetToZeroEmptiesWriteSet) {
+    Transaction txn(1);
+
+    WriteRecord rec;
+    rec.rid = RID{1, 0};
+    rec.type = LogRecordType::Insert;
+    rec.table_name = "a";
+    txn.add_write_record(rec);
+
+    txn.truncate_write_set(0);
+
+    EXPECT_TRUE(txn.get_write_set().empty());
+}

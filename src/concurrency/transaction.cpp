@@ -38,6 +38,46 @@ const std::vector<WriteRecord>& Transaction::get_write_set() const {
 }
 
 /** @brief See transaction.hpp. */
+void Transaction::truncate_write_set(size_t new_size) {
+    write_set_.resize(new_size);
+}
+
+/** @brief See transaction.hpp. */
+void Transaction::push_savepoint(const std::string& name, bool is_implicit) {
+    Savepoint sp;
+    sp.name = name;
+    sp.is_implicit = is_implicit;
+    sp.write_set_index = write_set_.size();
+    savepoints_.push_back(std::move(sp));
+}
+
+/** @brief See transaction.hpp. */
+const std::vector<Savepoint>& Transaction::get_savepoints() const {
+    return savepoints_;
+}
+
+/**
+ * @brief Finds the most recently pushed savepoint named @p name.
+ *
+ * Scans from the end of savepoints_ so a shadowed (duplicate-named)
+ * savepoint resolves to the newest one, matching push_savepoint()'s
+ * documented shadowing behavior.
+ */
+size_t Transaction::find_savepoint(const std::string& name) const {
+    for (size_t i = savepoints_.size(); i > 0; --i) {
+        if (savepoints_[i - 1].name == name) {
+            return i - 1;
+        }
+    }
+    return savepoints_.size();
+}
+
+/** @brief See transaction.hpp. */
+void Transaction::erase_savepoints_from(size_t index) {
+    savepoints_.erase(savepoints_.begin() + static_cast<std::ptrdiff_t>(index), savepoints_.end());
+}
+
+/** @brief See transaction.hpp. */
 void Transaction::add_shared_lock(const RID& rid) {
     shared_locks_.insert(rid);
 }

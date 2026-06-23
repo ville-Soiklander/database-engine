@@ -62,12 +62,21 @@ std::unique_ptr<Stmt> Parser::parse(const std::vector<Token>& tokens) {
             return parse_drop();
         case TokenType::BEGIN:
             return parse_begin();
+        case TokenType::START:
+            // START TRANSACTION is a pure synonym for BEGIN [TRANSACTION] -
+            // parse_begin() itself peeks at whether it was entered via BEGIN
+            // or START to apply the right TRANSACTION-keyword rule.
+            return parse_begin();
         case TokenType::COMMIT:
             return parse_commit();
         case TokenType::ROLLBACK:
             return parse_rollback();
+        case TokenType::SAVEPOINT:
+            return parse_savepoint();
+        case TokenType::RELEASE:
+            return parse_release_savepoint();
         default:
-            throw_error("expected a SQL statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, BEGIN, COMMIT, or ROLLBACK)");
+            throw_error("expected a SQL statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, BEGIN, START, COMMIT, ROLLBACK, SAVEPOINT, or RELEASE)");
     }
 }
 
@@ -320,7 +329,21 @@ std::unique_ptr<DropIndexStatement> Parser::parse_drop_index() {
 }
 
 std::unique_ptr<BeginStatement> Parser::parse_begin() {
-    consume(TokenType::BEGIN);
+    // Entered with the current token being either BEGIN or START - peek
+    // first so the right TRANSACTION rule (optional vs. mandatory) below
+    // can be applied for the spelling actually used.
+    const bool started_with_start = (peek_type() == TokenType::START);
+    if (started_with_start) {
+        consume(TokenType::START);
+        // START's only valid form is START TRANSACTION - there is no bare
+        // "START" statement, so TRANSACTION is mandatory here.
+        consume(TokenType::TRANSACTION);
+    } else {
+        consume(TokenType::BEGIN);
+        // BEGIN TRANSACTION and bare BEGIN are synonyms - TRANSACTION is
+        // optional after BEGIN.
+        try_consume(TokenType::TRANSACTION);
+    }
 
     // Transaction-control statements carry no data and accept no trailing
     // tokens other than an optional SEMICOLON — reject anything else (e.g.
@@ -328,7 +351,7 @@ std::unique_ptr<BeginStatement> Parser::parse_begin() {
     // unlike the trailing-garbage-after-semicolon tolerance documented for
     // multi-statement buffers elsewhere in this file.
     if (peek_type() != TokenType::SEMICOLON && peek_type() != TokenType::EOF_TOKEN) {
-        throw_error("expected end of statement after BEGIN");
+        throw_error("expected end of statement after BEGIN/START TRANSACTION");
     }
 
     try_consume(TokenType::SEMICOLON);
@@ -346,8 +369,23 @@ std::unique_ptr<CommitStatement> Parser::parse_commit() {
     return std::make_unique<CommitStatement>();
 }
 
-std::unique_ptr<RollbackStatement> Parser::parse_rollback() {
+std::unique_ptr<Stmt> Parser::parse_rollback() {
     consume(TokenType::ROLLBACK);
+
+    if (try_consume(TokenType::TO)) {
+        // ROLLBACK TO SAVEPOINT name - the savepoint-targeting form, which
+        // never ends the transaction (see RollbackToSavepointStatement's
+        // docs in ast.hpp).
+        consume(TokenType::SAVEPOINT);
+        auto stmt = std::make_unique<RollbackToSavepointStatement>();
+        stmt->name = consume_identifier();
+
+        if (peek_type() != TokenType::SEMICOLON && peek_type() != TokenType::EOF_TOKEN) {
+            throw_error("expected end of statement after ROLLBACK TO SAVEPOINT name");
+        }
+        try_consume(TokenType::SEMICOLON);
+        return stmt;
+    }
 
     if (peek_type() != TokenType::SEMICOLON && peek_type() != TokenType::EOF_TOKEN) {
         throw_error("expected end of statement after ROLLBACK");
@@ -355,6 +393,33 @@ std::unique_ptr<RollbackStatement> Parser::parse_rollback() {
 
     try_consume(TokenType::SEMICOLON);
     return std::make_unique<RollbackStatement>();
+}
+
+std::unique_ptr<SavepointStatement> Parser::parse_savepoint() {
+    consume(TokenType::SAVEPOINT);
+
+    auto stmt = std::make_unique<SavepointStatement>();
+    stmt->name = consume_identifier();
+
+    if (peek_type() != TokenType::SEMICOLON && peek_type() != TokenType::EOF_TOKEN) {
+        throw_error("expected end of statement after SAVEPOINT name");
+    }
+    try_consume(TokenType::SEMICOLON);
+    return stmt;
+}
+
+std::unique_ptr<ReleaseSavepointStatement> Parser::parse_release_savepoint() {
+    consume(TokenType::RELEASE);
+    consume(TokenType::SAVEPOINT);
+
+    auto stmt = std::make_unique<ReleaseSavepointStatement>();
+    stmt->name = consume_identifier();
+
+    if (peek_type() != TokenType::SEMICOLON && peek_type() != TokenType::EOF_TOKEN) {
+        throw_error("expected end of statement after RELEASE SAVEPOINT name");
+    }
+    try_consume(TokenType::SEMICOLON);
+    return stmt;
 }
 
 // ===========================================================================

@@ -152,14 +152,17 @@ std::unique_ptr<PlanNode> Planner::plan(const Stmt& stmt) {
         case StmtKind::Begin:
         case StmtKind::Commit:
         case StmtKind::Rollback:
+        case StmtKind::Savepoint:
+        case StmtKind::ReleaseSavepoint:
+        case StmtKind::RollbackToSavepoint:
             // Unreachable through ExecutorEngine::run(), which recognizes
-            // these three StmtKinds immediately after parsing and handles
-            // them directly (see executor_engine.hpp/cpp) - they never
-            // reach the Planner in practice, since a transaction-control
-            // statement references no table and has nothing to plan. Kept
-            // as an explicit, throwing case (rather than omitting it and
-            // relying on the trailing throw below) so this switch stays
-            // exhaustive against StmtKind with no -Wswitch warning.
+            // these StmtKinds immediately after parsing and handles them
+            // directly (see executor_engine.hpp/cpp) - they never reach the
+            // Planner in practice, since a transaction-control statement
+            // references no table and has nothing to plan. Kept as an
+            // explicit, throwing case (rather than omitting it and relying
+            // on the trailing throw below) so this switch stays exhaustive
+            // against StmtKind with no -Wswitch warning.
             throw PlanError("internal error: transaction-control statement reached the Planner");
     }
     // Unreachable if StmtKind's enumerator list (ast.hpp) stays in sync with

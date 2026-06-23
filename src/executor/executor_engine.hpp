@@ -41,18 +41,33 @@ namespace minidb {
  *    made - see run()'s implementation notes on why that undo logic lives
  *    here rather than in TransactionManager::abort()).
  *
- * BEGIN/COMMIT/ROLLBACK (see ast.hpp's BeginStatement/CommitStatement/
- * RollbackStatement) are recognized by run() immediately after parsing and
- * handled directly - they never reach the Planner/Optimizer/Executor
- * pipeline, since a transaction-control statement does not reference any
- * table and so has nothing to plan.
+ * BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE SAVEPOINT/ROLLBACK TO SAVEPOINT
+ * (see ast.hpp's corresponding Stmt subclasses) are recognized by run()
+ * immediately after parsing and handled directly - they never reach the
+ * Planner/Optimizer/Executor pipeline, since a transaction-control
+ * statement does not reference any table and so has nothing to plan.
  *
- * WHY no nested/concurrent explicit transactions: a second BEGIN while one
- * is already open is rejected with ExecutionError rather than silently
- * starting a second, independent Transaction - this project's Transaction
- * model has no notion of savepoints or nested transactions, and silently
- * discarding the first transaction's identity would be far more confusing
- * than an explicit error.
+ * ## Nested BEGIN and savepoints
+ *
+ * There is still only ever at most one real Transaction object
+ * (active_txn_) per ExecutorEngine - a second BEGIN while one is already
+ * open does NOT start a second, independent Transaction. Instead, it pushes
+ * an unnamed (implicit) savepoint onto active_txn_'s savepoint stack (see
+ * Transaction::push_savepoint()), and the next bare COMMIT/ROLLBACK closes
+ * just that nested level - popping the savepoint (COMMIT) or undoing back
+ * to it (ROLLBACK) - rather than ending the whole transaction. This gives
+ * BEGIN...COMMIT/ROLLBACK pairs nested-transaction-like behavior without a
+ * second Transaction ever existing.
+ *
+ * An explicit SAVEPOINT statement pushes a *named* savepoint onto the same
+ * stack, but - matching standard SQL - never changes what a later bare
+ * COMMIT/ROLLBACK does: only ROLLBACK TO SAVEPOINT/RELEASE SAVEPOINT, which
+ * target a savepoint by explicit name, operate on it. A bare COMMIT/
+ * ROLLBACK only takes the "close the innermost nested level" branch when
+ * the MOST RECENTLY pushed savepoint is implicit; if the most recent one
+ * is named (or the stack is empty), bare COMMIT/ROLLBACK always acts on
+ * the whole transaction as usual - see handle_commit()/handle_rollback()
+ * for the exact rule.
  */
 class ExecutorEngine {
 public:
@@ -94,28 +109,31 @@ public:
     /**
      * @brief Runs a SQL string end-to-end and returns its result rows.
      *
-     * Tokenizes and parses @p sql first. If the parsed statement is BEGIN/
-     * COMMIT/ROLLBACK, handles it directly (see this class's docs) without
-     * touching the Planner/Optimizer/Executor pipeline. Otherwise plans,
-     * optimizes, and executes it, then collects every row produced by
-     * `next()` into a vector. For statements that produce no rows (DML/
-     * DDL), returns an empty vector after the statement's side effect has
-     * already taken place. If this engine was constructed with a
-     * TransactionManager, the statement runs inside either a fresh
-     * implicit transaction or the currently-open explicit one - see this
-     * class's docs.
+     * Tokenizes and parses @p sql first. If the parsed statement is a
+     * transaction-control statement (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/
+     * RELEASE SAVEPOINT/ROLLBACK TO SAVEPOINT), handles it directly (see
+     * this class's docs) without touching the Planner/Optimizer/Executor
+     * pipeline. Otherwise plans, optimizes, and executes it, then collects
+     * every row produced by `next()` into a vector. For statements that
+     * produce no rows (DML/DDL), returns an empty vector after the
+     * statement's side effect has already taken place. If this engine was
+     * constructed with a TransactionManager, the statement runs inside
+     * either a fresh implicit transaction or the currently-open explicit
+     * one - see this class's docs.
      *
      * @param sql A single SQL statement (a trailing ';' is optional, per
      *        Parser's contract).
      *
      * @return The result rows, in the order produced by the executor
-     *         tree. Empty for DML/DDL/BEGIN/COMMIT/ROLLBACK statements or
-     *         a SELECT with no matching rows.
+     *         tree. Empty for DML/DDL/transaction-control statements or a
+     *         SELECT with no matching rows.
      *
      * @throws ParseError, PlanError, or ExecutionError, matching whichever
      *         stage of the pipeline first detects a problem with @p sql.
-     *         BEGIN with one already open, or COMMIT/ROLLBACK with none
-     *         open, both throw ExecutionError.
+     *         COMMIT/ROLLBACK/SAVEPOINT/RELEASE SAVEPOINT/ROLLBACK TO
+     *         SAVEPOINT with no explicit transaction open all throw
+     *         ExecutionError, as does ROLLBACK TO SAVEPOINT/RELEASE
+     *         SAVEPOINT naming a savepoint that does not exist.
      */
     std::vector<Tuple> execute(const std::string& sql);
 
@@ -125,7 +143,7 @@ public:
      * Added for the REPL/CLI (Module 11), which needs column names to
      * print a result table header - information execute() alone doesn't
      * expose. Returns an empty Schema alongside an empty row vector for
-     * DML/DDL/BEGIN/COMMIT/ROLLBACK statements, matching the corresponding
+     * DML/DDL/transaction-control statements, matching the corresponding
      * PlanNode's own empty output_schema where one exists (see
      * plan_node.hpp).
      *
@@ -148,17 +166,31 @@ private:
     std::pair<std::vector<Tuple>, Schema> run(const std::string& sql);
 
     /**
-     * @brief Handles a BEGIN statement.
+     * @brief Handles a BEGIN statement (BEGIN, BEGIN TRANSACTION, or START
+     *        TRANSACTION - all parse to the same BeginStatement node).
      *
-     * @throws ExecutionError if an explicit transaction is already open
-     *         (active_txn_ != nullptr), or if this engine has no
-     *         TransactionManager (txn_manager_ == nullptr).
+     * If no explicit transaction is open, starts one via txn_manager_ and
+     * stores it in active_txn_, exactly as before. If one is ALREADY open
+     * (a nested BEGIN), pushes an implicit savepoint onto active_txn_
+     * instead - see this class's "Nested BEGIN and savepoints" docs.
+     *
+     * @throws ExecutionError if this engine has no TransactionManager
+     *         (txn_manager_ == nullptr) - this check applies even for a
+     *         nested BEGIN, since there would be no active_txn_ to push a
+     *         savepoint onto in the first place.
      * @return An empty (rows, Schema) pair - BEGIN never produces rows.
      */
     std::pair<std::vector<Tuple>, Schema> handle_begin();
 
     /**
-     * @brief Handles a COMMIT statement: commits active_txn_ and clears it.
+     * @brief Handles a COMMIT statement.
+     *
+     * If active_txn_'s savepoint stack is non-empty AND its most recently
+     * pushed entry is implicit (i.e. this COMMIT is closing a nested
+     * BEGIN), pops just that savepoint via Transaction::erase_savepoints_from()
+     * and returns - active_txn_ stays open. Otherwise (stack empty, or the
+     * most recent entry is a named savepoint) commits active_txn_ for real
+     * via txn_manager_->commit() and clears active_txn_, exactly as before.
      *
      * @throws ExecutionError if no explicit transaction is open.
      * @return An empty (rows, Schema) pair.
@@ -166,12 +198,18 @@ private:
     std::pair<std::vector<Tuple>, Schema> handle_commit();
 
     /**
-     * @brief Handles a ROLLBACK statement: undoes active_txn_'s writes,
-     *        aborts it, and clears it.
+     * @brief Handles a ROLLBACK statement (whole-transaction or
+     *        nested-BEGIN-closing form - see this class's "Nested BEGIN
+     *        and savepoints" docs for the decision rule, which mirrors
+     *        handle_commit()'s exactly).
      *
-     * Replays active_txn_->get_write_set() in REVERSE order (the most
+     * If active_txn_'s savepoint stack is non-empty AND its most recently
+     * pushed entry is implicit, undoes back to that entry's write_set_index
+     * via undo_transaction_writes_from(), truncates the write set, and pops
+     * the savepoint - active_txn_ stays open. Otherwise, replays
+     * active_txn_->get_write_set() in full, in REVERSE order (the most
      * recent write must be undone first, in case an earlier write touched
-     * the same row), restoring each row's prior state via undo_write_record()
+     * the same row) via undo_transaction_writes_from(active_txn_, 0),
      * before calling txn_manager_->abort() to release locks and log the
      * abort - so the undo happens while this transaction's exclusive locks
      * are still held, preventing any other transaction from observing a
@@ -183,19 +221,72 @@ private:
     std::pair<std::vector<Tuple>, Schema> handle_rollback();
 
     /**
-     * @brief Undoes every write @p txn has made so far, in reverse order.
+     * @brief Handles a SAVEPOINT statement: pushes a named savepoint onto
+     *        active_txn_'s savepoint stack.
      *
-     * Shared by handle_rollback() (an explicit ROLLBACK) and run()'s
-     * implicit-transaction catch block (a statement that throws while
-     * running inside its own auto-begin/commit/abort transaction) - both
-     * need the exact same "replay this transaction's write set backwards,
-     * tracking RID relocation as we go" logic before the transaction is
-     * actually aborted. Does not itself call TransactionManager::abort() -
-     * callers do that afterward, once the undo is complete.
+     * @param name The savepoint's name, from SavepointStatement::name.
+     * @throws ExecutionError if no explicit transaction is open.
+     * @return An empty (rows, Schema) pair.
+     */
+    std::pair<std::vector<Tuple>, Schema> handle_savepoint(const std::string& name);
+
+    /**
+     * @brief Handles a RELEASE SAVEPOINT statement: discards the named
+     *        savepoint and everything pushed after it, without undoing
+     *        any data.
+     *
+     * @param name The savepoint's name, from ReleaseSavepointStatement::name.
+     * @throws ExecutionError if no explicit transaction is open, or if no
+     *         savepoint named @p name exists in active_txn_'s stack
+     *         (Transaction::find_savepoint() returns no match).
+     * @return An empty (rows, Schema) pair.
+     */
+    std::pair<std::vector<Tuple>, Schema> handle_release_savepoint(const std::string& name);
+
+    /**
+     * @brief Handles a ROLLBACK TO SAVEPOINT statement: undoes every write
+     *        made since the named savepoint, keeping it (and the
+     *        transaction) active.
+     *
+     * Finds the named savepoint via Transaction::find_savepoint(), undoes
+     * write_set_ from the end back to (but not including) that savepoint's
+     * write_set_index via undo_transaction_writes_from(), then calls
+     * Transaction::erase_savepoints_from(index + 1) - discarding every
+     * savepoint pushed AFTER the named one, but keeping the named one
+     * itself so it can be rolled back to again later.
+     *
+     * @param name The savepoint's name, from RollbackToSavepointStatement::name.
+     * @throws ExecutionError if no explicit transaction is open, or if no
+     *         savepoint named @p name exists in active_txn_'s stack.
+     * @return An empty (rows, Schema) pair.
+     */
+    std::pair<std::vector<Tuple>, Schema> handle_rollback_to_savepoint(const std::string& name);
+
+    /**
+     * @brief Undoes the suffix of @p txn's write set from index
+     *        @p boundary_index onward, in reverse order, and truncates the
+     *        write set to @p boundary_index.
+     *
+     * Generalizes the previous whole-transaction-only undo helper so it
+     * can also serve ROLLBACK TO SAVEPOINT and a bare ROLLBACK closing a
+     * nested BEGIN (both of which must undo only a SUFFIX of the write
+     * set, not all of it) - a whole-transaction ROLLBACK is simply the
+     * special case @p boundary_index == 0. Shared by handle_rollback(),
+     * handle_rollback_to_savepoint(), and run()'s implicit-transaction
+     * catch block (a statement that throws while running inside its own
+     * auto-begin/commit/abort transaction, which always passes 0 - an
+     * implicit transaction never has savepoints).
+     *
+     * Does not itself call TransactionManager::abort() - callers do that
+     * afterward (only for the boundary_index == 0, whole-transaction case),
+     * once the undo is complete.
      *
      * @param txn The transaction whose writes to undo. Must not be nullptr.
+     * @param boundary_index Undo write_set()[boundary_index..end), in
+     *        reverse order, then truncate write_set_ to this size. Must be
+     *        <= txn->get_write_set().size().
      */
-    void undo_transaction_writes(Transaction* txn);
+    void undo_transaction_writes_from(Transaction* txn, size_t boundary_index);
 
     /**
      * @brief Reverses a single WriteRecord's effect on the real table data.

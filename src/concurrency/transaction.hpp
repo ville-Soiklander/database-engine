@@ -55,6 +55,37 @@ struct WriteRecord {
 };
 
 /**
+ * @brief One entry in a Transaction's savepoint stack.
+ *
+ * Pushed by either an explicit SAVEPOINT statement (`name` is whatever the
+ * user wrote, `is_implicit` is false) or a nested BEGIN - a BEGIN issued
+ * while a Transaction is already open (`name` is empty, `is_implicit` is
+ * true). `write_set_index` records how many WriteRecords existed at the
+ * moment this savepoint was created, so a later ROLLBACK TO SAVEPOINT (or
+ * a bare ROLLBACK closing a nested BEGIN) knows exactly which suffix of
+ * `Transaction::write_set_` to undo.
+ *
+ * WHY `is_implicit` exists at all: a bare COMMIT/ROLLBACK must behave
+ * differently depending on what is on top of the savepoint stack - if it's
+ * an implicit savepoint (a nested BEGIN), bare COMMIT/ROLLBACK closes just
+ * that nested level; if it's a named savepoint (an explicit SAVEPOINT
+ * statement) or the stack is empty, bare COMMIT/ROLLBACK always ends the
+ * whole transaction, matching standard SQL where SAVEPOINT never changes
+ * COMMIT/ROLLBACK's scope. See ExecutorEngine::handle_commit()/
+ * handle_rollback() for where this distinction is actually used.
+ */
+struct Savepoint {
+    /** User-supplied name, or empty for an implicit savepoint pushed by a nested BEGIN. */
+    std::string name;
+
+    /** True if this savepoint was pushed by a nested BEGIN rather than an explicit SAVEPOINT statement. */
+    bool is_implicit = false;
+
+    /** Transaction::write_set_.size() at the moment this savepoint was created. */
+    size_t write_set_index = 0;
+};
+
+/**
  * @brief Tracks one in-flight (or finished) transaction's state, locks, and writes.
  *
  * Under strict two-phase locking (2PL), a transaction's lifecycle is:
@@ -110,6 +141,70 @@ public:
     /** @return All write records this transaction has made so far, in order. */
     const std::vector<WriteRecord>& get_write_set() const;
 
+    /**
+     * @brief Discards every WriteRecord at index @p new_size or beyond.
+     *
+     * Called after a ROLLBACK TO SAVEPOINT (or a bare ROLLBACK closing a
+     * nested BEGIN) has undone that suffix of write_set_ - those
+     * WriteRecords no longer describe live data, so a LATER rollback
+     * (whole-transaction or to an earlier savepoint) must not attempt to
+     * undo them a second time.
+     *
+     * @param new_size New size of write_set_; must be <= its current size.
+     */
+    void truncate_write_set(size_t new_size);
+
+    /**
+     * @brief Pushes a new savepoint onto this transaction's savepoint stack.
+     *
+     * Records `write_set_.size()` as the savepoint's boundary. Always
+     * pushes a new entry even if @p name duplicates an existing savepoint's
+     * name (it shadows the older one for find_savepoint() purposes, until
+     * released or rolled back past) - matching SQLite's behavior for
+     * repeated SAVEPOINT names.
+     *
+     * @param name Savepoint name (from an explicit SAVEPOINT statement), or
+     *             empty for an implicit savepoint pushed by a nested BEGIN.
+     * @param is_implicit True if this savepoint represents a nested BEGIN
+     *                     rather than an explicit SAVEPOINT statement.
+     */
+    void push_savepoint(const std::string& name, bool is_implicit);
+
+    /** @return This transaction's savepoint stack, in the order they were pushed. */
+    const std::vector<Savepoint>& get_savepoints() const;
+
+    /**
+     * @brief Finds the most recently pushed savepoint named @p name.
+     *
+     * Searches get_savepoints() from the end (most recent first), since a
+     * shadowed (duplicate-named) savepoint must resolve to the newest one -
+     * see push_savepoint()'s docs.
+     *
+     * @param name Savepoint name to search for. Never matches an implicit
+     *             savepoint (whose name is always empty, and @p name is
+     *             never empty for a real SAVEPOINT/RELEASE/ROLLBACK TO
+     *             SAVEPOINT statement - the parser requires an identifier).
+     *
+     * @return The index into get_savepoints() of the most recent match, or
+     *         get_savepoints().size() if no savepoint named @p name exists.
+     */
+    size_t find_savepoint(const std::string& name) const;
+
+    /**
+     * @brief Discards every savepoint at index @p index or beyond.
+     *
+     * Used by: RELEASE SAVEPOINT (discards the named savepoint and
+     * everything pushed after it); ROLLBACK TO SAVEPOINT (discards
+     * everything pushed AFTER the named savepoint, calling this with
+     * `index + 1` so the named savepoint itself survives); and a bare
+     * COMMIT/ROLLBACK closing a nested BEGIN (discards just that one
+     * implicit savepoint, calling this with `get_savepoints().size() - 1`).
+     *
+     * @param index First savepoint index to discard; must be <=
+     *              get_savepoints().size().
+     */
+    void erase_savepoints_from(size_t index);
+
     /** @brief Records that this transaction holds a shared lock on @p rid. */
     void add_shared_lock(const RID& rid);
 
@@ -135,6 +230,10 @@ private:
     /// Every write this transaction has made so far, in chronological
     /// order, for a future undo pass to walk in reverse.
     std::vector<WriteRecord> write_set_;
+
+    /// Stack of savepoints (named, from SAVEPOINT statements, and implicit,
+    /// from nested BEGINs), in the order they were pushed.
+    std::vector<Savepoint> savepoints_;
 
     /// RIDs this transaction currently holds a shared (read) lock on.
     std::unordered_set<RID> shared_locks_;
