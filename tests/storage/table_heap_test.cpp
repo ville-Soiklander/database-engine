@@ -14,6 +14,10 @@
  *   TableHeapUpdate   — in-place update rules
  *   TableHeapIterator — full-table scan and skip-deleted logic
  *   TableHeapMultiPage — behaviour when the heap spans multiple pages
+ *   TableHeapRedoInsert — redo_insert_tuple() behaviour for crash recovery
+ *   TableHeapCrashFlush — proves TablePage::init() sites are flushed
+ *                         synchronously so a real crash cannot leave a
+ *                         page as literal zero bytes
  *
  * WHY 50 frames: the tests never need more than a handful of pages at once;
  * 50 frames is large enough that the BPM never becomes a bottleneck for the
@@ -32,8 +36,10 @@
 #include <vector>
 
 #include "buffer/buffer_pool_manager.hpp"
+#include "common/config.hpp"
 #include "common/types.hpp"
 #include "storage/disk_manager.hpp"
+#include "storage/table_page.hpp"
 #include "storage/tuple.hpp"
 
 using namespace minidb;
@@ -647,4 +653,180 @@ TEST_F(TableHeapTest, MultiPageIterate) {
             << "Mismatch at iteration position " << idx;
     }
     EXPECT_EQ(idx, kCount);
+}
+
+// ===========================================================================
+// TableHeapRedoInsert
+// ===========================================================================
+
+/**
+ * @brief redo_insert_tuple() against a RID that already holds the exact
+ *        same tuple bytes (as if recovery's redo pass replayed a write
+ *        whose effects already reached disk before the crash) is a safe,
+ *        idempotent no-op.
+ *
+ * Mirrors what RecoveryManager's redo pass does: open a SECOND TableHeap
+ * against the same BufferPoolManager/first_page_id (simulating recovery
+ * re-fetching the same on-disk state) and confirm redo_insert_tuple() does
+ * not corrupt or duplicate the row.
+ */
+TEST_F(TableHeapTest, RedoInsertIdempotentOnExistingRow) {
+    page_id_t pid = INVALID_PAGE_ID;
+    TableHeap heap = TableHeap::create(bpm_.get(), &pid);
+
+    Tuple t = make_raw_tuple('R', 16);
+    RID rid{INVALID_PAGE_ID, 0};
+    ASSERT_TRUE(heap.insert_tuple(t, &rid));
+
+    Tuple fetched;
+    ASSERT_TRUE(heap.get_tuple(rid, &fetched));
+
+    // A second TableHeap pointed at the same chain, as RecoveryManager
+    // would construct after re-opening the on-disk state.
+    TableHeap recovery_heap(bpm_.get(), pid);
+    EXPECT_TRUE(recovery_heap.redo_insert_tuple(t, rid));
+
+    // The row must still be readable, unduplicated, with the same bytes.
+    Tuple after;
+    ASSERT_TRUE(heap.get_tuple(rid, &after));
+    EXPECT_EQ(after.get_length(), t.get_length());
+    EXPECT_EQ(std::memcmp(after.get_data(), t.get_data(), t.get_length()), 0);
+    EXPECT_EQ(count_tuples(heap), 1u);
+}
+
+/**
+ * @brief redo_insert_tuple() against a slot that does NOT yet exist on the
+ *        page correctly performs a fresh insert at that exact RID, exactly
+ *        as if insert_tuple() had been called.
+ *
+ * Constructs a brand-new, empty table via TableHeap::create() and calls
+ * redo_insert_tuple() directly, without ever calling insert_tuple() first -
+ * this is the scenario where the actual data page never made it to disk
+ * before a crash, and the WAL redo pass must recreate the row from scratch.
+ */
+TEST_F(TableHeapTest, RedoInsertCreatesMissingRow) {
+    page_id_t pid = INVALID_PAGE_ID;
+    TableHeap heap = TableHeap::create(bpm_.get(), &pid);
+
+    Tuple t = make_raw_tuple('N', 12);
+    RID rid{pid, 0};
+    EXPECT_TRUE(heap.redo_insert_tuple(t, rid));
+
+    Tuple fetched;
+    ASSERT_TRUE(heap.get_tuple(rid, &fetched));
+    EXPECT_EQ(fetched.get_length(), t.get_length());
+    EXPECT_EQ(std::memcmp(fetched.get_data(), t.get_data(), t.get_length()), 0);
+}
+
+/**
+ * @brief redo_insert_tuple() returns false when rid.page_id cannot be
+ *        fetched from the buffer pool.
+ *
+ * WHY filling the pool rather than using an arbitrary out-of-range
+ * page_id: BufferPoolManager::fetch_page() throws (via the DiskManager's
+ * InvalidPageException) for a page_id that was never allocated on disk at
+ * all, mirroring TableHeapGet.GetInvalidRid's same constraint. The
+ * documented `false` return instead happens when the page_id IS valid on
+ * disk but the pool has no free frame left to load it into - so this test
+ * allocates a second, genuinely on-disk page and then exhausts the pool's
+ * frames (by pinning every frame via new_page()) before attempting the
+ * fetch inside redo_insert_tuple().
+ */
+TEST_F(TableHeapTest, RedoInsertFailsWhenPageCannotBeFetched) {
+    page_id_t pid = INVALID_PAGE_ID;
+    TableHeap heap = TableHeap::create(bpm_.get(), &pid);
+
+    // Allocate a second, real on-disk page, then unpin and let it be
+    // evicted from memory so a later fetch must go through page_table_
+    // lookup + frame acquisition (not just return the already-pinned Page*).
+    Page* second_page = bpm_->new_page();
+    ASSERT_NE(second_page, nullptr);
+    const page_id_t second_pid = second_page->page_id;
+    bpm_->unpin_page(second_pid, /*is_dirty=*/false);
+
+    // Exhaust every remaining frame in the pool by pinning new pages until
+    // none are left, so the next fetch_page() call has no frame available.
+    std::vector<page_id_t> pinned_ids;
+    while (true) {
+        Page* p = bpm_->new_page();
+        if (p == nullptr) {
+            break;
+        }
+        pinned_ids.push_back(p->page_id);
+    }
+
+    Tuple t = make_raw_tuple('X', 10);
+    RID rid{second_pid, 0};
+    EXPECT_FALSE(heap.redo_insert_tuple(t, rid));
+
+    // Cleanup: unpin everything so TearDown()'s BPM destructor can flush
+    // cleanly without leaving any page permanently pinned.
+    for (const page_id_t id : pinned_ids) {
+        bpm_->unpin_page(id, /*is_dirty=*/false);
+    }
+}
+
+// ===========================================================================
+// TableHeapCrashFlush
+// ===========================================================================
+
+/**
+ * @brief Confirms the synchronous flush_page() calls added after each
+ *        TablePage::init() call site mean a freshly created page's header
+ *        survives even when the BufferPoolManager's destructor is skipped
+ *        (simulating a real crash, not a clean shutdown).
+ *
+ * Builds a DiskManager + BufferPoolManager, creates a table heap via
+ * TableHeap::create() (which calls TablePage::init() then, per this fix,
+ * bpm_->flush_page()), then deliberately leaks the BufferPoolManager and
+ * DiskManager (the same non-RAII "skip the destructor" technique used by
+ * tests/concurrency/recovery_test.cpp's simulate_crash() helper) instead of
+ * calling flush_all_pages() via a clean destructor. A FRESH DiskManager +
+ * BufferPoolManager against the same underlying file must then see a
+ * correctly initialized, empty TablePage header (tuple_count == 0) - not
+ * raw zero bytes left over from DiskManager::allocate_page() having only
+ * grown the file, which would misbehave if later treated as a TablePage
+ * (e.g. free_space_ptr == 0 would underflow on the next insert).
+ */
+TEST_F(TableHeapTest, FreshlyCreatedPageHeaderSurvivesSkippedDestructor) {
+    // WHY raw `new`/no destructor call: mirrors recovery_test.cpp's
+    // simulate_crash() pattern exactly - a real crash never runs any
+    // destructor, so flush behaviour must come from explicit flush_page()
+    // calls made during normal operation, not cleanup-time logic.
+    auto* pre_dm = new DiskManager(db_path_.string());
+    auto* pre_bpm = new BufferPoolManager(kPoolSize, pre_dm);
+
+    page_id_t pid = INVALID_PAGE_ID;
+    {
+        TableHeap heap = TableHeap::create(pre_bpm, &pid);
+        (void)heap;
+    }
+    ASSERT_NE(pid, INVALID_PAGE_ID);
+
+    // Deliberately skip delete pre_bpm_/pre_dm - simulating a crash where
+    // neither destructor (and therefore no flush_all_pages()) ever runs.
+    // The page's durability must rest entirely on TableHeap::create()'s
+    // own bpm_->flush_page(pid) call made during init(), not on any
+    // shutdown-time mechanism.
+
+    // Fresh stack against the same underlying file, as if reopening after
+    // a restart.
+    DiskManager post_dm(db_path_.string());
+    BufferPoolManager post_bpm(kPoolSize, &post_dm);
+
+    Page* page = post_bpm.fetch_page(pid);
+    ASSERT_NE(page, nullptr);
+    const TablePage* tp = reinterpret_cast<const TablePage*>(page->data);
+
+    // If the header had never been flushed, tuple_count would read back as
+    // whatever DiskManager::allocate_page() left on disk (zero bytes,
+    // which happens to also decode as tuple_count == 0 - but
+    // free_space_ptr would then ALSO be 0 instead of PAGE_SIZE, which is
+    // the real corruption signal: a future insert would underflow it).
+    EXPECT_EQ(tp->get_tuple_count(), 0u);
+    EXPECT_EQ(tp->get_free_space_remaining(),
+              static_cast<uint32_t>(PAGE_SIZE) - TablePage::HEADER_SIZE);
+    EXPECT_EQ(tp->get_page_id(), pid);
+
+    post_bpm.unpin_page(pid, /*is_dirty=*/false);
 }

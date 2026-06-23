@@ -167,6 +167,37 @@ public:
      */
     bool update_tuple(const Tuple& new_tuple, const RID& rid);
 
+    /**
+     * @brief Re-inserts @p tuple at the exact physical location @p rid, for
+     *        crash recovery's redo pass.
+     *
+     * Unlike insert_tuple() (which scans the chain for free space and
+     * assigns a fresh RID), this fetches rid.page_id directly and delegates
+     * to TablePage::redo_insert_tuple(rid.slot_num, tuple) - the caller
+     * (RecoveryManager) already knows the exact page/slot this row
+     * originally landed at, from the WAL record's own RID, and redo must
+     * land it back there rather than wherever this page's current state
+     * would otherwise assign next.
+     *
+     * rid.page_id is assumed to already exist (DiskManager::allocate_page()
+     * is synchronous - a page_id handed out once is always durably present
+     * on disk, regardless of crash timing), so unlike insert_tuple() this
+     * never allocates a new page itself.
+     *
+     * @param tuple  The tuple to (re-)insert, taken from the WAL record's
+     *               new_tuple field. tuple.get_length() must be > 0.
+     * @param rid    The exact physical location to (re-)insert at, taken
+     *               from the WAL record's own rid.
+     *
+     * @return true if the page could be fetched and
+     *         TablePage::redo_insert_tuple() succeeded (including its own
+     *         already-exists no-op case); false if the page could not be
+     *         fetched, or if TablePage::redo_insert_tuple() itself returned
+     *         false (insufficient free space - should not happen in
+     *         practice, see that method's contract).
+     */
+    bool redo_insert_tuple(const Tuple& tuple, const RID& rid);
+
     // -----------------------------------------------------------------------
     // Chain metadata
     // -----------------------------------------------------------------------

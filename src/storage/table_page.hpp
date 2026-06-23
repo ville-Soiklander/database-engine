@@ -134,6 +134,50 @@ public:
     bool insert_tuple(const Tuple& tuple, uint32_t* slot_num);
 
     /**
+     * @brief Re-inserts a tuple at a specific, previously-recorded slot
+     *        index, for crash recovery's redo pass.
+     *
+     * Unlike insert_tuple() (which always appends at the next sequential
+     * slot, get_tuple_count(), and reports that index back to the
+     * caller), this method takes the target slot index as an input,
+     * because the WAL record being redone already carries the exact RID
+     * (page_id + slot_num) the original insert produced - redo must land
+     * the row back at that same slot, not wherever this page's current
+     * (possibly behind-the-WAL) state would otherwise assign next.
+     *
+     * Idempotent by design, since a redo pass may need to replay a write
+     * whose effects already reached disk before the crash (e.g. via an
+     * earlier, unrelated buffer-pool eviction): if `slot_num` already
+     * exists (`slot_num < get_tuple_count()`), this call is a no-op and
+     * returns true without touching the page - by the invariant that
+     * redo always replays the whole WAL in original chronological order,
+     * an existing slot at this index is assumed to already hold the
+     * correct, identical bytes. Only `slot_num == get_tuple_count()`
+     * (the next slot this page would assign on its own) actually
+     * allocates and writes a new slot, using the same free-space-pointer
+     * mechanics as insert_tuple().
+     *
+     * @param slot_num  The exact slot index to (re-)insert at, taken from
+     *        the WAL record's RID. Must be <= get_tuple_count() - a value
+     *        greater than that would mean an earlier slot on this same
+     *        page was never redone, which violates the forward-replay-
+     *        in-order invariant this method relies on.
+     * @param tuple     The tuple bytes to write, taken from the WAL
+     *        record's `new_tuple` field. tuple.get_length() must be > 0.
+     *
+     * @return true if the slot already existed (no-op) or was freshly
+     *         written; false if `slot_num == get_tuple_count()` but there
+     *         is not enough free space remaining to hold both the tuple
+     *         data and a new slot entry (mirrors insert_tuple()'s same
+     *         failure mode - should never happen in practice during redo,
+     *         since the page held this exact tuple at this exact point in
+     *         its history the first time around).
+     *
+     * @throws std::invalid_argument if `slot_num > get_tuple_count()`.
+     */
+    bool redo_insert_tuple(uint32_t slot_num, const Tuple& tuple);
+
+    /**
      * @brief Reads a tuple from a slot into @p tuple.
      *
      * Copies slot_size bytes from the page frame into tuple's internal

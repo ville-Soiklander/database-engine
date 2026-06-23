@@ -13,6 +13,7 @@
 #include "storage/table_page.hpp"
 
 #include <cstring>
+#include <stdexcept>
 
 namespace minidb {
 
@@ -75,6 +76,60 @@ bool TablePage::insert_tuple(const Tuple& tuple, uint32_t* slot_num) {
     set_slot(count, fsp, tuple.get_length());
     *slot_num = count;
     set_tuple_count(count + 1);
+    set_free_space_ptr(fsp);
+
+    return true;
+}
+
+/**
+ * @brief Re-inserts a tuple at a specific, caller-supplied slot index, used
+ *        only by crash recovery's redo pass.
+ *
+ * WHY this differs from insert_tuple(): the WAL record being redone already
+ * carries the exact slot_num the original insert produced (as part of its
+ * RID), so the slot index is an INPUT here rather than an output. The three-
+ * way branch on slot_num vs. get_tuple_count() reflects redo's forward-
+ * replay-in-order invariant - see this method's declaration in
+ * table_page.hpp for the full contract.
+ *
+ * @param slot_num  The exact slot index to (re-)insert at.
+ * @param tuple     The tuple bytes to write.
+ * @return true if the slot already existed (no-op) or was freshly written;
+ *         false if there is not enough free space for a fresh write.
+ * @throws std::invalid_argument if slot_num > get_tuple_count().
+ */
+bool TablePage::redo_insert_tuple(uint32_t slot_num, const Tuple& tuple) {
+    const uint32_t count = get_tuple_count();
+
+    if (slot_num < count) {
+        // This slot was already redone (or never lost) - by the forward-
+        // replay-in-order invariant, its bytes already match this exact
+        // WAL record, so there is nothing to do.
+        return true;
+    }
+
+    if (slot_num > count) {
+        // A gap would mean an earlier slot on this page was never redone,
+        // which violates the invariant this method relies on - a logic
+        // error in the caller, not a recoverable condition.
+        throw std::invalid_argument(
+            "TablePage::redo_insert_tuple: slot_num is beyond get_tuple_count() "
+            "(an earlier slot on this page was never redone)");
+    }
+
+    // slot_num == count: same mechanics as insert_tuple(), just using the
+    // caller-supplied index instead of reading get_tuple_count() into an
+    // out-parameter (they are equal in this branch).
+    const uint32_t needed = tuple.get_length() + SLOT_SIZE;
+    if (get_free_space_remaining() < needed) {
+        return false;
+    }
+
+    const uint32_t fsp = get_free_space_ptr() - tuple.get_length();
+    std::memcpy(data_ + fsp, tuple.get_data(), tuple.get_length());
+
+    set_slot(slot_num, fsp, tuple.get_length());
+    set_tuple_count(slot_num + 1);
     set_free_space_ptr(fsp);
 
     return true;

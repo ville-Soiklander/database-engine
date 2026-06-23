@@ -444,6 +444,10 @@ TableInfo* Catalog::create_table(const std::string& name, const Schema& schema) 
     // it must eventually be flushed for the allocation and its valid empty
     // TablePage header to be durable, as documented on create_table.
     bpm_->unpin_page(first_page_id, /*is_dirty=*/true);
+    // Flush immediately so this page's header survives a crash before any
+    // later flush - see RecoveryManager's docs on why table-row redo
+    // depends on this.
+    bpm_->flush_page(first_page_id);
 
     // Persist the new table-set to the on-disk system catalog (page 1+) so
     // that a future process restart (and RecoveryManager::recover(), which

@@ -7,7 +7,8 @@
 namespace minidb {
 
 /**
- * @brief ARIES-style crash recovery: analysis + undo passes over the WAL.
+ * @brief ARIES-style crash recovery: analysis + redo + undo passes over the
+ *        WAL, for table-row data.
  *
  * Intended to run exactly once, at startup, after LogManager/Catalog/
  * BufferPoolManager have been constructed against an existing database's
@@ -15,39 +16,65 @@ namespace minidb {
  * database that is concurrently being written to is out of scope and would
  * race with this class's own table mutations.
  *
- * ## Scope: undo-only, no redo pass
+ * ## Scope: table-row redo + undo; no index (B+Tree) redo yet
  *
  * A full ARIES recovery has three passes: analysis (figure out which
  * transactions were active at crash time), redo (replay every operation -
  * committed or not - so every page reflects the WAL exactly, "repeating
  * history"), and undo (roll back the transactions that never committed).
- * This class implements only analysis and undo. Redo is deliberately out of
- * scope this round:
+ * This class implements all three for table-row data (`Insert`/`Update`/
+ * `Delete` `LogRecord`s, replayed against `TablePage`s via `Catalog`-resolved
+ * `TableInfo`s). It does **not** yet redo B+Tree index structural changes
+ * (page splits, internal-node updates, coalesce/redistribute on removal) -
+ * an index's on-disk pages can still end up inconsistent after a real crash
+ * (one that does not reach `BufferPoolManager`'s clean-shutdown
+ * `flush_all_pages()`), since `BPlusTree` does not yet write any WAL records
+ * of its own. This is a deliberately scoped, separate follow-up - it would
+ * need WAL logging threaded through every `BPlusTree` mutation, not just a
+ * new low-level read/write primitive the way table-row redo needed.
  *
- *  - `BufferPoolManager`'s destructor already calls `flush_all_pages()` on
- *    an ordinary (non-crash) shutdown, so every committed (and, for that
- *    matter, every uncommitted) change already on a page is durable by the
- *    time a clean process exit completes.
- *  - The only scenario redo would actually help with is: a transaction
- *    committed (its LogRecords are durably flushed - see
- *    `TransactionManager::commit()`), but the process was killed before
- *    `BufferPoolManager` flushed the data page(s) that commit's executor
- *    had dirtied. Reconstructing that page from the WAL would require a new
- *    low-level `TablePage` capability to write a tuple at an exact,
- *    possibly not-yet-allocated slot/page - a meaningfully larger change to
- *    the Phase 1/2 storage layer. **This is therefore a known, accepted
- *    limitation: a crash between a transaction's commit and its dirtied
- *    pages' next flush can lose that transaction's effect.**
- *  - Undo, by contrast, only ever needs to fix up data that is already
- *    physically present on a page (a row that should not have been there,
- *    or should still hold its old value) - it never needs to materialize a
- *    row that never reached disk at all. If an uncommitted write never made
- *    it to disk before the crash, undoing it against the current on-disk
- *    state is naturally a safe no-op (the row to "remove" or "restore" is
- *    already absent/unchanged) - undo needs no new storage-layer
- *    capability, just the same TableHeap-level operations
- *    `ExecutorEngine::undo_write_record()` already performs for an explicit
- *    ROLLBACK.
+ * ## Why table-row redo needed a new low-level TablePage capability
+ *
+ * `DiskManager::allocate_page()` is synchronous - the page's bytes (zero-
+ * filled) are durably on disk the moment a `page_id` is handed out, before
+ * `BufferPoolManager::new_page()` even returns. But `TablePage::init()`
+ * (which writes that page's header - `prev_page_id`/`next_page_id`/
+ * `free_space_ptr`/`tuple_count`) and every later `insert_tuple()`/
+ * `update_tuple()`/`mark_delete()` call all go through the ordinary buffered
+ * path (modify the in-memory frame, mark it dirty, flush only later/lazily)
+ * - so a real crash (not a clean shutdown) can leave a page on disk as
+ * literal zero bytes even though it was already `init()`'d and had rows
+ * inserted into it in memory.
+ *
+ * To make table-row redo well-defined without having to distinguish "this
+ * page was never `init()`'d" from "this page's `init()` header was lost in
+ * a crash" (the same zero-fill ambiguity `Catalog`'s own page 1 handling
+ * already had to solve), `TableHeap::create()`, `TableHeap::insert_tuple()`'s
+ * page-chaining branch, and `Catalog::create_table()` now each call
+ * `BufferPoolManager::flush_page()` immediately after `TablePage::init()` -
+ * making page *structure* formation synchronously durable, the same way
+ * page *allocation* already was. Every page a transaction could possibly
+ * write a row into is therefore always already validly `init()`'d on disk
+ * by the time any row data is written to it, regardless of crash timing -
+ * so redo only ever needs to replay row-level operations
+ * (`TablePage::redo_insert_tuple()`/`update_tuple()`/`mark_delete()`), never
+ * page-structural ones.
+ *
+ * ## Redo pass: replays the *entire* WAL, winners and losers alike
+ *
+ * `redo_pass()` runs before `undo_pass()` and replays every `Insert`/
+ * `Update`/`Delete` record in the WAL, in original chronological (LSN)
+ * order, regardless of whether the record's transaction ultimately
+ * committed - this is the classic ARIES "repeat history" principle. A
+ * loser transaction's writes are redone here and then immediately undone
+ * again by `undo_pass()` afterward; the net effect is correct (as if the
+ * loser's writes never reached disk at all) and avoids `redo_pass()` having
+ * to reason about which records belong to a winner versus a loser - that
+ * classification is `undo_pass()`'s concern alone. Each individual redo
+ * operation is idempotent (see `TablePage::redo_insert_tuple()`'s
+ * contract), so replaying a record whose effect already reached disk before
+ * the crash (e.g. via an unrelated buffer-pool eviction) is always a safe
+ * no-op.
  *
  * ## What counts as a "loser" transaction
  *
@@ -95,33 +122,87 @@ public:
     explicit RecoveryManager(LogManager* log_manager, Catalog* catalog, BufferPoolManager* bpm);
 
     /**
-     * @brief Runs analysis then undo over the entire WAL file.
+     * @brief Runs analysis, then redo, then undo over the entire WAL file.
      *
      * Call once, at startup, before any new statement is executed against
-     * this database. Safe to call on a WAL with no loser transactions at
-     * all (e.g. a database that was always shut down cleanly) - both passes
-     * simply do nothing in that case.
+     * this database. Safe to call on a WAL with no records at all (e.g. a
+     * database that was always shut down cleanly) - all three passes simply
+     * do nothing in that case.
      */
     void recover();
 
 private:
     /**
-     * @brief Reads the WAL and determines which transactions are losers.
+     * @brief Reads the WAL once and populates both `all_writes_` (every
+     *        Insert/Delete/Update record, for redo_pass()) and
+     *        `loser_writes_` (only loser transactions' records, for
+     *        undo_pass()).
      *
      * Reads every record via `log_manager_->read_all_records()`, in LSN
-     * (chronological) order, and, per `txn_id`: records every Insert/
-     * Delete/Update record it sees (in order) into `loser_writes_`, and
-     * removes a `txn_id` from consideration entirely the moment a `Commit`
-     * record for it is seen (a winner's writes are never undone, so there
-     * is no need to keep them buffered). An `Abort` record does NOT remove
-     * a `txn_id` from `loser_writes_` - see this class's docs on why an
-     * aborted transaction is still a loser for this pass's purposes.
+     * (chronological) order. Appends every Insert/Delete/Update record to
+     * `all_writes_` unconditionally (regardless of which transaction it
+     * belongs to or whether that transaction ultimately committed) - see
+     * redo_pass()'s docs for why winners and losers are treated identically
+     * there. Separately, per `txn_id`: also records the same record into
+     * `loser_writes_`, and removes a `txn_id` from `loser_writes_` entirely
+     * the moment a `Commit` record for it is seen (a winner's writes are
+     * never undone, so there is no need to keep them buffered there). An
+     * `Abort` record does NOT remove a `txn_id` from `loser_writes_` - see
+     * this class's docs on why an aborted transaction is still a loser for
+     * this pass's purposes.
      *
-     * Populates `loser_writes_` for undo_pass() to consume. Leaves
-     * `loser_writes_` empty (and undo_pass() a no-op) if every transaction
-     * in the WAL committed.
+     * Populates `all_writes_` for redo_pass() and `loser_writes_` for
+     * undo_pass() to consume. Leaves both empty (and both later passes a
+     * no-op) if the WAL contains no write records at all.
      */
     void analysis_pass();
+
+    /**
+     * @brief Replays every record in `all_writes_`, in original
+     *        chronological (LSN) order, against the real table data.
+     *
+     * Implements the classic ARIES "repeat history" principle: every
+     * Insert/Update/Delete in the WAL is redone exactly once, in the order
+     * it originally happened, regardless of whether its transaction
+     * committed - see this class's "Redo pass" docs for why this is correct
+     * even for loser transactions (undo_pass() removes their effects again
+     * immediately afterward). Each record is replayed via
+     * `redo_write_record()`. Unlike undo_pass()'s per-transaction
+     * `rid_remap`, no remapping is needed here: redo always lands a row
+     * back at the exact RID its own WAL record carries
+     * (`TablePage::redo_insert_tuple()` is keyed directly on slot index),
+     * so there is no equivalent of undo's delete-then-reinsert RID
+     * relocation problem.
+     *
+     * Must run after analysis_pass() has populated `all_writes_`, and
+     * before undo_pass() (so a loser's redone-then-undone writes net out
+     * correctly, and so undo_pass() never has to undo a write that redo
+     * hasn't applied yet).
+     */
+    void redo_pass();
+
+    /**
+     * @brief Replays a single LogRecord's effect onto the real table data,
+     *        for redo_pass().
+     *
+     * - Insert: `TablePage::redo_insert_tuple(record.rid.slot_num,
+     *   record.new_tuple)` on the page `record.rid.page_id`.
+     * - Update: `TablePage::update_tuple(record.new_tuple,
+     *   record.rid.slot_num)` - the slot already exists (its Insert record
+     *   was necessarily redone earlier in this same forward pass), so no
+     *   new TablePage capability is needed here.
+     * - Delete: `TablePage::mark_delete(record.rid.slot_num)` - likewise
+     *   already exists.
+     *
+     * Resolves `record.table_name` via `catalog_` to find the `TableInfo`
+     * (and thus the `BufferPoolManager` page) the record's `rid` refers to,
+     * exactly as `undo_write_record()` does. Unlike `undo_write_record()`,
+     * this method does not touch any index - see this class's class-level
+     * docs on why B+Tree redo is a separate, not-yet-implemented follow-up.
+     *
+     * @param record One Insert/Delete/Update record from `all_writes_`.
+     */
+    void redo_write_record(const LogRecord& record);
 
     /**
      * @brief Undoes every loser transaction's writes, reverse-LSN order.
@@ -135,7 +216,9 @@ private:
      * delete-then-reinsert RID-relocation boundary a live ROLLBACK's can -
      * see that method's docs for the full explanation).
      *
-     * Must run after analysis_pass() has populated `loser_writes_`.
+     * Must run after analysis_pass() has populated `loser_writes_`, and
+     * after redo_pass() has finished replaying `all_writes_` (see
+     * redo_pass()'s docs for why this ordering matters).
      */
     void undo_pass();
 
@@ -166,6 +249,16 @@ private:
     LogManager* log_manager_;
     Catalog* catalog_;
     BufferPoolManager* bpm_;
+
+    /**
+     * @brief Every Insert/Delete/Update record in the WAL, in original
+     *        chronological (LSN) order, regardless of transaction outcome.
+     *
+     * Populated by analysis_pass(), consumed (and replayed forward, exactly
+     * once each) by redo_pass(). Includes both winners' and losers'
+     * records - see redo_pass()'s docs for why this is correct.
+     */
+    std::vector<LogRecord> all_writes_;
 
     /**
      * @brief Each loser transaction's Insert/Delete/Update records, in the

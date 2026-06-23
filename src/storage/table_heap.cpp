@@ -74,6 +74,11 @@ TableHeap TableHeap::create(BufferPoolManager* bpm, page_id_t* out_first_page_id
     // predecessor, so the prev pointer is left as the sentinel value.
     tp->init(pid, INVALID_PAGE_ID);
     bpm->unpin_page(pid, /*is_dirty=*/true);
+    // Flush immediately so this page's header survives a crash before any
+    // later flush - see RecoveryManager's docs on why table-row redo
+    // depends on this (DiskManager::allocate_page() is synchronous, but
+    // TablePage::init()'s header write is not, unless flushed here).
+    bpm->flush_page(pid);
     *out_first_page_id = pid;
     return TableHeap(bpm, pid);
 }
@@ -133,6 +138,10 @@ bool TableHeap::insert_tuple(const Tuple& tuple, RID* rid) {
             // prev pointer = cur_pid (the old tail).
             TablePage* new_tp = reinterpret_cast<TablePage*>(new_page->data);
             new_tp->init(new_pid, cur_pid);
+            // Flush immediately so this page's header survives a crash
+            // before any later flush - see RecoveryManager's docs on why
+            // table-row redo depends on this.
+            bpm_->flush_page(new_pid);
 
             // Link the old tail page to the new page.
             // WHY re-fetch after new_page(): new_page() may evict frames,
@@ -249,6 +258,38 @@ bool TableHeap::update_tuple(const Tuple& new_tuple, const RID& rid) {
     TablePage* tp = reinterpret_cast<TablePage*>(page->data);
     bool ok = tp->update_tuple(new_tuple, rid.slot_num);
     bpm_->unpin_page(rid.page_id, /*is_dirty=*/ok);
+    return ok;
+}
+
+/**
+ * @brief Re-inserts @p tuple at the exact physical location @p rid, for
+ *        crash recovery's redo pass.
+ *
+ * Unlike insert_tuple(), this never scans the chain or allocates a new
+ * page: rid.page_id is assumed to already exist on disk (page ids are
+ * handed out synchronously by DiskManager::allocate_page()), so the page
+ * is fetched directly and the call is delegated to
+ * TablePage::redo_insert_tuple(), which itself handles the idempotent
+ * already-exists case.
+ *
+ * @param tuple  Tuple to (re-)insert, from the WAL record's new_tuple field.
+ * @param rid    Exact physical location to (re-)insert at.
+ * @return true if the page was fetched and TablePage::redo_insert_tuple()
+ *         succeeded (including its no-op case); false if the page could
+ *         not be fetched or the TablePage-level call itself failed.
+ */
+bool TableHeap::redo_insert_tuple(const Tuple& tuple, const RID& rid) {
+    Page* page = bpm_->fetch_page(rid.page_id);
+    if (page == nullptr) {
+        return false;
+    }
+    TablePage* tp = reinterpret_cast<TablePage*>(page->data);
+    bool ok = tp->redo_insert_tuple(rid.slot_num, tuple);
+    // WHY always unpin dirty=true: a redundant flush of an unchanged page
+    // (the no-op "slot already existed" case) is harmless, and this keeps
+    // the call simple without needing to distinguish "no-op" from "freshly
+    // written" at this layer.
+    bpm_->unpin_page(rid.page_id, /*is_dirty=*/true);
     return ok;
 }
 

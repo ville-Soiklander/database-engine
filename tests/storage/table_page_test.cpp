@@ -14,11 +14,13 @@
  *  - TablePageDelete     (4 tests)  — mark_delete() / apply_delete()
  *  - TablePageUpdate     (3 tests)  — update_tuple() behaviour
  *  - TablePageIteration  (3 tests)  — get_first/next_valid_tuple_index()
+ *  - TablePageRedoInsert (5 tests)  — redo_insert_tuple() behaviour
  */
 
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 #include "common/config.hpp"
@@ -482,4 +484,119 @@ TEST(TablePageIteration, NextValidSkipsDeleted) {
 
     // No slot after 2 is valid.
     EXPECT_EQ(tp->get_next_valid_tuple_index(2), UINT32_MAX);
+}
+
+// ---------------------------------------------------------------------------
+// Suite: TablePageRedoInsert
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief redo_insert_tuple() at slot_num == get_tuple_count() on a fresh,
+ *        empty page inserts the tuple successfully and is readable back.
+ */
+TEST(TablePageRedoInsert, InsertsAtNextSlotOnEmptyPage) {
+    std::unique_ptr<char[]> buf;
+    TablePage* tp = make_page(1, INVALID_PAGE_ID, buf);
+
+    Tuple t = make_raw_tuple('R', 20);
+    ASSERT_EQ(tp->get_tuple_count(), 0u);
+    EXPECT_TRUE(tp->redo_insert_tuple(0, t));
+    EXPECT_EQ(tp->get_tuple_count(), 1u);
+
+    Tuple out;
+    ASSERT_TRUE(tp->get_tuple(0, &out));
+    EXPECT_EQ(out.get_length(), t.get_length());
+    EXPECT_EQ(std::memcmp(out.get_data(), t.get_data(), t.get_length()), 0);
+}
+
+/**
+ * @brief Calling redo_insert_tuple() again at an already-existing slot with
+ *        the same tuple bytes is an idempotent no-op (still returns true,
+ *        page content is unchanged).
+ */
+TEST(TablePageRedoInsert, IdempotentOnExistingSlot) {
+    std::unique_ptr<char[]> buf;
+    TablePage* tp = make_page(1, INVALID_PAGE_ID, buf);
+
+    Tuple t = make_raw_tuple('R', 20);
+    ASSERT_TRUE(tp->redo_insert_tuple(0, t));
+
+    const uint32_t count_before = tp->get_tuple_count();
+    const uint32_t free_before = tp->get_free_space_remaining();
+
+    // Re-apply the same WAL record: must be a true no-op.
+    EXPECT_TRUE(tp->redo_insert_tuple(0, t));
+
+    EXPECT_EQ(tp->get_tuple_count(), count_before);
+    EXPECT_EQ(tp->get_free_space_remaining(), free_before);
+
+    Tuple out;
+    ASSERT_TRUE(tp->get_tuple(0, &out));
+    EXPECT_EQ(std::memcmp(out.get_data(), t.get_data(), t.get_length()), 0);
+}
+
+/**
+ * @brief redo_insert_tuple() with slot_num strictly greater than
+ *        get_tuple_count() throws std::invalid_argument — this would mean
+ *        an earlier slot on this page was never redone.
+ */
+TEST(TablePageRedoInsert, ThrowsOnGapAboveTupleCount) {
+    std::unique_ptr<char[]> buf;
+    TablePage* tp = make_page(1, INVALID_PAGE_ID, buf);
+
+    Tuple t = make_raw_tuple('R', 20);
+    EXPECT_THROW(tp->redo_insert_tuple(1, t), std::invalid_argument);
+}
+
+/**
+ * @brief A sequence of redo_insert_tuple() calls at slot 0, 1, 2 (each
+ *        exactly matching get_tuple_count() at the time) builds up a
+ *        3-row page correctly, readable back via get_tuple() for each slot.
+ */
+TEST(TablePageRedoInsert, SequentialRedoBuildsUpPage) {
+    std::unique_ptr<char[]> buf;
+    TablePage* tp = make_page(1, INVALID_PAGE_ID, buf);
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        Tuple t = make_raw_tuple(static_cast<char>('A' + i), 10);
+        ASSERT_TRUE(tp->redo_insert_tuple(i, t));
+    }
+    EXPECT_EQ(tp->get_tuple_count(), 3u);
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        Tuple out;
+        ASSERT_TRUE(tp->get_tuple(i, &out));
+        EXPECT_EQ(out.get_length(), 10u);
+        EXPECT_EQ(out.get_data()[0], static_cast<char>('A' + i));
+    }
+}
+
+/**
+ * @brief redo_insert_tuple() returns false when there is genuinely not
+ *        enough free space remaining for a fresh write at
+ *        slot_num == get_tuple_count(), mirroring insert_tuple()'s same
+ *        failure mode.
+ */
+TEST(TablePageRedoInsert, ReturnsFalseWhenPageFull) {
+    std::unique_ptr<char[]> buf;
+    TablePage* tp = make_page(1, INVALID_PAGE_ID, buf);
+
+    // Fill the page with large tuples via the ordinary insert_tuple(), just
+    // like TablePageInsert.InsertFull, until no more space remains.
+    constexpr uint32_t TUPLE_BYTES = 100;
+    uint32_t slot = 0;
+    uint32_t inserted = 0;
+    while (true) {
+        Tuple t = make_raw_tuple('F', TUPLE_BYTES);
+        if (!tp->insert_tuple(t, &slot)) {
+            break;
+        }
+        ++inserted;
+    }
+    ASSERT_GT(inserted, 0u);
+
+    // The next slot (== current tuple_count) cannot fit: redo must report
+    // false rather than corrupt the page.
+    Tuple overflow = make_raw_tuple('O', TUPLE_BYTES);
+    EXPECT_FALSE(tp->redo_insert_tuple(tp->get_tuple_count(), overflow));
 }

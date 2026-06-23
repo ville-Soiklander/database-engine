@@ -1,7 +1,7 @@
 /**
  * @file recovery_test.cpp
- * @brief Integration tests for RecoveryManager's ARIES-style undo-only crash
- *        recovery (analysis pass + undo pass over the WAL).
+ * @brief Integration tests for RecoveryManager's ARIES-style crash recovery
+ *        (analysis pass + redo pass + undo pass over the WAL).
  *
  * This file builds the SAME full stack as
  * tests/concurrency/executor_transaction_integration_test.cpp /
@@ -881,4 +881,286 @@ TEST_F(RecoveryTest, LoserPureDeleteIsUndoneByReinsertingOriginalRow) {
     TableInfo* table = post_catalog_->get_table("accounts");
     EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 15);
     EXPECT_EQ(rows[0].get_value(&table->schema, 1).get_integer(), 1500);
+}
+
+// ===========================================================================
+// 13. A committed INSERT whose page was NEVER flushed survives recovery via
+//     redo - the headline scenario the old undo-only RecoveryManager could
+//     never have recovered
+// ===========================================================================
+
+/**
+ * @brief A row INSERTed and COMMITted before the crash - so its WAL Insert
+ *        and Commit records are durable - but with NO explicit flush of the
+ *        buffer pool at all (and a buffer pool large enough that no
+ *        eviction happens either), so the data page holding that row is
+ *        still only sitting dirty in memory at the moment of the simulated
+ *        crash. Confirms redo_pass() reconstructs the row from the WAL even
+ *        though it never reached disk before the crash - the old undo-only
+ *        RecoveryManager had no mechanism to recover this case at all (a
+ *        winner transaction's writes were simply never touched by either
+ *        pass), since only undo existed and undo only ever removes rows.
+ */
+TEST_F(RecoveryTest, CommittedInsertNeverFlushedIsReconstructedByRedo) {
+    build_pre_crash_stack(/*pool_size=*/50);
+
+    // Make sure the table's own creation (system catalog page + first heap
+    // page init()) is durable first, so this test isolates the ROW's
+    // missing flush specifically - not the table's own existence.
+    pre_bpm_->flush_all_pages();
+
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (16, 1600);");
+    // Deliberately flush only the WAL (so the Insert+Commit records are
+    // durable), never the buffer pool - the row's page is still purely
+    // in-memory, dirty, at the simulated crash point.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    std::vector<Tuple> rows = post_engine_->execute("SELECT * FROM accounts WHERE id = 16;");
+    ASSERT_EQ(rows.size(), 1u) << "redo_pass() must reconstruct a committed row never flushed before the crash";
+    TableInfo* table = post_catalog_->get_table("accounts");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 1).get_integer(), 1600);
+}
+
+// ===========================================================================
+// 14. Multiple committed INSERTs on the same never-flushed page are all
+//     reconstructed by redo
+// ===========================================================================
+
+/**
+ * @brief Three separate committed transactions, each inserting one row onto
+ *        what ends up being the SAME table page, with that page never
+ *        flushed before the simulated crash. Confirms redo_insert_tuple()'s
+ *        sequential slot-matching behavior is correct across multiple
+ *        records replayed against the same page in order.
+ */
+TEST_F(RecoveryTest, MultipleCommittedInsertsOnSameUnflushedPageAreReconstructed) {
+    build_pre_crash_stack(/*pool_size=*/50);
+    pre_bpm_->flush_all_pages();
+
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (17, 1700);");
+    pre_engine_->execute("COMMIT;");
+
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (18, 1800);");
+    pre_engine_->execute("COMMIT;");
+
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (19, 1900);");
+    pre_engine_->execute("COMMIT;");
+
+    // Flush only the WAL - all three rows' pages stay purely in-memory.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    TableInfo* table = post_catalog_->get_table("accounts");
+    std::vector<Tuple> row17 = post_engine_->execute("SELECT * FROM accounts WHERE id = 17;");
+    ASSERT_EQ(row17.size(), 1u);
+    EXPECT_EQ(row17[0].get_value(&table->schema, 1).get_integer(), 1700);
+
+    std::vector<Tuple> row18 = post_engine_->execute("SELECT * FROM accounts WHERE id = 18;");
+    ASSERT_EQ(row18.size(), 1u);
+    EXPECT_EQ(row18[0].get_value(&table->schema, 1).get_integer(), 1800);
+
+    std::vector<Tuple> row19 = post_engine_->execute("SELECT * FROM accounts WHERE id = 19;");
+    ASSERT_EQ(row19.size(), 1u);
+    EXPECT_EQ(row19[0].get_value(&table->schema, 1).get_integer(), 1900);
+}
+
+// ===========================================================================
+// 15. A committed UPDATE whose page was never flushed shows the UPDATED
+//     value after recovery
+// ===========================================================================
+
+/**
+ * @brief Insert+commit a row, then in a SEPARATE committed transaction
+ *        UPDATE it, with the crash happening before the page reflecting
+ *        that update is ever flushed. Confirms the row shows the UPDATED
+ *        value after recovery (redo_pass() replays the Update record),
+ *        not the original INSERT value.
+ */
+TEST_F(RecoveryTest, CommittedUpdateNeverFlushedShowsUpdatedValueAfterRecovery) {
+    build_pre_crash_stack(/*pool_size=*/50);
+
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (20, 2000);");
+    pre_engine_->execute("COMMIT;");
+    // This first commit's own flush rule already makes the INSERT durable -
+    // explicit flush here too just for a deterministic starting point.
+    pre_bpm_->flush_all_pages();
+
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("UPDATE accounts SET balance = 2001 WHERE id = 20;");
+    pre_engine_->execute("COMMIT;");
+    // Flush only the WAL - the UPDATE's effect on the page stays purely
+    // in-memory, dirty, at the simulated crash point.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    std::vector<Tuple> rows = post_engine_->execute("SELECT * FROM accounts WHERE id = 20;");
+    ASSERT_EQ(rows.size(), 1u);
+    TableInfo* table = post_catalog_->get_table("accounts");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 1).get_integer(), 2001)
+        << "redo_pass() must replay the committed UPDATE, not leave the original INSERT value";
+}
+
+// ===========================================================================
+// 16. A committed DELETE whose page was never flushed leaves the row GONE
+//     after recovery
+// ===========================================================================
+
+/**
+ * @brief Insert+commit a row, then in a SEPARATE committed transaction
+ *        DELETE it, with the crash happening before the page reflecting
+ *        that delete is ever flushed. Confirms the row is GONE after
+ *        recovery - not still present from a stale on-disk page state -
+ *        proving redo_pass() replays the Delete record too.
+ */
+TEST_F(RecoveryTest, CommittedDeleteNeverFlushedLeavesRowGoneAfterRecovery) {
+    build_pre_crash_stack(/*pool_size=*/50);
+
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (21, 2100);");
+    pre_engine_->execute("COMMIT;");
+    pre_bpm_->flush_all_pages();
+
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("DELETE FROM accounts WHERE id = 21;");
+    pre_engine_->execute("COMMIT;");
+    // Flush only the WAL - the page's slot is still marked non-deleted in
+    // the on-disk image at the simulated crash point.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    std::vector<Tuple> rows = post_engine_->execute("SELECT * FROM accounts WHERE id = 21;");
+    EXPECT_TRUE(rows.empty())
+        << "redo_pass() must replay the committed DELETE, even though the on-disk page predates it";
+}
+
+// ===========================================================================
+// 17. A winner and a loser INSERT on the same never-flushed page: the
+//     winner survives, the loser does not - proving redo-then-undo ordering
+// ===========================================================================
+
+/**
+ * @brief The single most important test in this file: one committed INSERT
+ *        (row A) and one uncommitted/loser INSERT (row B, no Commit record
+ *        at all), both landing on the SAME table page, with that page never
+ *        flushed before the simulated crash. After recovery: row A must be
+ *        present (reconstructed by redo_pass(), since its Insert+Commit
+ *        records are both in the WAL) and row B must be ABSENT (also
+ *        reconstructed by redo_pass() - "repeat history" replays losers'
+ *        writes too - but then correctly removed again by undo_pass(),
+ *        since row B's transaction never committed). This directly
+ *        exercises the documented design: redo_pass() does not distinguish
+ *        winners from losers, and undo_pass() running strictly AFTER
+ *        redo_pass() is what makes a loser's net effect correctly vanish
+ *        even when its write was never durable in the first place.
+ */
+TEST_F(RecoveryTest, MixedWinnerAndLoserInsertOnSameUnflushedPageNetCorrectly) {
+    build_pre_crash_stack(/*pool_size=*/50);
+    pre_bpm_->flush_all_pages();
+
+    // Row A: a committed INSERT (the winner).
+    pre_engine_->execute("BEGIN;");
+    pre_engine_->execute("INSERT INTO accounts (id, balance) VALUES (22, 2200);");
+    pre_engine_->execute("COMMIT;");
+
+    // Row B: an uncommitted INSERT (the loser) - same engine's next implicit
+    // transaction would conflict with an open BEGIN, so a second engine
+    // sharing the same pre-crash stack drives this one, matching this
+    // file's existing multi-loser test pattern.
+    ExecutorEngine second_engine(pre_catalog_, pre_bpm_, pre_txn_manager_);
+    second_engine.execute("BEGIN;");
+    second_engine.execute("INSERT INTO accounts (id, balance) VALUES (23, 2300);");
+    // Deliberately never committed/rolled back.
+
+    // Flush only the WAL - both rows' shared page stays purely in-memory,
+    // dirty, at the simulated crash point. Row A's Insert+Commit records
+    // and row B's Begin+Insert (no Commit) records are all made durable by
+    // this single flush.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    TableInfo* table = post_catalog_->get_table("accounts");
+    std::vector<Tuple> winner = post_engine_->execute("SELECT * FROM accounts WHERE id = 22;");
+    ASSERT_EQ(winner.size(), 1u) << "the committed row must be reconstructed by redo_pass()";
+    EXPECT_EQ(winner[0].get_value(&table->schema, 1).get_integer(), 2200);
+
+    std::vector<Tuple> loser = post_engine_->execute("SELECT * FROM accounts WHERE id = 23;");
+    EXPECT_TRUE(loser.empty())
+        << "the uncommitted row must be redone then immediately undone again, netting out absent";
+}
+
+// ===========================================================================
+// 18. A brand-new table's first committed INSERT survives recovery even
+//     though only its TablePage::init() header (not the row data) was made
+//     synchronously durable
+// ===========================================================================
+
+/**
+ * @brief Confirms the synchronous-flush fix (TableHeap::create()/
+ *        Catalog::create_table() flushing immediately after
+ *        TablePage::init()) and the new TableHeap::redo_insert_tuple()
+ *        mechanism work correctly TOGETHER, end-to-end: a freshly created
+ *        table's first page header is durable the instant the table is
+ *        created (thanks to the synchronous-flush fix), but the row this
+ *        test inserts into that page is never itself flushed before the
+ *        simulated crash. Recovery must still reconstruct the row.
+ */
+TEST_F(RecoveryTest, FreshTableFirstCommittedInsertSurvivesUnflushedRowData) {
+    pre_disk_manager_ = new DiskManager(db_path_.string());
+    pre_bpm_          = new BufferPoolManager(/*pool_size=*/50, pre_disk_manager_);
+    pre_catalog_      = new Catalog(pre_bpm_);
+    pre_log_manager_  = new LogManager(wal_path_.string());
+    pre_lock_manager_ = new LockManager();
+    pre_txn_manager_  = new TransactionManager(pre_log_manager_, pre_lock_manager_);
+
+    // Create a brand-new table here (rather than relying on
+    // build_pre_crash_stack()'s "accounts" table) so this test's table
+    // creation and first row INSERT are clearly the only two things that
+    // happen before the simulated crash. Catalog::create_table() already
+    // flushes the new table's first page synchronously after init() (the
+    // prerequisite fix this test is verifying interoperates correctly).
+    Schema widgets_schema(std::vector<Column>{
+        Column{"id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true},
+        Column{"qty", TypeId::INTEGER, /*nullable=*/true, /*primary_key=*/false},
+    });
+    ASSERT_NE(pre_catalog_->create_table("widgets", widgets_schema), nullptr);
+    // create_table() synchronously flushes the new table's own first page
+    // (the prerequisite fix this test exercises), but the SYSTEM CATALOG
+    // page (page 1, holding the table-name-to-first_page_id mapping itself)
+    // is only marked dirty, not flushed, by persist_catalog() - so the
+    // post-crash Catalog must still be able to discover "widgets" exists at
+    // all. Flushing it here keeps this test's focus on the table's OWN row
+    // data durability, matching the same prerequisite step every other test
+    // in this file relies on for its table's continued discoverability.
+    pre_bpm_->flush_all_pages();
+
+    pre_engine_ = new ExecutorEngine(pre_catalog_, pre_bpm_, pre_txn_manager_);
+    pre_engine_->execute("INSERT INTO widgets (id, qty) VALUES (1, 42);");
+    // Flush only the WAL - the row's data is never itself flushed, but the
+    // page's init() header already reached disk synchronously when the
+    // table was created above.
+    pre_log_manager_->flush(std::numeric_limits<lsn_t>::max());
+
+    simulate_crash();
+    build_post_crash_stack_and_recover(/*pool_size=*/50);
+
+    std::vector<Tuple> rows = post_engine_->execute("SELECT * FROM widgets WHERE id = 1;");
+    ASSERT_EQ(rows.size(), 1u) << "the row must be reconstructed even though only the page header, not "
+                                  "the row data, was synchronously durable";
+    TableInfo* table = post_catalog_->get_table("widgets");
+    EXPECT_EQ(rows[0].get_value(&table->schema, 1).get_integer(), 42);
 }

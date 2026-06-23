@@ -50,11 +50,17 @@ RecoveryManager::RecoveryManager(LogManager* log_manager, Catalog* catalog, Buff
     : log_manager_(log_manager), catalog_(catalog), bpm_(bpm) {}
 
 void RecoveryManager::recover() {
-    // Analysis must finish populating loser_writes_ before undo consumes it
-    // - see this class's docs for why these two passes run in this fixed
-    // order (undo_pass() has nothing to do until analysis_pass() has
-    // classified every transaction in the WAL as a winner or a loser).
+    // Fixed three-pass order: analysis must finish populating all_writes_/
+    // loser_writes_ before either redo_pass() or undo_pass() consumes them,
+    // and redo_pass() must run before undo_pass() so that a loser
+    // transaction's writes are first redone (repeating history exactly, the
+    // classic ARIES principle) and then immediately undone again - the net
+    // effect nets out correctly only in that order. Running undo_pass()
+    // first would have nothing to undo yet (redo_pass() hasn't applied
+    // anything to the real pages), and could even race against redo_pass()
+    // re-applying a write undo just removed.
     analysis_pass();
+    redo_pass();
     undo_pass();
 }
 
@@ -80,6 +86,12 @@ void RecoveryManager::analysis_pass() {
             case LogRecordType::Insert:
             case LogRecordType::Delete:
             case LogRecordType::Update:
+                // Every row-mutation record is unconditionally appended to
+                // all_writes_, regardless of which transaction it belongs
+                // to or whether that transaction ultimately committed -
+                // redo_pass() replays winners and losers alike (see this
+                // class's "Redo pass" docs for why).
+                all_writes_.push_back(record);
                 // Append this write to the transaction's buffered write
                 // list, creating the entry if it is somehow missing (same
                 // operator[] safety as above).
@@ -104,6 +116,73 @@ void RecoveryManager::analysis_pass() {
                 // (see this class's "No checkpoint support" doc).
                 break;
         }
+    }
+}
+
+void RecoveryManager::redo_pass() {
+    // all_writes_ is already in original chronological (LSN) order - it was
+    // appended to, in a single forward pass over log_manager_->
+    // read_all_records(), by analysis_pass(). Replaying it forward here, in
+    // that same order, implements the classic ARIES "repeat history"
+    // principle: every Insert/Update/Delete is redone exactly once,
+    // regardless of whether its own transaction ultimately committed (see
+    // this class's "Redo pass" docs for why a loser's writes are redone
+    // here too, then undone again immediately afterward by undo_pass()).
+    for (const LogRecord& record : all_writes_) {
+        // WHY each record's redo is wrapped in its own try/catch: mirrors
+        // undo_pass()'s identical reasoning - one unexpected failure
+        // replaying a single record must not prevent recovery from
+        // continuing to redo the rest of the WAL, nor from reaching
+        // undo_pass() afterward.
+        try {
+            redo_write_record(record);
+        } catch (...) {
+            // Intentionally swallowed - see the WHY above.
+        }
+    }
+}
+
+void RecoveryManager::redo_write_record(const LogRecord& record) {
+    TableInfo* info = catalog_->get_table(record.table_name);
+    if (info == nullptr) {
+        // The table no longer exists (e.g. dropped by some later,
+        // already-committed statement). There is nothing left to redo the
+        // row mutation against - silently skip, matching
+        // undo_write_record()'s identical tolerance for an already-gone
+        // target table.
+        return;
+    }
+    TableHeap table_heap(bpm_, info->first_page_id);
+
+    switch (record.type) {
+        case LogRecordType::Insert:
+            // redo_insert_tuple() lands the row back at its exact original
+            // RID (idempotently - a no-op if that slot already holds this
+            // row, e.g. because it reached disk before the crash via an
+            // unrelated buffer-pool eviction), unlike insert_tuple()'s
+            // scan-for-free-space-and-assign-a-new-RID behavior.
+            table_heap.redo_insert_tuple(record.new_tuple, record.rid);
+            break;
+        case LogRecordType::Update:
+            // The slot already exists by now - its own Insert record was
+            // necessarily redone earlier in this same forward pass - so the
+            // ordinary update_tuple() (keyed on RID, same as undo's) is
+            // sufficient; no new TablePage capability is needed here.
+            table_heap.update_tuple(record.new_tuple, record.rid);
+            break;
+        case LogRecordType::Delete:
+            // Likewise already exists; mark_delete() is itself idempotent
+            // against a slot that was already deleted before the crash.
+            table_heap.mark_delete(record.rid);
+            break;
+        default:
+            // analysis_pass() only ever appends Insert/Delete/Update
+            // records into all_writes_ (Begin/Commit/Abort/Checkpoint
+            // records are handled separately, never stored) - this case
+            // should be unreachable. Kept as a defensive fallback,
+            // mirroring undo_write_record()'s own unreachable-fallback
+            // pattern exactly.
+            throw std::logic_error("RecoveryManager: unexpected LogRecordType in all_writes_");
     }
 }
 
