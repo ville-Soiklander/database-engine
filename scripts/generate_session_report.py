@@ -59,107 +59,142 @@ if __name__ == "__main__":
 
     rivit = [
         "## Summary",
-        "This session delivered Phase 4a of the 4-phase 'finish the "
-        "program' plan's final phase (Phase 4: JOIN/GROUP BY/HAVING/"
-        "aggregate functions). Phase 4 was split into 4a (standalone "
-        "aggregate functions, this session) -> 4b (GROUP BY/HAVING, not "
-        "yet started) -> 4c (JOIN, not yet started), since the full "
-        "scope was confirmed to be by far the largest remaining phase. "
-        "SELECT now supports COUNT(*), COUNT/SUM/AVG/MIN/MAX(expr), and "
-        "DISTINCT inside any of them (e.g. COUNT(DISTINCT dept)) - "
-        "without GROUP BY yet, so an aggregate query always collapses "
-        "its (optionally filtered) input into exactly one result row.",
+        "This session delivered Phase 4b-1 of the 4-phase 'finish the "
+        "program' plan's final phase. Phase 4 was split into 4a "
+        "(aggregate functions, prior session, complete) -> 4b-1 (GROUP "
+        "BY, this session) -> 4b-2 (HAVING, not yet started) -> 4c "
+        "(JOIN, not yet started). SELECT now supports GROUP BY col "
+        "[, col ...], producing one result row per distinct combination "
+        "of grouping column values, with the select list free to "
+        "interleave plain group-by columns and aggregate calls in any "
+        "order (both \"SELECT dept, COUNT(*)\" and \"SELECT COUNT(*), "
+        "dept\" work, preserving whichever order was written).",
         "",
         "## Scope confirmed with the user before implementing",
-        "- JOIN (Phase 4c, not this session): INNER + LEFT OUTER JOIN, "
-        "explicit JOIN...ON syntax only (no comma-joins), chains of 2+ "
-        "tables.",
-        "- Aggregates (this session): COUNT/SUM/AVG/MIN/MAX, WITH "
-        "DISTINCT support inside them.",
-        "- Empty-result-set convention (this engine has no NULL "
-        "representation for stored data, so SQL's standard 'return "
-        "NULL' was not available): COUNT/SUM return their mathematical "
-        "identity element (0); AVG/MIN/MAX, which have no such "
-        "identity, throw ExecutionError instead of fabricating a "
-        "misleading value.",
-        "- Mixed plain-column+aggregate SELECT lists (e.g. `SELECT "
-        "dept, COUNT(*) FROM t`) and ORDER BY/LIMIT alongside an "
-        "aggregate query are both rejected with a clear PlanError in "
-        "4a - both only become meaningful once GROUP BY (4b) exists.",
+        "- Full order-preserving SELECT-list support (column-then-"
+        "aggregate or aggregate-then-column, freely interleaved) - the "
+        "alternative considered was a smaller restriction (group-by "
+        "columns always before aggregates), but the user chose the "
+        "more correct, fully general option once the tradeoff was clear.",
+        "- HAVING will support referencing aggregates (e.g. "
+        "HAVING COUNT(*) > 5) once built - necessary for HAVING to be "
+        "useful at all - but is explicitly deferred to a separate round "
+        "(4b-2), not touched this session at all (no HAVING tokenizer/"
+        "parser/planner/executor code exists yet).",
+        "- Phase 4b split into 4b-1 (GROUP BY only) -> 4b-2 (HAVING), "
+        "mirroring Phase 2's 2a/2b split pattern.",
+        "",
+        "## A larger refactor than first scoped, confirmed before proceeding",
+        "Supporting arbitrary column/aggregate interleaving required "
+        "replacing SelectStatement's Phase 4a fields (columns: plain "
+        "names only, aggregates: aggregate calls only - two separate, "
+        "non-interleaved vectors) with a single order-preserving "
+        "select_items field. This touched the ordinary (non-aggregate) "
+        "SELECT path and the whole-table aggregate path internally (both "
+        "now read from select_items instead) and required updating a few "
+        "pre-existing Phase 4a parser tests that inspected the old fields "
+        "directly - their observable behavior is unchanged, only the "
+        "field they inspect to verify it. This was surfaced and confirmed "
+        "with the user explicitly before implementing, rather than "
+        "either silently doing the smaller workaround or silently taking "
+        "on the larger refactor.",
         "",
         "## What was built",
-        "- src/parser/ast.hpp - new AggregateFunc enum (Count/Sum/Avg/"
-        "Min/Max), new ExprKind::Aggregate, new AggregateExpr node "
-        "(func, is_count_star, distinct, argument). SelectStatement "
-        "gained a new `aggregates` field; the pre-existing `columns`/"
-        "select_star fields and every consumer of them (ordinary, "
-        "non-aggregate SELECT - by far the common case) were left "
-        "completely untouched.",
-        "- src/parser/tokenizer.hpp/.cpp - new COUNT/SUM/AVG/MIN/MAX "
-        "keywords (DISTINCT already existed from SELECT DISTINCT).",
-        "- src/parser/parser.hpp/.cpp - new parse_select_list(): each "
-        "SELECT-list item is either a plain identifier or an "
-        "aggregate-function call; mixing is allowed to PARSE (rejecting "
-        "it is the Planner's job, a semantic check, not a syntax one).",
-        "- src/planner/plan_node.hpp - new PlanNodeType::Aggregate, "
-        "AggregateSpec, AggregatePlanNode. Plan shape for an aggregate "
-        "query is always exactly Scan -> [Filter] -> Aggregate - no "
-        "Sort/Projection/Limit ever wraps it (see restrictions above).",
-        "- src/planner/planner.hpp/.cpp - new plan_select_aggregate(): "
-        "validates the restrictions above, gates SUM/AVG to numeric "
-        "columns (INTEGER/BIGINT/FLOAT/DOUBLE), determines each "
-        "aggregate's output type (Count always BIGINT; Sum widens to "
-        "BIGINT or stays DOUBLE; Avg always DOUBLE; Min/Max keep the "
-        "argument's own type), and renders a display name for each "
-        "output column (e.g. \"COUNT(*)\", \"AVG(salary)\").",
-        "- src/executor/aggregate_executor.hpp/.cpp (new) - eagerly "
-        "scans the entire (filtered) child in init(), accumulating one "
-        "running count/sum/min-max per aggregate spec; DISTINCT dedup "
-        "via a linear seen-list (compare_values()) - deliberately "
-        "skipped for Min/Max, since a duplicate value cannot change a "
-        "minimum or maximum; emits exactly one result row.",
+        "- src/parser/ast.hpp - new SelectItemKind/SelectItem (replacing "
+        "the old columns/aggregates fields); SelectStatement gained "
+        "group_by.",
+        "- src/parser/tokenizer.hpp/.cpp - new GROUP keyword (BY already "
+        "existed from ORDER BY).",
+        "- src/parser/parser.hpp/.cpp - parse_select_list() now builds "
+        "one order-preserving list; parse_select() parses GROUP BY via "
+        "the existing plain-identifier-list parser (GROUP BY items are "
+        "never aggregate calls).",
+        "- src/planner/plan_node.hpp - new PlanNodeType::GroupAggregate, "
+        "GroupSelectItem, GroupAggregatePlanNode. Plan shape: Scan -> "
+        "[Filter] -> GroupAggregate -> [Sort] -> [Limit] - unlike the "
+        "whole-table aggregate case, Sort/Limit ARE allowed here, since "
+        "multiple result rows are now meaningfully orderable/limitable.",
+        "- src/planner/planner.hpp/.cpp - plan_select() now dispatches "
+        "3 ways (group_by present -> aggregate-only -> ordinary). New "
+        "plan_select_group_by(): validates every GROUP BY column exists, "
+        "validates every plain select-list column is itself a grouping "
+        "key, validates ORDER BY keys exist in the GROUPED output schema "
+        "specifically (not the original table schema, since grouping "
+        "already collapsed the row shape by the time Sort runs). The "
+        "per-aggregate validation/type-resolution logic is shared (not "
+        "duplicated) between this and the whole-table aggregate path.",
+        "- src/executor/aggregate_executor.hpp/.cpp - extracted the "
+        "per-aggregate accumulation/finalization logic (Count/Sum/Avg/"
+        "Min/Max, DISTINCT dedup, the empty-set identity-vs-throw rule) "
+        "into a new, separately reusable AggregateAccumulator class, so "
+        "the whole-table and grouped paths share it instead of "
+        "duplicating it.",
+        "- src/executor/group_aggregate_executor.hpp/.cpp (new) - groups "
+        "rows via a linear scan comparing each row's grouping-column "
+        "values against groups seen so far (this engine's Value type "
+        "has no hash function - the same tradeoff already accepted for "
+        "DISTINCT-inside-aggregate dedup). One AggregateAccumulator per "
+        "aggregate select-item per group; a plain select-item's value is "
+        "read directly from the group's first-encountered row.",
+        "",
+        "## Design note - why zero input rows means zero output rows here, unlike whole-table aggregates",
+        "A group only exists because at least one row had that "
+        "particular combination of grouping-column values. Zero "
+        "(filtered) input rows means zero groups, which means zero "
+        "output rows - there is no single fallback group to report "
+        "identity/throw values for, unlike a whole-table aggregate query "
+        "(which always produces exactly one row even over zero input "
+        "rows). A useful consequence: AggregateAccumulator's \"Avg/Min/"
+        "Max throw on an empty set\" rule can never actually fire for a "
+        "group - every group that exists has at least one row by "
+        "construction.",
         "",
         "## Agents used",
-        "- Header/interface design (orchestrator, not delegated): every "
-        "new AST/PlanNode/Executor contract (AggregateExpr, "
-        "AggregateSpec/AggregatePlanNode, the full AggregateExecutor "
-        "header, plan_select_aggregate()'s exact validation rules and "
-        "type-resolution rules) frozen before delegating implementation.",
-        "- 1 agent: all .cpp implementations (tokenizer, parser, "
-        "planner, two pre-existing ExprKind switches that needed a new "
-        "case to stay exhaustive, the new AggregateExecutor, executor "
-        "dispatch wiring) plus the full test suite across 4 files.",
+        "- Header/interface design (orchestrator, not delegated): the "
+        "full select_items/group_by AST redesign, GroupAggregatePlanNode/"
+        "GroupSelectItem, the AggregateAccumulator extraction contract, "
+        "and the full GroupAggregateExecutor header, all frozen before "
+        "delegating implementation.",
+        "- 1 agent: all .cpp implementations across tokenizer/parser/"
+        "planner/two executors, fixing pre-existing Phase 4a code to "
+        "compile against the new AST shape, plus the full test suite.",
         "",
         "## Test results (ctest)",
-        "697/697 tests passed, up from 667/667 before this session:",
-        "- 3 new tokenizer tests for the 5 new keywords",
-        "- 7 new parser tests (all 5 functions, COUNT(*), DISTINCT, a "
-        "valid mixed list - parsing a mix is legal, only the Planner "
-        "rejects it - and 2 syntax error cases)",
-        "- 10 new planner tests (output shape/types for all 5 "
-        "functions, SUM/AVG-on-VARCHAR rejected, mixed-column "
-        "rejected, ORDER BY/LIMIT rejected, nonexistent column/table "
-        "rejected, WHERE+aggregate combined correctly)",
-        "- 12 new end-to-end executor tests against a real table: "
-        "COUNT(*), COUNT(*)+WHERE, all 4 numeric aggregates together "
-        "against hand-computed expected values, COUNT(DISTINCT), "
-        "empty-result identity for SUM/COUNT (=0), empty-result throws "
-        "for AVG/MIN/MAX, a DOUBLE-column SUM, WHERE+MAX combined",
-        "- 667/667 pre-existing tests still pass (no regressions)",
+        "719/719 tests passed, up from 697/697 before this session:",
+        "- 1 new tokenizer test (GROUP keyword)",
+        "- 4 new parser tests (column-then-aggregate order preserved, "
+        "aggregate-then-column reversed order preserved, multi-column "
+        "GROUP BY, GROUP BY+ORDER BY+LIMIT together)",
+        "- 9 new planner tests (simple group-by shape, order preservation "
+        "through planning - not just parsing, plain-column-not-a-"
+        "grouping-key rejected, SELECT * rejected, nonexistent GROUP BY "
+        "column rejected, SUM-on-VARCHAR rejected via the shared helper, "
+        "ORDER BY on a group column builds Sort, ORDER BY on a column "
+        "outside the output schema rejected, LIMIT builds Limit)",
+        "- 9 new end-to-end executor tests against a multi-department "
+        "table: basic GROUP BY count, reversed column order verified via "
+        "the output schema itself (not just values), SUM/AVG/MIN/MAX per "
+        "group, DISTINCT correctly scoped PER GROUP (not globally "
+        "deduplicated across groups), WHERE-beneath-GROUP-BY, "
+        "multi-column grouping, ORDER BY/LIMIT on grouped results, and "
+        "the critical zero-groups case (WHERE excludes every row -> "
+        "zero rows returned, not one row with a zero count)",
+        "- 697/697 pre-existing tests still pass - a handful needed their "
+        "literal field access updated (old columns/aggregates fields -> "
+        "select_items) to compile against the new AST shape, but verify "
+        "the exact same observable behavior as before",
         "Build: cmake --build build, zero warnings "
-        "(-Wall -Wextra -Wpedantic) across every touched target.",
+        "(-Wall -Wextra -Wpedantic).",
         "Manually smoke-tested via the real minidb.exe REPL against a "
-        "4-row table: COUNT(*), SUM/AVG/MIN/MAX together, "
-        "COUNT(DISTINCT dept), COUNT(*) WHERE combined, MAX WHERE "
-        "combined, SUM on zero matching rows (correctly 0), AVG on "
-        "zero matching rows (correctly throws), and a mixed SELECT "
-        "dept, COUNT(*) (correctly rejected) - every result matched "
-        "the hand-computed expected value exactly.",
+        "5-row, 2-department table: GROUP BY count per department, "
+        "reversed column order, SUM/AVG per department, WHERE excluding "
+        "everything (correctly 0 rows), and GROUP BY + ORDER BY + LIMIT "
+        "together - every result matched hand-computed expectations "
+        "exactly.",
         "",
         "## Security and validation checks",
         "- No new user-facing input surface beyond the SQL grammar "
-        "itself - no file paths, credentials, or external input "
-        "introduced.",
+        "itself.",
         "- Confirmed CLAUDE.md remains excluded from git via "
         ".gitignore (git ls-files shows no match) before pushing.",
         "- No new third-party dependencies were introduced.",
@@ -169,17 +204,16 @@ if __name__ == "__main__":
         "v1.15.2 (FetchContent), unchanged from prior sessions.",
         "",
         "## Open tasks / next steps",
-        "- Phase 4a (aggregate functions) complete. Next: Phase 4b "
-        "(GROUP BY/HAVING, extending today's single-row aggregate to "
-        "one row per group, and lifting the plain-column-plus-aggregate "
-        "restriction for columns that ARE in the GROUP BY list) or "
-        "Phase 4c (JOIN) - awaiting permission to start either.",
+        "- Phase 4b-1 (GROUP BY) complete. Next: Phase 4b-2 (HAVING, "
+        "including aggregate-aware expression parsing so HAVING can "
+        "reference aggregate calls) or Phase 4c (JOIN) - awaiting "
+        "permission to start either.",
+        "- No HAVING support yet at any layer.",
         "- No JOIN support yet at the parser level.",
-        "- No GROUP BY/HAVING support yet at the parser level.",
     ]
 
     polku = luo_sessioraportti(
-        "MiniDB - coding session: aggregate functions COUNT/SUM/AVG/MIN/MAX (Phase 4a)",
+        "MiniDB - coding session: GROUP BY support (Phase 4b-1)",
         rivit,
         project_root / "reports",
     )
