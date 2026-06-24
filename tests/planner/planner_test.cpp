@@ -351,6 +351,134 @@ TEST_F(PlannerTest, SelectProjectionOverFilterNoSortOrLimit) {
 }
 
 // ===========================================================================
+// SELECT aggregate planning
+// ===========================================================================
+
+// SELECT COUNT(*) FROM users: produces a bare AggregatePlanNode wrapping a
+// SeqScan, with a single BIGINT "COUNT(*)" output column.
+TEST_F(PlannerTest, SelectCountStarProducesAggregateNode) {
+    auto stmt = parse_sql("SELECT COUNT(*) FROM users;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Aggregate);
+    auto& agg = static_cast<AggregatePlanNode&>(*plan);
+
+    ASSERT_EQ(agg.aggregates.size(), 1u);
+    EXPECT_EQ(agg.aggregates[0].func, AggregateFunc::Count);
+    EXPECT_TRUE(agg.aggregates[0].is_count_star);
+    EXPECT_EQ(agg.aggregates[0].argument, nullptr);
+    EXPECT_EQ(agg.aggregates[0].display_name, "COUNT(*)");
+
+    ASSERT_EQ(agg.output_schema.get_column_count(), 1u);
+    EXPECT_EQ(agg.output_schema.get_column(0).name, "COUNT(*)");
+    EXPECT_EQ(agg.output_schema.get_column(0).type, TypeId::BIGINT);
+
+    ASSERT_EQ(agg.children.size(), 1u);
+    EXPECT_EQ(agg.children[0]->type(), PlanNodeType::SeqScan);
+}
+
+// All 5 aggregate functions over the INTEGER "age" column, in one query:
+// verify 5 specs, in order, each with the right func and output type.
+TEST_F(PlannerTest, SelectAllFiveFunctionsProducesFiveSpecs) {
+    auto stmt = parse_sql("SELECT COUNT(age), SUM(age), AVG(age), MIN(age), MAX(age) FROM users;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Aggregate);
+    auto& agg = static_cast<AggregatePlanNode&>(*plan);
+
+    ASSERT_EQ(agg.aggregates.size(), 5u);
+    ASSERT_EQ(agg.output_schema.get_column_count(), 5u);
+
+    EXPECT_EQ(agg.aggregates[0].func, AggregateFunc::Count);
+    EXPECT_EQ(agg.output_schema.get_column(0).type, TypeId::BIGINT);
+
+    EXPECT_EQ(agg.aggregates[1].func, AggregateFunc::Sum);
+    // age is INTEGER, so SUM widens to BIGINT.
+    EXPECT_EQ(agg.output_schema.get_column(1).type, TypeId::BIGINT);
+
+    EXPECT_EQ(agg.aggregates[2].func, AggregateFunc::Avg);
+    EXPECT_EQ(agg.output_schema.get_column(2).type, TypeId::DOUBLE);
+
+    EXPECT_EQ(agg.aggregates[3].func, AggregateFunc::Min);
+    // MIN/MAX keep the argument's own type (INTEGER).
+    EXPECT_EQ(agg.output_schema.get_column(3).type, TypeId::INTEGER);
+
+    EXPECT_EQ(agg.aggregates[4].func, AggregateFunc::Max);
+    EXPECT_EQ(agg.output_schema.get_column(4).type, TypeId::INTEGER);
+}
+
+// SUM/AVG on a VARCHAR column ("name") must raise PlanError - neither
+// function accepts a non-numeric argument.
+TEST_F(PlannerTest, SumOnVarcharColumnThrows) {
+    auto stmt = parse_sql("SELECT SUM(name) FROM users;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+TEST_F(PlannerTest, AvgOnVarcharColumnThrows) {
+    auto stmt = parse_sql("SELECT AVG(name) FROM users;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// A plain column alongside an aggregate (no GROUP BY) must raise PlanError.
+TEST_F(PlannerTest, MixedPlainColumnAndAggregateThrows) {
+    auto stmt = parse_sql("SELECT name, COUNT(*) FROM users;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// ORDER BY alongside an aggregate query must raise PlanError - the result is
+// always exactly one row, for which ORDER BY is meaningless.
+TEST_F(PlannerTest, AggregateWithOrderByThrows) {
+    auto stmt = parse_sql("SELECT COUNT(*) FROM users ORDER BY age;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// LIMIT alongside an aggregate query must raise PlanError for the same
+// reason as ORDER BY above.
+TEST_F(PlannerTest, AggregateWithLimitThrows) {
+    auto stmt = parse_sql("SELECT COUNT(*) FROM users LIMIT 5;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// An aggregate referencing a nonexistent column must raise PlanError, caught
+// at plan time rather than deferred to execution.
+TEST_F(PlannerTest, AggregateOnNonexistentColumnThrows) {
+    auto stmt = parse_sql("SELECT SUM(nonexistent_col) FROM users;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// An aggregate query on a nonexistent table must raise PlanError.
+TEST_F(PlannerTest, AggregateOnNonexistentTableThrows) {
+    auto stmt = parse_sql("SELECT COUNT(*) FROM no_such_table;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// A WHERE clause combined with an aggregate produces Aggregate -> Filter ->
+// SeqScan, proving the Filter is correctly placed beneath the Aggregate.
+TEST_F(PlannerTest, AggregateWithWhereProducesFilterBeneathAggregate) {
+    auto stmt = parse_sql("SELECT COUNT(*) FROM users WHERE age = 30;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Aggregate);
+    auto& agg = static_cast<AggregatePlanNode&>(*plan);
+
+    ASSERT_EQ(agg.children.size(), 1u);
+    PlanNode* filter = agg.children[0].get();
+    ASSERT_EQ(filter->type(), PlanNodeType::Filter);
+    ASSERT_EQ(filter->children.size(), 1u);
+    EXPECT_EQ(filter->children[0]->type(), PlanNodeType::SeqScan);
+}
+
+// ===========================================================================
 // INSERT planning
 // ===========================================================================
 

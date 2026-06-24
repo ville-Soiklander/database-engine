@@ -94,6 +94,16 @@ enum class TokenType {
     DISTINCT, ///< DISTINCT
 
     // ------------------------------------------------------------------
+    // Aggregate function keywords
+    // ------------------------------------------------------------------
+
+    COUNT_KW, ///< COUNT — carries a _KW suffix to avoid confusion with AggregateFunc::Count.
+    SUM_KW,   ///< SUM   — carries a _KW suffix to avoid confusion with AggregateFunc::Sum.
+    AVG_KW,   ///< AVG   — carries a _KW suffix to avoid confusion with AggregateFunc::Avg.
+    MIN_KW,   ///< MIN   — carries a _KW suffix to avoid confusion with AggregateFunc::Min.
+    MAX_KW,   ///< MAX   — carries a _KW suffix to avoid confusion with AggregateFunc::Max.
+
+    // ------------------------------------------------------------------
     // Logical operators (keyword tokens)
     // ------------------------------------------------------------------
 

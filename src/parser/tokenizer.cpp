@@ -69,6 +69,13 @@ static const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
     {"OFFSET",     TokenType::OFFSET},
     {"DISTINCT",   TokenType::DISTINCT},
 
+    // Aggregate function keywords
+    {"COUNT",      TokenType::COUNT_KW},
+    {"SUM",        TokenType::SUM_KW},
+    {"AVG",        TokenType::AVG_KW},
+    {"MIN",        TokenType::MIN_KW},
+    {"MAX",        TokenType::MAX_KW},
+
     // Logical operator keywords
     {"AND",        TokenType::AND},
     {"OR",         TokenType::OR},

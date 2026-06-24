@@ -69,11 +69,19 @@ std::unique_ptr<Expr> clone_expr(const Expr& expr) {
             const auto& un = static_cast<const UnaryExpr&>(expr);
             return std::make_unique<UnaryExpr>(un.op, clone_expr(*un.operand));
         }
+        case ExprKind::Aggregate:
+            // clone_expr() is only ever called on AggregateExpr::argument,
+            // which by construction is never itself an AggregateExpr (the
+            // parser only ever builds an AggregateExpr directly inside
+            // SelectStatement::aggregates, never nested inside another
+            // expression) - this case should be unreachable in practice, but
+            // must exist so this switch stays exhaustive against ExprKind.
+            throw PlanError("an aggregate expression cannot be cloned as a plain expression - this should never happen");
     }
-    // Unreachable as long as ExprKind has exactly the four enumerators
-    // handled above; kept to silence -Wreturn-type and to fail loudly
-    // instead of invoking undefined behavior if a new ExprKind is ever added
-    // without updating this function.
+    // Unreachable as long as ExprKind's enumerator list (ast.hpp) stays in
+    // sync with the cases above; kept to silence -Wreturn-type and to fail
+    // loudly instead of invoking undefined behavior if a new ExprKind is
+    // ever added without updating this function.
     throw PlanError("internal error: unknown ExprKind in clone_expr");
 }
 
@@ -175,6 +183,10 @@ std::unique_ptr<PlanNode> Planner::plan(const Stmt& stmt) {
 // ===========================================================================
 
 std::unique_ptr<PlanNode> Planner::plan_select(const SelectStatement& stmt) {
+    if (!stmt.aggregates.empty()) {
+        return plan_select_aggregate(stmt);
+    }
+
     TableInfo* table_info = resolve_table(stmt.table);
     const Schema& full_schema = table_info->schema;
 
@@ -228,6 +240,214 @@ std::unique_ptr<PlanNode> Planner::plan_select(const SelectStatement& stmt) {
     }
 
     return node;
+}
+
+// ===========================================================================
+// SELECT (aggregate path)
+// ===========================================================================
+
+namespace {
+
+/**
+ * @brief Renders an AggregateExpr's uppercase function name, e.g. "COUNT".
+ *
+ * WHY a free function rather than inline at each call site: display_name
+ * construction needs this prefix in three different branches below
+ * (COUNT(*), the DISTINCT form, and the plain form) - factoring it out
+ * avoids repeating the same switch three times.
+ *
+ * @param func The aggregate function to name.
+ *
+ * @return The function's canonical uppercase SQL name.
+ */
+std::string aggregate_func_name(AggregateFunc func) {
+    switch (func) {
+        case AggregateFunc::Count: return "COUNT";
+        case AggregateFunc::Sum:   return "SUM";
+        case AggregateFunc::Avg:   return "AVG";
+        case AggregateFunc::Min:   return "MIN";
+        case AggregateFunc::Max:   return "MAX";
+    }
+    throw PlanError("internal error: unknown AggregateFunc");
+}
+
+/**
+ * @brief Returns true iff @p type is one of the four numeric types SUM/AVG
+ *        accept (INTEGER, BIGINT, FLOAT, DOUBLE).
+ *
+ * @param type The TypeId to check.
+ *
+ * @return true if @p type is numeric in the sense SUM/AVG require.
+ */
+bool is_numeric_type(TypeId type) {
+    return type == TypeId::INTEGER || type == TypeId::BIGINT ||
+           type == TypeId::FLOAT || type == TypeId::DOUBLE;
+}
+
+}  // namespace
+
+std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& stmt) {
+    TableInfo* table_info = resolve_table(stmt.table);
+    const Schema& full_schema = table_info->schema;
+
+    // A plain column (or SELECT *) cannot appear alongside an aggregate
+    // without a GROUP BY to make it well-defined - see SelectStatement::
+    // aggregates' docs for the rationale.
+    if (stmt.select_star || !stmt.columns.empty()) {
+        throw PlanError("a query with aggregate functions cannot also select a plain column without GROUP BY");
+    }
+
+    // With no GROUP BY, an aggregate query always produces exactly one
+    // result row, for which ORDER BY/LIMIT/OFFSET are meaningless.
+    if (!stmt.order_by.empty() || stmt.limit != -1 || stmt.offset != -1) {
+        throw PlanError("ORDER BY/LIMIT/OFFSET are not supported with aggregate queries yet");
+    }
+
+    // 1. SeqScan is always the innermost (leaf) node, exactly like the
+    //    ordinary path above.
+    std::unique_ptr<PlanNode> node = std::make_unique<SeqScanPlanNode>(full_schema, stmt.table);
+
+    // 2. Filter, if a WHERE clause is present - aggregates are computed over
+    //    already-filtered rows, never the other way around.
+    if (stmt.where_clause) {
+        Schema schema_copy = node->output_schema;
+        auto filter = std::make_unique<FilterPlanNode>(std::move(schema_copy), clone_expr(*stmt.where_clause));
+        filter->children.push_back(std::move(node));
+        node = std::move(filter);
+    }
+
+    // 3. Build one AggregateSpec (and its output Column) per AggregateExpr,
+    //    validating column existence and the SUM/AVG numeric-type gate
+    //    along the way.
+    std::vector<AggregateSpec> specs;
+    specs.reserve(stmt.aggregates.size());
+    std::vector<Column> output_columns;
+    output_columns.reserve(stmt.aggregates.size());
+
+    for (const std::unique_ptr<AggregateExpr>& expr : stmt.aggregates) {
+        AggregateSpec spec;
+        spec.func = expr->func;
+        spec.is_count_star = expr->is_count_star;
+        spec.distinct = expr->distinct;
+        spec.argument = expr->is_count_star ? nullptr : clone_expr(*expr->argument);
+
+        // Only a bare ColumnRefExpr argument is resolved against the
+        // schema ahead of time - any other expression shape (e.g. a
+        // LiteralExpr) is type-checked the same way a WHERE clause
+        // expression already is, by evaluation-time failure rather than
+        // ahead-of-time validation, since this engine has no arithmetic
+        // operators to build a more complex argument out of today.
+        //
+        // resolved_column is non-null iff the argument is a bare
+        // ColumnRefExpr that resolved successfully - used below both for
+        // display_name rendering and for the output type/length decision,
+        // computed exactly once per spec rather than re-scanning the
+        // schema for each separate purpose.
+        const Column* resolved_column = nullptr;
+        bool table_qualified = false;
+
+        if (!expr->is_count_star && expr->argument->kind() == ExprKind::ColumnRef) {
+            const auto& col_ref = static_cast<const ColumnRefExpr&>(*expr->argument);
+            check_column_exists(full_schema, col_ref.column_name, stmt.table);
+
+            for (const Column& column : full_schema.columns) {
+                if (column.name == col_ref.column_name) {
+                    resolved_column = &column;
+                    break;
+                }
+            }
+
+            if ((spec.func == AggregateFunc::Sum || spec.func == AggregateFunc::Avg) &&
+                !is_numeric_type(resolved_column->type)) {
+                throw PlanError(aggregate_func_name(spec.func) +
+                                 " requires a numeric column (INTEGER/BIGINT/FLOAT/DOUBLE), but '" +
+                                 col_ref.column_name + "' is not");
+            }
+
+            table_qualified = !col_ref.table_name.empty();
+        }
+
+        // Render display_name literally as written, e.g. "COUNT(*)",
+        // "AVG(salary)", "COUNT(DISTINCT dept)". This is cosmetic only - it
+        // is never parsed back, only shown as the output column's name.
+        std::string rendered;
+        if (expr->is_count_star) {
+            rendered = "COUNT(*)";
+        } else {
+            std::string arg_text;
+            if (resolved_column != nullptr) {
+                arg_text = table_qualified
+                               ? (static_cast<const ColumnRefExpr&>(*expr->argument).table_name + "." + resolved_column->name)
+                               : resolved_column->name;
+            } else {
+                // Non-ColumnRefExpr argument shape (e.g. a LiteralExpr) -
+                // no general expression-to-SQL-text renderer is needed for
+                // this phase, so a simple placeholder is used instead.
+                arg_text = "...";
+            }
+            rendered = aggregate_func_name(spec.func) + "(" + (spec.distinct ? "DISTINCT " : "") + arg_text + ")";
+        }
+        spec.display_name = rendered;
+
+        // Determine the OUTPUT TypeId for this spec's result column. The
+        // AggregateExecutor reads this back from output_schema rather than
+        // re-deriving it, so it must be decided here, once, by the Planner.
+        switch (spec.func) {
+            case AggregateFunc::Count:
+                output_columns.push_back(Column(rendered, TypeId::BIGINT, /*nullable=*/true, /*primary_key=*/false));
+                break;
+            case AggregateFunc::Sum: {
+                // Only INTEGER/BIGINT widen the result to BIGINT; FLOAT/
+                // DOUBLE (already gated above to one of the four numeric
+                // types) and any statically-undetermined argument widen to
+                // DOUBLE.
+                const bool is_integral = resolved_column != nullptr &&
+                                          (resolved_column->type == TypeId::INTEGER ||
+                                           resolved_column->type == TypeId::BIGINT);
+                output_columns.push_back(Column(rendered, is_integral ? TypeId::BIGINT : TypeId::DOUBLE,
+                                                 /*nullable=*/true, /*primary_key=*/false));
+                break;
+            }
+            case AggregateFunc::Avg:
+                output_columns.push_back(Column(rendered, TypeId::DOUBLE, /*nullable=*/true, /*primary_key=*/false));
+                break;
+            case AggregateFunc::Min:
+            case AggregateFunc::Max:
+                // Exactly the argument's resolved type - no gating beyond
+                // "the column must exist"; an inherently incomparable type
+                // fails later at runtime in compare_values(), exactly like
+                // a WHERE-clause comparison already does.
+                if (resolved_column != nullptr && resolved_column->type == TypeId::VARCHAR) {
+                    // VARCHAR needs an explicit length, taken directly from
+                    // the source column (already validated to exist above),
+                    // matching build_projection_schema()'s own approach of
+                    // copying the original Column rather than re-deriving one.
+                    output_columns.push_back(Column(rendered, resolved_column->length, /*nullable=*/true,
+                                                     /*primary_key=*/false));
+                } else if (resolved_column != nullptr) {
+                    output_columns.push_back(
+                        Column(rendered, resolved_column->type, /*nullable=*/true, /*primary_key=*/false));
+                } else {
+                    // Non-ColumnRefExpr argument shape: the type cannot be
+                    // statically determined ahead of time - default to
+                    // DOUBLE (an arbitrary but harmless placeholder, since
+                    // only ColumnRefExpr/LiteralExpr arguments are
+                    // reachable here today, and a LiteralExpr's own type
+                    // could be read directly, but no such case is exercised
+                    // by this phase's grammar in practice for MIN/MAX).
+                    output_columns.push_back(Column(rendered, TypeId::DOUBLE, /*nullable=*/true, /*primary_key=*/false));
+                }
+                break;
+        }
+
+        specs.push_back(std::move(spec));
+    }
+
+    Schema output_schema(std::move(output_columns));
+
+    auto agg_node = std::make_unique<AggregatePlanNode>(std::move(output_schema), std::move(specs));
+    agg_node->children.push_back(std::move(node));
+    return agg_node;
 }
 
 // ===========================================================================

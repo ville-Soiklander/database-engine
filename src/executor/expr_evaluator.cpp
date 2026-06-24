@@ -83,6 +83,14 @@ Value ExprEvaluator::evaluate(const Expr& expr) const {
             return evaluate_binary(static_cast<const BinaryExpr&>(expr));
         case ExprKind::Unary:
             return evaluate_unary(static_cast<const UnaryExpr&>(expr));
+        case ExprKind::Aggregate:
+            // An AggregateExpr's own `argument` sub-expression IS evaluated
+            // normally via this same evaluate() call - but the AggregateExpr
+            // node itself must never reach here. Only AggregateExecutor ever
+            // inspects an AggregateExpr directly; reaching this case would
+            // mean one ended up somewhere other than
+            // SelectStatement::aggregates, which should never happen.
+            throw ExecutionError("an aggregate function call cannot be evaluated as a plain expression");
     }
     // Unreachable: ExprKind is a closed enum and every value is handled above.
     // Kept only to satisfy compilers that warn on a switch with no default.

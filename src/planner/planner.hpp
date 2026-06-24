@@ -66,9 +66,15 @@ private:
     /**
      * @brief Builds the plan tree for a SELECT statement.
      *
-     * Emits, innermost to outermost: a SeqScanPlanNode over @p stmt's
-     * table, then (if present) a FilterPlanNode for the WHERE clause,
-     * then (if present) a SortPlanNode for ORDER BY, then (unless
+     * If `stmt.aggregates` is non-empty, dispatches immediately to
+     * plan_select_aggregate() instead of the ordinary path below - see
+     * that method's docs and SelectStatement::aggregates' own docs for the
+     * additional restrictions this implies.
+     *
+     * Otherwise (the ordinary, non-aggregate path - by far the common
+     * case), emits, innermost to outermost: a SeqScanPlanNode over
+     * @p stmt's table, then (if present) a FilterPlanNode for the WHERE
+     * clause, then (if present) a SortPlanNode for ORDER BY, then (unless
      * @p stmt is `SELECT *`) a ProjectionPlanNode for the explicit column
      * list, then (if present) a LimitPlanNode for LIMIT/OFFSET.
      *
@@ -77,10 +83,53 @@ private:
      * @return The root of the resulting plan subtree.
      *
      * @throws PlanError if @p stmt's table does not exist, or if any
-     *         referenced column (in the column list, WHERE clause, or
-     *         ORDER BY clause) does not exist in the table's schema.
+     *         referenced column (in the column list, WHERE clause, ORDER
+     *         BY clause, or an aggregate's argument) does not exist in the
+     *         table's schema, or (for an aggregate query) any of the
+     *         restrictions plan_select_aggregate() documents are violated.
      */
     std::unique_ptr<PlanNode> plan_select(const SelectStatement& stmt);
+
+    /**
+     * @brief Builds the plan tree for an aggregate SELECT statement (one
+     *        whose `stmt.aggregates` is non-empty).
+     *
+     * Emits a SeqScanPlanNode over @p stmt's table, then (if present) a
+     * FilterPlanNode for the WHERE clause, then a single AggregatePlanNode
+     * on top - see plan_node.hpp's "Physical operator order for SELECT"
+     * docs and AggregatePlanNode's own docs for why no Sort/Projection/
+     * Limit node is ever added here.
+     *
+     * For each `AggregateExpr` in `stmt.aggregates`, builds one
+     * `AggregateSpec`: clones the argument expression (via the same
+     * `clone_expr()` helper used for `FilterPlanNode::predicate`) and
+     * resolves it against the table's schema if it is a bare
+     * `ColumnRefExpr` (the only argument shape this phase needs to
+     * validate column existence for - a more general expression argument
+     * is type-checked the same way a WHERE clause expression already is,
+     * by evaluation-time failure, not ahead of time). Computes each
+     * spec's `display_name` by rendering the aggregate call as written
+     * (e.g. `"COUNT(*)"`, `"AVG(salary)"`, `"COUNT(DISTINCT dept)"`).
+     *
+     * @param stmt The SELECT statement to plan. `stmt.aggregates` must be
+     *        non-empty (callers - i.e. plan_select() - must check this
+     *        first).
+     *
+     * @return The root of the resulting plan subtree - always an
+     *         AggregatePlanNode.
+     *
+     * @throws PlanError if @p stmt's table does not exist; if any
+     *         aggregate's argument references a column that does not
+     *         exist in the table's schema; if SUM or AVG is applied to a
+     *         non-numeric column (anything other than TypeId::INTEGER/
+     *         BIGINT/FLOAT/DOUBLE); if `stmt.select_star` is true or
+     *         `stmt.columns` is non-empty (a plain column cannot appear
+     *         alongside an aggregate without GROUP BY); or if
+     *         `stmt.order_by` is non-empty or `stmt.limit`/`stmt.offset`
+     *         is not -1 (meaningless without GROUP BY, since the result
+     *         is always exactly one row).
+     */
+    std::unique_ptr<PlanNode> plan_select_aggregate(const SelectStatement& stmt);
 
     /**
      * @brief Builds the plan tree for an INSERT statement.

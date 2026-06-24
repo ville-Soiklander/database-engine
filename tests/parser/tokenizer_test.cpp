@@ -90,6 +90,39 @@ TEST(TokenizerKeywords, DropIndex) {
 }
 
 // ---------------------------------------------------------------------------
+// TokenizerAggregateKeywords
+// ---------------------------------------------------------------------------
+
+TEST(TokenizerAggregateKeywords, AllFiveFunctions) {
+    auto t = tok("COUNT SUM AVG MIN MAX");
+    ASSERT_EQ(t.size(), 5u);
+    EXPECT_EQ(t[0].type, TokenType::COUNT_KW);
+    EXPECT_EQ(t[1].type, TokenType::SUM_KW);
+    EXPECT_EQ(t[2].type, TokenType::AVG_KW);
+    EXPECT_EQ(t[3].type, TokenType::MIN_KW);
+    EXPECT_EQ(t[4].type, TokenType::MAX_KW);
+}
+
+TEST(TokenizerAggregateKeywords, CaseInsensitive) {
+    // Mirrors TokenizerTransactionKeywords.CaseInsensitive - keywords are
+    // matched case-insensitively across the whole keyword set.
+    auto t = tok("count Sum avg MIN max");
+    ASSERT_EQ(t.size(), 5u);
+    EXPECT_EQ(t[0].type, TokenType::COUNT_KW);
+    EXPECT_EQ(t[1].type, TokenType::SUM_KW);
+    EXPECT_EQ(t[2].type, TokenType::AVG_KW);
+    EXPECT_EQ(t[3].type, TokenType::MIN_KW);
+    EXPECT_EQ(t[4].type, TokenType::MAX_KW);
+}
+
+TEST(TokenizerAggregateKeywords, ValueIsCanonicalUppercase) {
+    auto t = tok("count");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::COUNT_KW);
+    EXPECT_EQ(t[0].value, "COUNT");
+}
+
+// ---------------------------------------------------------------------------
 // TokenizerTransactionKeywords
 // ---------------------------------------------------------------------------
 

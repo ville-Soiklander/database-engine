@@ -89,7 +89,8 @@ enum class ExprKind {
     Literal,   ///< LiteralExpr  — a constant value (int, float, string, bool, NULL).
     ColumnRef, ///< ColumnRefExpr — a reference to a table column.
     Binary,    ///< BinaryExpr   — a binary operation (comparison or logic).
-    Unary      ///< UnaryExpr    — a unary operation (currently only NOT).
+    Unary,     ///< UnaryExpr    — a unary operation (currently only NOT).
+    Aggregate  ///< AggregateExpr — an aggregate function call (COUNT/SUM/AVG/MIN/MAX), select-list only.
 };
 
 // ===========================================================================
@@ -316,6 +317,99 @@ struct UnaryExpr : Expr {
 };
 
 // ===========================================================================
+// Aggregate function expression
+// ===========================================================================
+
+/**
+ * @brief Identifies which aggregate function an AggregateExpr applies.
+ */
+enum class AggregateFunc {
+    Count, ///< COUNT(*) or COUNT([DISTINCT] expr) — number of rows / distinct values.
+    Sum,   ///< SUM([DISTINCT] expr) — sum of a numeric expression across rows.
+    Avg,   ///< AVG([DISTINCT] expr) — arithmetic mean of a numeric expression across rows.
+    Min,   ///< MIN(expr) — smallest value of a comparable expression across rows. DISTINCT has no effect (ignored by the parser).
+    Max    ///< MAX(expr) — largest value of a comparable expression across rows. DISTINCT has no effect (ignored by the parser).
+};
+
+/**
+ * @brief An aggregate function call: COUNT(*), or FUNC([DISTINCT] argument).
+ *
+ * Only ever appears directly in a SELECT statement's select list (see
+ * SelectStatement::aggregates) — never nested inside a WHERE clause, SET
+ * assignment, or as the argument to another AggregateExpr (the parser never
+ * constructs one in those positions). This is enforced purely by where the
+ * parser looks for aggregate-function syntax, not by any flag on this node
+ * itself.
+ *
+ * Two distinct shapes:
+ *  - COUNT(*): `is_count_star == true`, `argument == nullptr`, `distinct ==
+ *    false` (DISTINCT * is not valid SQL and the parser rejects it).
+ *  - Every other case (including COUNT(col)): `is_count_star == false`,
+ *    `argument` is the expression to aggregate (most commonly a
+ *    ColumnRefExpr, but the parser accepts any expression here, exactly as
+ *    WHERE clauses do), and `distinct` is true iff the DISTINCT keyword
+ *    preceded the argument.
+ *
+ * WHY argument is a general Expr rather than restricted to ColumnRefExpr:
+ * reuses the exact same ExprEvaluator::evaluate() path WHERE clauses
+ * already use (see executor/expr_evaluator.hpp) — an AggregateExecutor
+ * evaluates `argument` against each child row exactly like FilterExecutor
+ * evaluates a predicate, with no special-casing needed for "is this a bare
+ * column or a more complex expression".
+ */
+struct AggregateExpr : Expr {
+    /** @brief Which aggregate function this call invokes. */
+    AggregateFunc func;
+
+    /**
+     * @brief True only for the special COUNT(*) form.
+     *
+     * When true, `argument` is nullptr and `distinct` is false - every row
+     * from the child counts, with no per-row expression evaluation at all.
+     * Always false for every other AggregateFunc value and for COUNT(col)/
+     * COUNT(DISTINCT col).
+     */
+    bool is_count_star = false;
+
+    /**
+     * @brief True iff DISTINCT preceded the argument (e.g. COUNT(DISTINCT col)).
+     *
+     * Always false when is_count_star is true. Meaningful for Count/Sum/Avg
+     * (changes which values are accumulated); the parser accepts but the
+     * planner/executor ignore it for Min/Max (DISTINCT cannot change a
+     * minimum or maximum).
+     */
+    bool distinct = false;
+
+    /**
+     * @brief The expression to aggregate, or nullptr iff is_count_star.
+     *
+     * Evaluated once per child row via ExprEvaluator, exactly like a WHERE
+     * clause predicate.
+     */
+    std::unique_ptr<Expr> argument;
+
+    /**
+     * @brief Returns ExprKind::Aggregate.
+     *
+     * @return ExprKind::Aggregate.
+     */
+    ExprKind kind() const override { return ExprKind::Aggregate; }
+
+    /**
+     * @brief Constructs an AggregateExpr.
+     *
+     * @param f Which aggregate function this call invokes.
+     * @param count_star True for the special COUNT(*) form; @p arg must be
+     *        nullptr and @p dist must be false when this is true.
+     * @param dist True iff DISTINCT preceded the argument.
+     * @param arg The expression to aggregate; nullptr iff @p count_star is true.
+     */
+    AggregateExpr(AggregateFunc f, bool count_star, bool dist, std::unique_ptr<Expr> arg)
+        : func(f), is_count_star(count_star), distinct(dist), argument(std::move(arg)) {}
+};
+
+// ===========================================================================
 // Statement discriminator
 // ===========================================================================
 
@@ -488,14 +582,17 @@ struct Assignment {
 /**
  * @brief AST node for a SELECT statement.
  *
- * Represents: SELECT [DISTINCT] (* | col [, col] ...) FROM table
+ * Represents: SELECT [DISTINCT] (* | col [, col] ... | agg_call [, agg_call] ...) FROM table
  *             [WHERE expr]
  *             [ORDER BY col [ASC|DESC] [, ...]]
  *             [LIMIT n [OFFSET m]]
  *
  * If select_star is true, the columns vector is empty and all columns of the
- * table are projected.  If select_star is false, columns contains the
- * explicit list of column names in the order they appear in the SQL.
+ * table are projected. If select_star is false and aggregates is empty,
+ * columns contains the explicit list of column names in the order they
+ * appear in the SQL. If aggregates is non-empty, this is an aggregate
+ * query - see the aggregates field's own docs for what that implies and
+ * what is and is not currently allowed alongside it.
  */
 struct SelectStatement : Stmt {
     /**
@@ -510,17 +607,47 @@ struct SelectStatement : Stmt {
      * @brief Whether the projection is SELECT *.
      *
      * When true, columns is empty and all columns are projected.
-     * When false, columns contains the explicit column list.
+     * When false, columns contains the explicit column list (unless this is
+     * an aggregate query - see the aggregates field).
      */
     bool select_star;
 
     /**
      * @brief Explicit column list for non-star SELECT.
      *
-     * Non-empty only when select_star is false.  The names preserve the
-     * original casing written in the SQL source.
+     * Non-empty only when select_star is false AND aggregates is empty. The
+     * names preserve the original casing written in the SQL source.
      */
     std::vector<std::string> columns;
+
+    /**
+     * @brief Aggregate function calls in the select list, in the order they
+     *        appear in the SQL (e.g. `SELECT COUNT(*), AVG(salary) FROM t`
+     *        produces two entries here).
+     *
+     * Empty for an ordinary (non-aggregate) query - the overwhelmingly
+     * common case, handled entirely by select_star/columns exactly as
+     * before this field existed. Non-empty marks this as an aggregate
+     * query, which the Parser allows syntactically but the Planner
+     * currently restricts further (no GROUP BY clause exists yet - that is
+     * a future phase):
+     *
+     *  - select_star must be false and columns must be empty: a query
+     *    cannot mix aggregate and plain-column select-list items without a
+     *    GROUP BY to make the plain columns well-defined. The Parser does
+     *    NOT enforce this (it would happily parse `SELECT dept, COUNT(*)
+     *    FROM t`) - Planner::plan_select() raises PlanError for this case.
+     *  - order_by must be empty and limit/offset must both be -1: with no
+     *    GROUP BY, an aggregate query always produces exactly one result
+     *    row, for which ORDER BY/LIMIT/OFFSET are meaningless. Planner::
+     *    plan_select() raises PlanError if any of these are present
+     *    alongside a non-empty aggregates list, rather than silently
+     *    accepting and ignoring them.
+     *
+     * Both restrictions are expected to be relaxed once GROUP BY support
+     * exists.
+     */
+    std::vector<std::unique_ptr<AggregateExpr>> aggregates;
 
     /** @brief Name of the table to read from. */
     std::string table;

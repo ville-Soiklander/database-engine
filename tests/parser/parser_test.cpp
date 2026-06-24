@@ -278,6 +278,75 @@ TEST(ParserSelect, ParenthesesOverridePrecedence) {
     EXPECT_EQ(rhs.op, BinaryOp::Eq);
 }
 
+// ===========================================================================
+// SELECT aggregate functions
+// ===========================================================================
+
+TEST(ParserSelectAggregate, CountStar) {
+    auto stmt = parse_sql("SELECT COUNT(*) FROM t;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_FALSE(sel.select_star);
+    EXPECT_TRUE(sel.columns.empty());
+    ASSERT_EQ(sel.aggregates.size(), 1u);
+    EXPECT_EQ(sel.aggregates[0]->func, AggregateFunc::Count);
+    EXPECT_TRUE(sel.aggregates[0]->is_count_star);
+    EXPECT_FALSE(sel.aggregates[0]->distinct);
+    EXPECT_EQ(sel.aggregates[0]->argument, nullptr);
+}
+
+TEST(ParserSelectAggregate, AllFiveFunctionsOnColumn) {
+    auto stmt = parse_sql("SELECT COUNT(col), SUM(col), AVG(col), MIN(col), MAX(col) FROM t;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_TRUE(sel.columns.empty());
+    ASSERT_EQ(sel.aggregates.size(), 5u);
+
+    const AggregateFunc expected_funcs[] = {AggregateFunc::Count, AggregateFunc::Sum, AggregateFunc::Avg,
+                                             AggregateFunc::Min, AggregateFunc::Max};
+    for (size_t i = 0; i < 5; ++i) {
+        EXPECT_EQ(sel.aggregates[i]->func, expected_funcs[i]);
+        EXPECT_FALSE(sel.aggregates[i]->is_count_star);
+        EXPECT_FALSE(sel.aggregates[i]->distinct);
+        ASSERT_NE(sel.aggregates[i]->argument, nullptr);
+        ASSERT_EQ(sel.aggregates[i]->argument->kind(), ExprKind::ColumnRef);
+        auto& col_ref = static_cast<ColumnRefExpr&>(*sel.aggregates[i]->argument);
+        EXPECT_EQ(col_ref.column_name, "col");
+    }
+}
+
+TEST(ParserSelectAggregate, CountDistinct) {
+    auto stmt = parse_sql("SELECT COUNT(DISTINCT col) FROM t;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.aggregates.size(), 1u);
+    EXPECT_EQ(sel.aggregates[0]->func, AggregateFunc::Count);
+    EXPECT_FALSE(sel.aggregates[0]->is_count_star);
+    EXPECT_TRUE(sel.aggregates[0]->distinct);
+    ASSERT_NE(sel.aggregates[0]->argument, nullptr);
+    auto& col_ref = static_cast<ColumnRefExpr&>(*sel.aggregates[0]->argument);
+    EXPECT_EQ(col_ref.column_name, "col");
+}
+
+TEST(ParserSelectAggregate, MixedPlainColumnAndAggregateParsesSuccessfully) {
+    // Rejecting this mix is the Planner's job (a semantic check), not the
+    // Parser's (a syntax check) - see SelectStatement::aggregates' docs.
+    auto stmt = parse_sql("SELECT dept, COUNT(*) FROM t;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.columns.size(), 1u);
+    EXPECT_EQ(sel.columns[0], "dept");
+    ASSERT_EQ(sel.aggregates.size(), 1u);
+    EXPECT_TRUE(sel.aggregates[0]->is_count_star);
+}
+
+TEST(ParserSelectAggregateError, StarOnlyValidAfterCount) {
+    expect_parse_error("SELECT SUM(*) FROM t;");
+}
+
+TEST(ParserSelectAggregateError, MalformedMissingArgumentAndParen) {
+    expect_parse_error("SELECT COUNT( FROM t;");
+}
+
 TEST(ParserSelectError, MissingFromThrows) {
     expect_parse_error("SELECT * users;");
 }

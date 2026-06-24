@@ -164,7 +164,7 @@ std::unique_ptr<SelectStatement> Parser::parse_select() {
         stmt->select_star = true;
     } else {
         stmt->select_star = false;
-        stmt->columns = parse_column_name_list();
+        parse_select_list(stmt->columns, stmt->aggregates);
     }
 
     consume(TokenType::FROM);
@@ -189,6 +189,63 @@ std::unique_ptr<SelectStatement> Parser::parse_select() {
 
     try_consume(TokenType::SEMICOLON);
     return stmt;
+}
+
+void Parser::parse_select_list(std::vector<std::string>& out_columns,
+                                std::vector<std::unique_ptr<AggregateExpr>>& out_aggregates) {
+    // Loop body parses exactly one comma-separated item per iteration; the
+    // outer while (try_consume(COMMA)) drives repetition, matching the style
+    // of parse_column_name_list() and parse_order_by_list() above.
+    while (true) {
+        AggregateFunc func;
+        bool is_aggregate_call = true;
+
+        switch (peek_type()) {
+            case TokenType::COUNT_KW: func = AggregateFunc::Count; break;
+            case TokenType::SUM_KW:   func = AggregateFunc::Sum;   break;
+            case TokenType::AVG_KW:   func = AggregateFunc::Avg;   break;
+            case TokenType::MIN_KW:   func = AggregateFunc::Min;   break;
+            case TokenType::MAX_KW:   func = AggregateFunc::Max;   break;
+            default:
+                is_aggregate_call = false;
+                // Dummy initialization to silence "maybe uninitialized"
+                // warnings on toolchains that cannot prove the switch above
+                // is exhaustive against is_aggregate_call's false branch.
+                func = AggregateFunc::Count;
+                break;
+        }
+
+        if (is_aggregate_call) {
+            consume_any();  // the COUNT_KW/SUM_KW/AVG_KW/MIN_KW/MAX_KW token
+            consume(TokenType::LPAREN);
+
+            if (peek_type() == TokenType::STAR) {
+                // STAR is only legal directly after COUNT - SUM(*)/AVG(*)/
+                // MIN(*)/MAX(*) are not valid SQL.
+                if (func != AggregateFunc::Count) {
+                    throw_error("* is only valid as an argument to COUNT");
+                }
+                consume_any();
+                consume(TokenType::RPAREN);
+                out_aggregates.push_back(std::make_unique<AggregateExpr>(
+                    AggregateFunc::Count, /*count_star=*/true, /*dist=*/false, nullptr));
+            } else {
+                bool dist = try_consume(TokenType::DISTINCT);
+                std::unique_ptr<Expr> arg = parse_expr();
+                consume(TokenType::RPAREN);
+                out_aggregates.push_back(std::make_unique<AggregateExpr>(
+                    func, /*count_star=*/false, dist, std::move(arg)));
+            }
+        } else {
+            // Plain projection item: a bare column name, exactly like
+            // parse_column_name_list() handles each element.
+            out_columns.push_back(consume_identifier());
+        }
+
+        if (!try_consume(TokenType::COMMA)) {
+            break;
+        }
+    }
 }
 
 std::unique_ptr<InsertStatement> Parser::parse_insert() {

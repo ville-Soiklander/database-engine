@@ -4,6 +4,7 @@
 #include <unordered_map>
 
 #include "concurrency/transaction.hpp"
+#include "executor/aggregate_executor.hpp"
 #include "executor/create_index_executor.hpp"
 #include "executor/create_table_executor.hpp"
 #include "executor/delete_executor.hpp"
@@ -75,6 +76,9 @@ std::unique_ptr<Executor> ExecutorEngine::create_executor(const PlanNode* plan) 
             // take ownership of an already-built child executor.
             return std::make_unique<FilterExecutor>(&ctx_, static_cast<const FilterPlanNode*>(plan),
                                                       create_executor(plan->children[0].get()));
+        case PlanNodeType::Aggregate:
+            return std::make_unique<AggregateExecutor>(&ctx_, static_cast<const AggregatePlanNode*>(plan),
+                                                          create_executor(plan->children[0].get()));
         case PlanNodeType::Projection:
             return std::make_unique<ProjectionExecutor>(&ctx_, static_cast<const ProjectionPlanNode*>(plan),
                                                           create_executor(plan->children[0].get()));

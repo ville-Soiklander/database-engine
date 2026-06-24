@@ -22,6 +22,7 @@
 
 #include "buffer/buffer_pool_manager.hpp"
 #include "catalog/catalog.hpp"
+#include "executor/aggregate_executor.hpp"
 #include "executor/execution_error.hpp"
 #include "executor/executor.hpp"
 #include "executor/expr_evaluator.hpp"
@@ -700,5 +701,285 @@ TEST_F(QueryExecutorTest, LimitZeroReturnsZeroRowsImmediately) {
 
     Tuple t;
     // limit == 0: next() must immediately return false, no crash.
+    EXPECT_FALSE(exec.next(&t));
+}
+
+// ===========================================================================
+// AggregateExecutor
+//
+// Fixture rows: (id=1, name=Alice, age=30), (id=2, name=Bob, age=25),
+// (id=3, name=Carol, age=35) - so age values are {30, 25, 35}: sum=90,
+// avg=30.0, min=25, max=35.
+// ===========================================================================
+
+namespace {
+
+/** @brief Builds a COUNT(*) AggregateSpec with display_name "COUNT(*)". */
+AggregateSpec make_count_star_spec() {
+    AggregateSpec spec;
+    spec.func = AggregateFunc::Count;
+    spec.is_count_star = true;
+    spec.distinct = false;
+    spec.argument = nullptr;
+    spec.display_name = "COUNT(*)";
+    return spec;
+}
+
+/** @brief Builds a FUNC(col) or FUNC(DISTINCT col) AggregateSpec over an unqualified column name. */
+AggregateSpec make_col_spec(AggregateFunc func, const std::string& col, bool distinct = false) {
+    AggregateSpec spec;
+    spec.func = func;
+    spec.is_count_star = false;
+    spec.distinct = distinct;
+    spec.argument = std::make_unique<ColumnRefExpr>("", col);
+    spec.display_name = "SPEC";  // cosmetic only; not asserted on in these tests
+    return spec;
+}
+
+}  // namespace
+
+TEST_F(QueryExecutorTest, CountStarOnFullTableReturnsRowCount) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_count_star_spec());
+    Schema out_schema(std::vector<Column>{Column("COUNT(*)", TypeId::BIGINT, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&exec.output_schema(), 0).get_bigint(), 3);
+}
+
+TEST_F(QueryExecutorTest, CountStarWithWhereReflectsOnlyMatchingRows) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    // Only Alice (30) and Carol (35) satisfy age > 28.
+    FilterPlanNode filter_plan(*users_schema_, make_cmp("age", BinaryOp::Gt, Value(int32_t{28})));
+    auto filter = std::make_unique<FilterExecutor>(ctx_.get(), &filter_plan, std::move(scan));
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_count_star_spec());
+    Schema out_schema(std::vector<Column>{Column("COUNT(*)", TypeId::BIGINT, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(filter));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&exec.output_schema(), 0).get_bigint(), 2);
+}
+
+TEST_F(QueryExecutorTest, SumAvgMinMaxOverAgeColumn) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_col_spec(AggregateFunc::Sum, "age"));
+    specs.push_back(make_col_spec(AggregateFunc::Avg, "age"));
+    specs.push_back(make_col_spec(AggregateFunc::Min, "age"));
+    specs.push_back(make_col_spec(AggregateFunc::Max, "age"));
+
+    // age is INTEGER -> SUM widens to BIGINT; AVG is always DOUBLE; MIN/MAX
+    // keep the argument's own type (INTEGER), matching Planner's rules.
+    Schema out_schema(std::vector<Column>{
+        Column("SUM", TypeId::BIGINT, true, false),
+        Column("AVG", TypeId::DOUBLE, true, false),
+        Column("MIN", TypeId::INTEGER, true, false),
+        Column("MAX", TypeId::INTEGER, true, false),
+    });
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    const Schema& out = exec.output_schema();
+
+    // age values: {30, 25, 35} -> sum=90, avg=30.0, min=25, max=35.
+    EXPECT_EQ(rows[0].get_value(&out, 0).get_bigint(), 90);
+    EXPECT_DOUBLE_EQ(rows[0].get_value(&out, 1).get_double(), 30.0);
+    EXPECT_EQ(rows[0].get_value(&out, 2).get_integer(), 25);
+    EXPECT_EQ(rows[0].get_value(&out, 3).get_integer(), 35);
+}
+
+TEST_F(QueryExecutorTest, CountDistinctCountsUniqueValuesNotRows) {
+    // Insert a 4th row with a duplicate age (30, same as Alice) so the
+    // table has a genuine duplicate to deduplicate against: ages become
+    // {30, 25, 35, 30} - 3 distinct values, 4 total rows.
+    TableHeap heap(bpm_.get(), table_info_->first_page_id);
+    RID rid;
+    Tuple dup_tuple({Value(int32_t{4}), Value(std::string("Dave")), Value(int32_t{30})}, users_schema_.get());
+    ASSERT_TRUE(heap.insert_tuple(dup_tuple, &rid));
+
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_col_spec(AggregateFunc::Count, "age", /*distinct=*/true));
+    Schema out_schema(std::vector<Column>{Column("COUNT(DISTINCT age)", TypeId::BIGINT, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    // 4 rows total, but only 3 distinct age values (30, 25, 35).
+    EXPECT_EQ(rows[0].get_value(&exec.output_schema(), 0).get_bigint(), 3);
+}
+
+TEST_F(QueryExecutorTest, SumAndCountOnEmptyResultSetYieldZero) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    // No row has age > 1000, so the Filter passes zero rows to the Aggregate.
+    FilterPlanNode filter_plan(*users_schema_, make_cmp("age", BinaryOp::Gt, Value(int32_t{1000})));
+    auto filter = std::make_unique<FilterExecutor>(ctx_.get(), &filter_plan, std::move(scan));
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_col_spec(AggregateFunc::Sum, "age"));
+    specs.push_back(make_count_star_spec());
+    Schema out_schema(std::vector<Column>{
+        Column("SUM(age)", TypeId::BIGINT, true, false),
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+    });
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(filter));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    const Schema& out = exec.output_schema();
+    EXPECT_EQ(rows[0].get_value(&out, 0).get_bigint(), 0);
+    EXPECT_EQ(rows[0].get_value(&out, 1).get_bigint(), 0);
+}
+
+TEST_F(QueryExecutorTest, AvgOnEmptyResultSetThrows) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    FilterPlanNode filter_plan(*users_schema_, make_cmp("age", BinaryOp::Gt, Value(int32_t{1000})));
+    auto filter = std::make_unique<FilterExecutor>(ctx_.get(), &filter_plan, std::move(scan));
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_col_spec(AggregateFunc::Avg, "age"));
+    Schema out_schema(std::vector<Column>{Column("AVG(age)", TypeId::DOUBLE, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(filter));
+    EXPECT_THROW(exec.init(), ExecutionError);
+}
+
+TEST_F(QueryExecutorTest, MinOnEmptyResultSetThrows) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    FilterPlanNode filter_plan(*users_schema_, make_cmp("age", BinaryOp::Gt, Value(int32_t{1000})));
+    auto filter = std::make_unique<FilterExecutor>(ctx_.get(), &filter_plan, std::move(scan));
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_col_spec(AggregateFunc::Min, "age"));
+    Schema out_schema(std::vector<Column>{Column("MIN(age)", TypeId::INTEGER, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(filter));
+    EXPECT_THROW(exec.init(), ExecutionError);
+}
+
+TEST_F(QueryExecutorTest, MaxOnEmptyResultSetThrows) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    FilterPlanNode filter_plan(*users_schema_, make_cmp("age", BinaryOp::Gt, Value(int32_t{1000})));
+    auto filter = std::make_unique<FilterExecutor>(ctx_.get(), &filter_plan, std::move(scan));
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_col_spec(AggregateFunc::Max, "age"));
+    Schema out_schema(std::vector<Column>{Column("MAX(age)", TypeId::INTEGER, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(filter));
+    EXPECT_THROW(exec.init(), ExecutionError);
+}
+
+TEST_F(QueryExecutorTest, SumOverDoubleColumnYieldsDoubleResult) {
+    // Build a separate table with a DOUBLE column, since "users" has none.
+    Schema scores_schema(std::vector<Column>{
+        Column("id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true),
+        Column("score", TypeId::DOUBLE, /*nullable=*/true, /*primary_key=*/false),
+    });
+    TableInfo* scores_info = catalog_->create_table("scores", scores_schema);
+    ASSERT_NE(scores_info, nullptr);
+
+    TableHeap heap(bpm_.get(), scores_info->first_page_id);
+    RID rid;
+    Tuple t1({Value(int32_t{1}), Value(double{1.5})}, &scores_schema);
+    Tuple t2({Value(int32_t{2}), Value(double{2.5})}, &scores_schema);
+    ASSERT_TRUE(heap.insert_tuple(t1, &rid));
+    ASSERT_TRUE(heap.insert_tuple(t2, &rid));
+
+    SeqScanPlanNode scan_plan(scores_schema, "scores");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_col_spec(AggregateFunc::Sum, "score"));
+    Schema out_schema(std::vector<Column>{Column("SUM(score)", TypeId::DOUBLE, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_DOUBLE_EQ(rows[0].get_value(&exec.output_schema(), 0).get_double(), 4.0);
+}
+
+TEST_F(QueryExecutorTest, MaxWithWhereCombinesFilterAndAggregateCorrectly) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    // WHERE id = 1 leaves only Alice (age 30) - MAX(age) over that single
+    // row must be 30, proving the WHERE + aggregate combination resolves
+    // the correct column end to end.
+    FilterPlanNode filter_plan(*users_schema_, make_cmp("id", BinaryOp::Eq, Value(int32_t{1})));
+    auto filter = std::make_unique<FilterExecutor>(ctx_.get(), &filter_plan, std::move(scan));
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_col_spec(AggregateFunc::Max, "age"));
+    Schema out_schema(std::vector<Column>{Column("MAX(age)", TypeId::INTEGER, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(filter));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&exec.output_schema(), 0).get_integer(), 30);
+}
+
+TEST_F(QueryExecutorTest, AggregateNextAfterExhaustionKeepsReturningFalse) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_count_star_spec());
+    Schema out_schema(std::vector<Column>{Column("COUNT(*)", TypeId::BIGINT, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(scan));
+    exec.init();
+
+    Tuple t;
+    EXPECT_TRUE(exec.next(&t));
+    EXPECT_FALSE(exec.next(&t));
     EXPECT_FALSE(exec.next(&t));
 }

@@ -44,8 +44,9 @@
  *
  * ## Physical operator order for SELECT
  *
- * The Planner always builds a SELECT's plan tree in this fixed order,
- * innermost (closest to the scan) to outermost (closest to the root):
+ * For an ordinary (non-aggregate) SELECT, the Planner always builds the
+ * plan tree in this fixed order, innermost (closest to the scan) to
+ * outermost (closest to the root):
  *
  * @code
  *   Scan -> Filter -> Sort -> Projection -> Limit
@@ -56,6 +57,17 @@
  * always present for a non-`SELECT *` query; for `SELECT *` no
  * `ProjectionPlanNode` is emitted at all since the scan's own
  * `output_schema` already matches what the caller wants).
+ *
+ * For an aggregate SELECT (`SelectStatement::aggregates` non-empty), the
+ * tree is instead always exactly:
+ *
+ * @code
+ *   Scan -> [Filter] -> Aggregate
+ * @endcode
+ *
+ * No Sort/Projection/Limit ever wraps an `AggregatePlanNode` today - see
+ * its own docs for why, and for what is expected to change once GROUP BY
+ * support exists.
  *
  * WHY Sort comes before Projection: `ORDER BY` may reference a column
  * that is not present in the `SELECT` list (e.g.
@@ -83,14 +95,17 @@ namespace minidb {
 /**
  * @brief Discriminator for PlanNode subclasses.
  *
- * No HASH_JOIN/NESTED_LOOP_JOIN/AGGREGATE types exist yet because the
- * current SQL grammar (Module 7) has no JOIN or GROUP BY syntax — those
- * will be added once the parser supports them.
+ * No HASH_JOIN/NESTED_LOOP_JOIN type exists yet because the current SQL
+ * grammar (Module 7) has no JOIN syntax — that will be added once the
+ * parser supports it. GROUP BY syntax also does not exist yet — Aggregate
+ * currently only ever appears for a SELECT with no GROUP BY clause (see
+ * AggregatePlanNode's own docs).
  */
 enum class PlanNodeType {
     SeqScan,     ///< SeqScanPlanNode     — sequential scan over a table.
     IndexScan,   ///< IndexScanPlanNode   — B+Tree index scan on an equality predicate.
     Filter,      ///< FilterPlanNode      — filters child rows against a predicate.
+    Aggregate,   ///< AggregatePlanNode   — computes COUNT/SUM/AVG/MIN/MAX over all child rows.
     Projection,  ///< ProjectionPlanNode  — projects a subset of child columns.
     Sort,        ///< SortPlanNode        — sorts child rows by ORDER BY keys.
     Limit,       ///< LimitPlanNode       — limits/offsets child rows.
@@ -289,6 +304,89 @@ struct FilterPlanNode : PlanNode {
      * @return PlanNodeType::Filter.
      */
     PlanNodeType type() const override { return PlanNodeType::Filter; }
+};
+
+/**
+ * @brief One aggregate function call to compute, as carried by an
+ *        AggregatePlanNode - the planned counterpart of an AggregateExpr.
+ *
+ * Fields mirror AggregateExpr's exactly (func/is_count_star/distinct/
+ * argument); the Planner produces one AggregateSpec per AggregateExpr in
+ * SelectStatement::aggregates, via clone_expr() for the argument (the same
+ * AST-to-plan-tree ownership transfer already used for FilterPlanNode's
+ * predicate and SortPlanNode's order_by keys), plus the output column's
+ * display name.
+ */
+struct AggregateSpec {
+    /** @brief Which aggregate function to compute. Mirrors AggregateExpr::func. */
+    AggregateFunc func;
+
+    /** @brief True only for the COUNT(*) form. Mirrors AggregateExpr::is_count_star. */
+    bool is_count_star;
+
+    /** @brief True iff DISTINCT preceded the argument. Mirrors AggregateExpr::distinct. */
+    bool distinct;
+
+    /** @brief The expression to aggregate, or nullptr iff is_count_star. Mirrors AggregateExpr::argument. */
+    std::unique_ptr<Expr> argument;
+
+    /**
+     * @brief Display name for this aggregate's output column, e.g.
+     *        "COUNT(*)", "AVG(salary)", "COUNT(DISTINCT dept)".
+     *
+     * A literal rendering of the aggregate call as written in the SQL
+     * (there is no SELECT-list aliasing syntax yet), used as this output
+     * column's Column::name in AggregatePlanNode's output_schema.
+     */
+    std::string display_name;
+};
+
+/**
+ * @brief Computes one or more aggregate functions over ALL rows produced
+ *        by its single child, collapsing them into exactly one output row.
+ *
+ * Always has exactly one child (children[0]), whose rows have already
+ * passed through any WHERE-clause FilterPlanNode beneath this node -
+ * aggregates are computed over already-filtered rows, never the other way
+ * around. output_schema has exactly one column per entry in `aggregates`,
+ * in order, each named via that entry's display_name.
+ *
+ * WHY this always produces exactly one row (for now): there is no GROUP BY
+ * syntax yet (see PlanNodeType's docs), so an aggregate query has no notion
+ * of "groups" - the whole (filtered) child result set is always treated as
+ * a single group. A future GROUP BY phase is expected to either extend
+ * this node with a grouping-key list or introduce a separate node type for
+ * the grouped case; this node's current single-row behavior must keep
+ * working unchanged for a query with aggregates but no GROUP BY.
+ *
+ * WHY Planner never places a SortPlanNode/ProjectionPlanNode/
+ * LimitPlanNode around this node today: with exactly one output row,
+ * ORDER BY/LIMIT/OFFSET would be meaningless, and a SELECT-list that
+ * reached this node is, by construction, already exactly the aggregate
+ * list (no separate projection step is needed) - see SelectStatement::
+ * aggregates' docs for the PlanError Planner::plan_select() raises if a
+ * query tries to combine any of these with a non-empty aggregates list.
+ */
+struct AggregatePlanNode : PlanNode {
+    /** @brief The aggregate functions to compute, in SELECT-list order. */
+    std::vector<AggregateSpec> aggregates;
+
+    /**
+     * @brief Constructs an AggregatePlanNode.
+     *
+     * @param schema The output schema: one column per entry in @p aggs,
+     *        in order, named via each entry's display_name.
+     * @param aggs   The aggregate functions to compute, in SELECT-list order.
+     */
+    AggregatePlanNode(Schema schema, std::vector<AggregateSpec> aggs)
+        : PlanNode(std::move(schema)), aggregates(std::move(aggs)) {}
+
+    /**
+     * @brief Returns PlanNodeType::Aggregate.
+     *
+     * @return PlanNodeType::Aggregate.
+     */
+    PlanNodeType type() const override { return PlanNodeType::Aggregate; }
 };
 
 /**

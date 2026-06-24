@@ -76,8 +76,14 @@ public:
      *         evaluator has no row context (tuple/schema are nullptr),
      *         if a referenced column name does not exist in the bound
      *         Schema, if a comparison's operands are not comparable (see
-     *         compare_values), or if And/Or/Not is applied to a
-     *         non-boolean operand.
+     *         compare_values), if And/Or/Not is applied to a non-boolean
+     *         operand, or if expr is an AggregateExpr - aggregate function
+     *         calls are never evaluated through this generic dispatcher;
+     *         only AggregateExecutor ever inspects an AggregateExpr
+     *         (specifically its `argument` sub-expression, which IS a
+     *         normal evaluate() call), so reaching this case here would
+     *         mean an AggregateExpr ended up somewhere other than
+     *         SelectStatement::aggregates, which should never happen.
      */
     Value evaluate(const Expr& expr) const;
 
