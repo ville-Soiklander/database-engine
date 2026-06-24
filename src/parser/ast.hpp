@@ -576,23 +576,68 @@ struct Assignment {
 };
 
 // ===========================================================================
+// Select-list item (plain column or aggregate call)
+// ===========================================================================
+
+/**
+ * @brief Discriminates which field of a SelectItem is valid.
+ */
+enum class SelectItemKind {
+    Column,    ///< A plain column reference - column_name is valid, aggregate is nullptr.
+    Aggregate  ///< An aggregate function call - aggregate is valid, column_name is empty.
+};
+
+/**
+ * @brief One item in a SELECT statement's non-star projection list, in the
+ *        exact order it was written in the SQL.
+ *
+ * Replaces what used to be two separate, non-interleaved vectors (a plain
+ * `columns` list and a separate `aggregates` list) - SQL allows a plain
+ * column and an aggregate call to appear in EITHER order in the same
+ * SELECT list (e.g. both `SELECT dept, COUNT(*) FROM t GROUP BY dept` and
+ * `SELECT COUNT(*), dept FROM t GROUP BY dept` are valid and produce
+ * differently-ordered output columns), so SelectStatement::select_items is
+ * a single, order-preserving vector instead.
+ *
+ * Two distinct shapes, discriminated by item_kind:
+ *  - Column: `column_name` is the column's name as written; `aggregate` is
+ *    nullptr.
+ *  - Aggregate: `aggregate` is the parsed function call; `column_name` is
+ *    empty.
+ */
+struct SelectItem {
+    /** @brief Which field of this item is valid. */
+    SelectItemKind item_kind;
+
+    /** @brief The column's name, valid iff item_kind == SelectItemKind::Column. */
+    std::string column_name;
+
+    /** @brief The aggregate call, valid iff item_kind == SelectItemKind::Aggregate. */
+    std::unique_ptr<AggregateExpr> aggregate;
+};
+
+// ===========================================================================
 // Concrete statement types
 // ===========================================================================
 
 /**
  * @brief AST node for a SELECT statement.
  *
- * Represents: SELECT [DISTINCT] (* | col [, col] ... | agg_call [, agg_call] ...) FROM table
+ * Represents: SELECT [DISTINCT] (* | item [, item] ...) FROM table
  *             [WHERE expr]
+ *             [GROUP BY col [, col] ...]
  *             [ORDER BY col [ASC|DESC] [, ...]]
  *             [LIMIT n [OFFSET m]]
  *
- * If select_star is true, the columns vector is empty and all columns of the
- * table are projected. If select_star is false and aggregates is empty,
- * columns contains the explicit list of column names in the order they
- * appear in the SQL. If aggregates is non-empty, this is an aggregate
- * query - see the aggregates field's own docs for what that implies and
- * what is and is not currently allowed alongside it.
+ * where each select-list `item` is either a plain column name or an
+ * aggregate function call (COUNT/SUM/AVG/MIN/MAX) - see SelectItem.
+ *
+ * If select_star is true, select_items is empty and all columns of the
+ * table are projected. If select_star is false, select_items contains the
+ * select list in SQL source order - see select_items' own docs for the
+ * three distinct query shapes this can represent (plain projection,
+ * whole-table aggregate, or grouped aggregate) and what each one currently
+ * allows/forbids elsewhere in this statement.
  */
 struct SelectStatement : Stmt {
     /**
@@ -606,48 +651,56 @@ struct SelectStatement : Stmt {
     /**
      * @brief Whether the projection is SELECT *.
      *
-     * When true, columns is empty and all columns are projected.
-     * When false, columns contains the explicit column list (unless this is
-     * an aggregate query - see the aggregates field).
+     * When true, select_items is empty and all columns are projected.
+     * When false, select_items contains the explicit select list.
      */
     bool select_star;
 
     /**
-     * @brief Explicit column list for non-star SELECT.
+     * @brief The select list, in SQL source order. Empty iff select_star is true.
      *
-     * Non-empty only when select_star is false AND aggregates is empty. The
-     * names preserve the original casing written in the SQL source.
+     * Three distinct shapes, all syntactically legal (the Parser does not
+     * disambiguate between them - see Planner::plan_select()'s dispatch,
+     * which inspects this field together with group_by):
+     *
+     *  - **Plain projection** (the overwhelmingly common case): every item
+     *    is SelectItemKind::Column, and group_by is empty. Handled by the
+     *    pre-existing ordinary SELECT path, unchanged since before
+     *    aggregates existed.
+     *  - **Whole-table aggregate**: every item is SelectItemKind::Aggregate,
+     *    and group_by is empty. The query always produces exactly one
+     *    result row. Handled by Planner::plan_select_aggregate(). Planner
+     *    raises PlanError if order_by is non-empty or limit/offset is not
+     *    -1 (meaningless against a single row), and raises PlanError for
+     *    any SelectItemKind::Column item (a plain column has no defined
+     *    value without a GROUP BY).
+     *  - **Grouped aggregate**: group_by is non-empty; items may freely mix
+     *    SelectItemKind::Column and SelectItemKind::Aggregate in any order.
+     *    The query produces one result row per distinct combination of
+     *    group_by column values present in the (filtered) input - zero
+     *    rows if the filtered input itself is empty (unlike the
+     *    whole-table aggregate case, which always produces exactly one row
+     *    even for zero input rows - there is no "the one group" to fall
+     *    back to here). Handled by Planner::plan_select_group_by(), which
+     *    raises PlanError if any SelectItemKind::Column item's column_name
+     *    does not appear in group_by (every plain output column must be a
+     *    grouping key - SQL's standard rule), or if select_star is true.
+     *    ORDER BY/LIMIT/OFFSET ARE allowed here (unlike the whole-table
+     *    case) since multiple result rows are now meaningfully orderable/
+     *    limitable.
      */
-    std::vector<std::string> columns;
+    std::vector<SelectItem> select_items;
 
     /**
-     * @brief Aggregate function calls in the select list, in the order they
-     *        appear in the SQL (e.g. `SELECT COUNT(*), AVG(salary) FROM t`
-     *        produces two entries here).
+     * @brief GROUP BY column names, in SQL source order. Empty if no GROUP
+     *        BY clause was written.
      *
-     * Empty for an ordinary (non-aggregate) query - the overwhelmingly
-     * common case, handled entirely by select_star/columns exactly as
-     * before this field existed. Non-empty marks this as an aggregate
-     * query, which the Parser allows syntactically but the Planner
-     * currently restricts further (no GROUP BY clause exists yet - that is
-     * a future phase):
-     *
-     *  - select_star must be false and columns must be empty: a query
-     *    cannot mix aggregate and plain-column select-list items without a
-     *    GROUP BY to make the plain columns well-defined. The Parser does
-     *    NOT enforce this (it would happily parse `SELECT dept, COUNT(*)
-     *    FROM t`) - Planner::plan_select() raises PlanError for this case.
-     *  - order_by must be empty and limit/offset must both be -1: with no
-     *    GROUP BY, an aggregate query always produces exactly one result
-     *    row, for which ORDER BY/LIMIT/OFFSET are meaningless. Planner::
-     *    plan_select() raises PlanError if any of these are present
-     *    alongside a non-empty aggregates list, rather than silently
-     *    accepting and ignoring them.
-     *
-     * Both restrictions are expected to be relaxed once GROUP BY support
-     * exists.
+     * Non-empty marks this as a "grouped aggregate" query - see
+     * select_items' docs for what that implies. Each name is resolved
+     * against the table's schema by Planner::plan_select_group_by(),
+     * which raises PlanError if any name does not exist as a column.
      */
-    std::vector<std::unique_ptr<AggregateExpr>> aggregates;
+    std::vector<std::string> group_by;
 
     /** @brief Name of the table to read from. */
     std::string table;

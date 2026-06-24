@@ -285,16 +285,24 @@ private:
     /**
      * @brief Parses a SELECT statement starting after the SELECT keyword.
      *
-     * Handles the DISTINCT modifier, the projection list (star, or a
-     * mix of column names and aggregate function calls via
-     * parse_select_list() - see its docs), FROM clause, optional WHERE
-     * clause, optional ORDER BY clause, and optional LIMIT / OFFSET
-     * clause. Whether a non-empty `aggregates` list is actually valid
-     * alongside the other clauses present (ORDER BY, LIMIT, a non-empty
-     * `columns`) is NOT checked here - that is Planner::plan_select()'s
-     * job (a semantic check, not a syntax one), so this method can parse
-     * `SELECT dept, COUNT(*) FROM t ORDER BY dept` without complaint even
-     * though the Planner will later reject it.
+     * Handles the DISTINCT modifier, the projection list (star, or an
+     * order-preserving mix of column names and aggregate function calls
+     * via parse_select_list() - see its docs), FROM clause, optional WHERE
+     * clause, optional GROUP BY clause (GROUP BY consumed directly here,
+     * via a plain comma-separated identifier list - reuses
+     * parse_column_name_list(), since GROUP BY items are always plain
+     * column names, never aggregate calls), optional ORDER BY clause, and
+     * optional LIMIT / OFFSET clause.
+     *
+     * Whether the resulting combination of select_items/group_by/order_by/
+     * limit/offset is actually semantically valid (e.g. mixing a plain
+     * column with an aggregate when group_by is empty, or a GROUP BY
+     * column item that isn't itself a grouping key) is NOT checked here -
+     * that is Planner::plan_select()'s job (a semantic check, not a
+     * syntax one), so this method can parse e.g. `SELECT dept, COUNT(*)
+     * FROM t ORDER BY dept` without complaint even though the Planner will
+     * later reject it (no GROUP BY present, so the plain `dept` column is
+     * invalid alongside the aggregate).
      *
      * @return Heap-allocated SelectStatement node.
      *
@@ -303,32 +311,31 @@ private:
     std::unique_ptr<SelectStatement> parse_select();
 
     /**
-     * @brief Parses a SELECT statement's non-star projection list,
-     *        starting at the first item (the caller has already ruled
-     *        out a leading STAR token).
+     * @brief Parses a SELECT statement's non-star projection list into
+     *        @p out_items, starting at the first item (the caller has
+     *        already ruled out a leading STAR token).
      *
-     * Parses one or more comma-separated items. Each item is either:
-     *  - A plain IDENTIFIER, appended to @p out_columns (the existing,
-     *    unchanged behavior - exactly what parse_column_name_list() does
-     *    for a plain identifier list, but this method cannot simply call
-     *    that one, since it must also recognize aggregate-call syntax
+     * Parses one or more comma-separated items, in order. Each item is
+     * either:
+     *  - A plain IDENTIFIER - appended to @p out_items as a
+     *    `SelectItem{SelectItemKind::Column, name, nullptr}` (the same
+     *    identifier-consuming logic parse_column_name_list() uses for a
+     *    plain identifier list, but this method cannot simply call that
+     *    one, since it must also recognize aggregate-call syntax
      *    interleaved at any position in the list).
      *  - An aggregate function call - COUNT_KW/SUM_KW/AVG_KW/MIN_KW/
      *    MAX_KW followed by LPAREN, then either STAR (only legal directly
      *    after COUNT_KW) or an optional DISTINCT keyword followed by
-     *    parse_expr(), then RPAREN - appended to @p out_aggregates as a
-     *    new AggregateExpr.
+     *    parse_expr(), then RPAREN - appended to @p out_items as a
+     *    `SelectItem{SelectItemKind::Aggregate, "", aggregate_expr}`.
      *
-     * @param out_columns Appended to, in order, for each plain-identifier
-     *        item. Must be empty on entry (this method does not clear it).
-     * @param out_aggregates Appended to, in order, for each aggregate-call
-     *        item. Must be empty on entry (this method does not clear it).
+     * @param out_items Appended to, in order, for each item parsed. Must
+     *        be empty on entry (this method does not clear it).
      *
      * @throws ParseError on any syntax violation, including STAR appearing
      *         as an aggregate argument for anything other than COUNT_KW.
      */
-    void parse_select_list(std::vector<std::string>& out_columns,
-                            std::vector<std::unique_ptr<AggregateExpr>>& out_aggregates);
+    void parse_select_list(std::vector<SelectItem>& out_items);
 
     /**
      * @brief Parses an INSERT statement starting after the INSERT keyword.

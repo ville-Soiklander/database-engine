@@ -1,5 +1,6 @@
 #include "planner/planner.hpp"
 
+#include <algorithm>
 #include <set>
 #include <utility>
 
@@ -183,7 +184,16 @@ std::unique_ptr<PlanNode> Planner::plan(const Stmt& stmt) {
 // ===========================================================================
 
 std::unique_ptr<PlanNode> Planner::plan_select(const SelectStatement& stmt) {
-    if (!stmt.aggregates.empty()) {
+    // Dispatch order matters: group_by is checked FIRST, since a grouped
+    // query's select_items may itself contain aggregate entries, which
+    // would otherwise look like the whole-table aggregate case below.
+    if (!stmt.group_by.empty()) {
+        return plan_select_group_by(stmt);
+    }
+
+    if (!stmt.select_star &&
+        std::any_of(stmt.select_items.begin(), stmt.select_items.end(),
+                    [](const SelectItem& item) { return item.item_kind == SelectItemKind::Aggregate; })) {
         return plan_select_aggregate(stmt);
     }
 
@@ -225,8 +235,19 @@ std::unique_ptr<PlanNode> Planner::plan_select(const SelectStatement& stmt) {
     //    than node->output_schema, since Filter/Sort both pass the full row
     //    shape through unchanged — full_schema is always correct here.
     if (!stmt.select_star) {
-        Schema proj_schema = build_projection_schema(full_schema, stmt.columns, stmt.table);
-        auto proj = std::make_unique<ProjectionPlanNode>(std::move(proj_schema), stmt.columns);
+        // Every select_items entry here is guaranteed SelectItemKind::Column
+        // - the any_of() check above already ruled out an Aggregate entry
+        // reaching this branch - so a simple filter-and-extract is safe.
+        std::vector<std::string> column_names;
+        column_names.reserve(stmt.select_items.size());
+        for (const SelectItem& item : stmt.select_items) {
+            if (item.item_kind == SelectItemKind::Column) {
+                column_names.push_back(item.column_name);
+            }
+        }
+
+        Schema proj_schema = build_projection_schema(full_schema, column_names, stmt.table);
+        auto proj = std::make_unique<ProjectionPlanNode>(std::move(proj_schema), column_names);
         proj->children.push_back(std::move(node));
         node = std::move(proj);
     }
@@ -284,23 +305,208 @@ bool is_numeric_type(TypeId type) {
            type == TypeId::FLOAT || type == TypeId::DOUBLE;
 }
 
+/**
+ * @brief Verifies that @p column_name exists in @p schema, or throws.
+ *
+ * WHY a free function duplicating Planner::check_column_exists() rather
+ * than calling it directly: build_aggregate_spec() below is itself a free
+ * function (not a Planner member - see its own WHY comment), since
+ * planner.hpp's class declaration is frozen and has no slot reserved for
+ * a new private member. A free function cannot call a private Planner
+ * method, so this tiny linear-scan check is duplicated here instead of
+ * shared - the same tradeoff Planner::build_projection_schema() already
+ * makes by calling the member version inline.
+ *
+ * @param schema The schema to search.
+ * @param column_name Name of the column that must exist in @p schema.
+ * @param table_name Name of the table @p schema belongs to, used only to
+ *        produce a clear error message.
+ *
+ * @throws PlanError if no column named @p column_name exists in @p schema.
+ */
+void check_column_exists_or_throw(const Schema& schema, const std::string& column_name,
+                                   const std::string& table_name) {
+    for (const Column& column : schema.columns) {
+        if (column.name == column_name) {
+            return;
+        }
+    }
+    throw PlanError("column '" + column_name + "' does not exist in table '" + table_name + "'");
+}
+
+/**
+ * @brief Bundles one AggregateSpec together with its output Column - the
+ *        return type of build_aggregate_spec() below.
+ */
+struct AggregateSpecAndColumn {
+    AggregateSpec spec;
+    Column column;
+};
+
+/**
+ * @brief Builds one AggregateSpec (and its output Column) from an
+ *        AggregateExpr, validated against @p schema.
+ *
+ * WHY a free function rather than a Planner method: Planner::
+ * plan_select_aggregate() and Planner::plan_select_group_by() both need
+ * this EXACT same logic - clone the argument via clone_expr(), resolve
+ * column existence + the SUM/AVG numeric-type gate if the argument is a
+ * bare ColumnRefExpr, determine the output TypeId per the rules
+ * established for whole-table aggregates, and render display_name -
+ * "shared, not duplicated" between the two call sites (per
+ * Planner::plan_select_group_by()'s own doc comment in planner.hpp).
+ * Since planner.hpp's class declaration is frozen with no reserved slot
+ * for a new private member, the shared logic lives here instead, as a
+ * free function in this translation unit, taking exactly the inputs a
+ * Planner method would have used (schema + table name) rather than the
+ * Planner instance itself - it needs no other Planner state.
+ *
+ * @param expr The aggregate function call to build a spec for.
+ * @param schema The table's full schema, for resolving @p expr's argument.
+ * @param table_name Name of the table @p schema belongs to, used only for
+ *        error messages.
+ *
+ * @return The built AggregateSpec and its corresponding output Column.
+ *
+ * @throws PlanError if @p expr's argument references a column that does
+ *         not exist in @p schema, or if SUM/AVG is applied to a
+ *         non-numeric column.
+ */
+AggregateSpecAndColumn build_aggregate_spec(const AggregateExpr& expr, const Schema& schema,
+                                             const std::string& table_name) {
+    AggregateSpec spec;
+    spec.func = expr.func;
+    spec.is_count_star = expr.is_count_star;
+    spec.distinct = expr.distinct;
+    spec.argument = expr.is_count_star ? nullptr : clone_expr(*expr.argument);
+
+    // Only a bare ColumnRefExpr argument is resolved against the schema
+    // ahead of time - any other expression shape (e.g. a LiteralExpr) is
+    // type-checked the same way a WHERE clause expression already is, by
+    // evaluation-time failure rather than ahead-of-time validation, since
+    // this engine has no arithmetic operators to build a more complex
+    // argument out of today.
+    //
+    // resolved_column is non-null iff the argument is a bare ColumnRefExpr
+    // that resolved successfully - used below both for display_name
+    // rendering and for the output type/length decision, computed exactly
+    // once per spec rather than re-scanning the schema for each separate
+    // purpose.
+    const Column* resolved_column = nullptr;
+    bool table_qualified = false;
+
+    if (!expr.is_count_star && expr.argument->kind() == ExprKind::ColumnRef) {
+        const auto& col_ref = static_cast<const ColumnRefExpr&>(*expr.argument);
+        check_column_exists_or_throw(schema, col_ref.column_name, table_name);
+
+        for (const Column& column : schema.columns) {
+            if (column.name == col_ref.column_name) {
+                resolved_column = &column;
+                break;
+            }
+        }
+
+        if ((spec.func == AggregateFunc::Sum || spec.func == AggregateFunc::Avg) &&
+            !is_numeric_type(resolved_column->type)) {
+            throw PlanError(aggregate_func_name(spec.func) +
+                             " requires a numeric column (INTEGER/BIGINT/FLOAT/DOUBLE), but '" +
+                             col_ref.column_name + "' is not");
+        }
+
+        table_qualified = !col_ref.table_name.empty();
+    }
+
+    // Render display_name literally as written, e.g. "COUNT(*)",
+    // "AVG(salary)", "COUNT(DISTINCT dept)". This is cosmetic only - it
+    // is never parsed back, only shown as the output column's name.
+    std::string rendered;
+    if (expr.is_count_star) {
+        rendered = "COUNT(*)";
+    } else {
+        std::string arg_text;
+        if (resolved_column != nullptr) {
+            arg_text = table_qualified
+                           ? (static_cast<const ColumnRefExpr&>(*expr.argument).table_name + "." + resolved_column->name)
+                           : resolved_column->name;
+        } else {
+            // Non-ColumnRefExpr argument shape (e.g. a LiteralExpr) -
+            // no general expression-to-SQL-text renderer is needed for
+            // this phase, so a simple placeholder is used instead.
+            arg_text = "...";
+        }
+        rendered = aggregate_func_name(spec.func) + "(" + (spec.distinct ? "DISTINCT " : "") + arg_text + ")";
+    }
+    spec.display_name = rendered;
+
+    // Determine the OUTPUT TypeId for this spec's result column. The
+    // AggregateExecutor/GroupAggregateExecutor reads this back from
+    // output_schema rather than re-deriving it, so it must be decided
+    // here, once, by the Planner.
+    Column output_column = Column(rendered, TypeId::BIGINT, /*nullable=*/true, /*primary_key=*/false);
+    switch (spec.func) {
+        case AggregateFunc::Count:
+            output_column = Column(rendered, TypeId::BIGINT, /*nullable=*/true, /*primary_key=*/false);
+            break;
+        case AggregateFunc::Sum: {
+            // Only INTEGER/BIGINT widen the result to BIGINT; FLOAT/
+            // DOUBLE (already gated above to one of the four numeric
+            // types) and any statically-undetermined argument widen to
+            // DOUBLE.
+            const bool is_integral = resolved_column != nullptr &&
+                                      (resolved_column->type == TypeId::INTEGER ||
+                                       resolved_column->type == TypeId::BIGINT);
+            output_column = Column(rendered, is_integral ? TypeId::BIGINT : TypeId::DOUBLE,
+                                    /*nullable=*/true, /*primary_key=*/false);
+            break;
+        }
+        case AggregateFunc::Avg:
+            output_column = Column(rendered, TypeId::DOUBLE, /*nullable=*/true, /*primary_key=*/false);
+            break;
+        case AggregateFunc::Min:
+        case AggregateFunc::Max:
+            // Exactly the argument's resolved type - no gating beyond
+            // "the column must exist"; an inherently incomparable type
+            // fails later at runtime in compare_values(), exactly like
+            // a WHERE-clause comparison already does.
+            if (resolved_column != nullptr && resolved_column->type == TypeId::VARCHAR) {
+                // VARCHAR needs an explicit length, taken directly from
+                // the source column (already validated to exist above),
+                // matching build_projection_schema()'s own approach of
+                // copying the original Column rather than re-deriving one.
+                output_column = Column(rendered, resolved_column->length, /*nullable=*/true,
+                                        /*primary_key=*/false);
+            } else if (resolved_column != nullptr) {
+                output_column = Column(rendered, resolved_column->type, /*nullable=*/true, /*primary_key=*/false);
+            } else {
+                // Non-ColumnRefExpr argument shape: the type cannot be
+                // statically determined ahead of time - default to
+                // DOUBLE (an arbitrary but harmless placeholder, since
+                // only ColumnRefExpr/LiteralExpr arguments are
+                // reachable here today, and a LiteralExpr's own type
+                // could be read directly, but no such case is exercised
+                // by this phase's grammar in practice for MIN/MAX).
+                output_column = Column(rendered, TypeId::DOUBLE, /*nullable=*/true, /*primary_key=*/false);
+            }
+            break;
+    }
+
+    return AggregateSpecAndColumn{std::move(spec), std::move(output_column)};
+}
+
 }  // namespace
 
 std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& stmt) {
     TableInfo* table_info = resolve_table(stmt.table);
     const Schema& full_schema = table_info->schema;
 
-    // A plain column (or SELECT *) cannot appear alongside an aggregate
-    // without a GROUP BY to make it well-defined - see SelectStatement::
-    // aggregates' docs for the rationale.
-    if (stmt.select_star || !stmt.columns.empty()) {
-        throw PlanError("a query with aggregate functions cannot also select a plain column without GROUP BY");
-    }
-
     // With no GROUP BY, an aggregate query always produces exactly one
     // result row, for which ORDER BY/LIMIT/OFFSET are meaningless.
     if (!stmt.order_by.empty() || stmt.limit != -1 || stmt.offset != -1) {
         throw PlanError("ORDER BY/LIMIT/OFFSET are not supported with aggregate queries yet");
+    }
+
+    if (stmt.select_star) {
+        throw PlanError("a query with aggregate functions cannot also select a plain column without GROUP BY");
     }
 
     // 1. SeqScan is always the innermost (leaf) node, exactly like the
@@ -316,131 +522,25 @@ std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& 
         node = std::move(filter);
     }
 
-    // 3. Build one AggregateSpec (and its output Column) per AggregateExpr,
-    //    validating column existence and the SUM/AVG numeric-type gate
-    //    along the way.
+    // 3. Build one AggregateSpec (and its output Column) per select_items
+    //    entry, via the helper shared with plan_select_group_by(). A plain
+    //    column item cannot appear here - without GROUP BY there is no
+    //    well-defined per-row value for it, checked per-item (rather than
+    //    via a single "stmt.columns non-empty" check, now that columns and
+    //    aggregates share one interleaved vector).
     std::vector<AggregateSpec> specs;
-    specs.reserve(stmt.aggregates.size());
+    specs.reserve(stmt.select_items.size());
     std::vector<Column> output_columns;
-    output_columns.reserve(stmt.aggregates.size());
+    output_columns.reserve(stmt.select_items.size());
 
-    for (const std::unique_ptr<AggregateExpr>& expr : stmt.aggregates) {
-        AggregateSpec spec;
-        spec.func = expr->func;
-        spec.is_count_star = expr->is_count_star;
-        spec.distinct = expr->distinct;
-        spec.argument = expr->is_count_star ? nullptr : clone_expr(*expr->argument);
-
-        // Only a bare ColumnRefExpr argument is resolved against the
-        // schema ahead of time - any other expression shape (e.g. a
-        // LiteralExpr) is type-checked the same way a WHERE clause
-        // expression already is, by evaluation-time failure rather than
-        // ahead-of-time validation, since this engine has no arithmetic
-        // operators to build a more complex argument out of today.
-        //
-        // resolved_column is non-null iff the argument is a bare
-        // ColumnRefExpr that resolved successfully - used below both for
-        // display_name rendering and for the output type/length decision,
-        // computed exactly once per spec rather than re-scanning the
-        // schema for each separate purpose.
-        const Column* resolved_column = nullptr;
-        bool table_qualified = false;
-
-        if (!expr->is_count_star && expr->argument->kind() == ExprKind::ColumnRef) {
-            const auto& col_ref = static_cast<const ColumnRefExpr&>(*expr->argument);
-            check_column_exists(full_schema, col_ref.column_name, stmt.table);
-
-            for (const Column& column : full_schema.columns) {
-                if (column.name == col_ref.column_name) {
-                    resolved_column = &column;
-                    break;
-                }
-            }
-
-            if ((spec.func == AggregateFunc::Sum || spec.func == AggregateFunc::Avg) &&
-                !is_numeric_type(resolved_column->type)) {
-                throw PlanError(aggregate_func_name(spec.func) +
-                                 " requires a numeric column (INTEGER/BIGINT/FLOAT/DOUBLE), but '" +
-                                 col_ref.column_name + "' is not");
-            }
-
-            table_qualified = !col_ref.table_name.empty();
+    for (const SelectItem& item : stmt.select_items) {
+        if (item.item_kind != SelectItemKind::Aggregate) {
+            throw PlanError("a query with aggregate functions cannot also select a plain column without GROUP BY");
         }
 
-        // Render display_name literally as written, e.g. "COUNT(*)",
-        // "AVG(salary)", "COUNT(DISTINCT dept)". This is cosmetic only - it
-        // is never parsed back, only shown as the output column's name.
-        std::string rendered;
-        if (expr->is_count_star) {
-            rendered = "COUNT(*)";
-        } else {
-            std::string arg_text;
-            if (resolved_column != nullptr) {
-                arg_text = table_qualified
-                               ? (static_cast<const ColumnRefExpr&>(*expr->argument).table_name + "." + resolved_column->name)
-                               : resolved_column->name;
-            } else {
-                // Non-ColumnRefExpr argument shape (e.g. a LiteralExpr) -
-                // no general expression-to-SQL-text renderer is needed for
-                // this phase, so a simple placeholder is used instead.
-                arg_text = "...";
-            }
-            rendered = aggregate_func_name(spec.func) + "(" + (spec.distinct ? "DISTINCT " : "") + arg_text + ")";
-        }
-        spec.display_name = rendered;
-
-        // Determine the OUTPUT TypeId for this spec's result column. The
-        // AggregateExecutor reads this back from output_schema rather than
-        // re-deriving it, so it must be decided here, once, by the Planner.
-        switch (spec.func) {
-            case AggregateFunc::Count:
-                output_columns.push_back(Column(rendered, TypeId::BIGINT, /*nullable=*/true, /*primary_key=*/false));
-                break;
-            case AggregateFunc::Sum: {
-                // Only INTEGER/BIGINT widen the result to BIGINT; FLOAT/
-                // DOUBLE (already gated above to one of the four numeric
-                // types) and any statically-undetermined argument widen to
-                // DOUBLE.
-                const bool is_integral = resolved_column != nullptr &&
-                                          (resolved_column->type == TypeId::INTEGER ||
-                                           resolved_column->type == TypeId::BIGINT);
-                output_columns.push_back(Column(rendered, is_integral ? TypeId::BIGINT : TypeId::DOUBLE,
-                                                 /*nullable=*/true, /*primary_key=*/false));
-                break;
-            }
-            case AggregateFunc::Avg:
-                output_columns.push_back(Column(rendered, TypeId::DOUBLE, /*nullable=*/true, /*primary_key=*/false));
-                break;
-            case AggregateFunc::Min:
-            case AggregateFunc::Max:
-                // Exactly the argument's resolved type - no gating beyond
-                // "the column must exist"; an inherently incomparable type
-                // fails later at runtime in compare_values(), exactly like
-                // a WHERE-clause comparison already does.
-                if (resolved_column != nullptr && resolved_column->type == TypeId::VARCHAR) {
-                    // VARCHAR needs an explicit length, taken directly from
-                    // the source column (already validated to exist above),
-                    // matching build_projection_schema()'s own approach of
-                    // copying the original Column rather than re-deriving one.
-                    output_columns.push_back(Column(rendered, resolved_column->length, /*nullable=*/true,
-                                                     /*primary_key=*/false));
-                } else if (resolved_column != nullptr) {
-                    output_columns.push_back(
-                        Column(rendered, resolved_column->type, /*nullable=*/true, /*primary_key=*/false));
-                } else {
-                    // Non-ColumnRefExpr argument shape: the type cannot be
-                    // statically determined ahead of time - default to
-                    // DOUBLE (an arbitrary but harmless placeholder, since
-                    // only ColumnRefExpr/LiteralExpr arguments are
-                    // reachable here today, and a LiteralExpr's own type
-                    // could be read directly, but no such case is exercised
-                    // by this phase's grammar in practice for MIN/MAX).
-                    output_columns.push_back(Column(rendered, TypeId::DOUBLE, /*nullable=*/true, /*primary_key=*/false));
-                }
-                break;
-        }
-
-        specs.push_back(std::move(spec));
+        AggregateSpecAndColumn built = build_aggregate_spec(*item.aggregate, full_schema, stmt.table);
+        output_columns.push_back(std::move(built.column));
+        specs.push_back(std::move(built.spec));
     }
 
     Schema output_schema(std::move(output_columns));
@@ -448,6 +548,120 @@ std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& 
     auto agg_node = std::make_unique<AggregatePlanNode>(std::move(output_schema), std::move(specs));
     agg_node->children.push_back(std::move(node));
     return agg_node;
+}
+
+// ===========================================================================
+// SELECT (grouped aggregate path)
+// ===========================================================================
+
+std::unique_ptr<PlanNode> Planner::plan_select_group_by(const SelectStatement& stmt) {
+    TableInfo* table_info = resolve_table(stmt.table);
+    const Schema& full_schema = table_info->schema;
+
+    if (stmt.select_star) {
+        throw PlanError("SELECT * cannot be combined with GROUP BY");
+    }
+
+    // Every GROUP BY column name must exist in the table's schema.
+    for (const std::string& group_col : stmt.group_by) {
+        check_column_exists(full_schema, group_col, stmt.table);
+    }
+
+    // 1. SeqScan is always the innermost (leaf) node, exactly like the other
+    //    two SELECT paths.
+    std::unique_ptr<PlanNode> node = std::make_unique<SeqScanPlanNode>(full_schema, stmt.table);
+
+    // 2. Filter, if a WHERE clause is present - grouping/aggregation both
+    //    happen over already-filtered rows, never the other way around.
+    if (stmt.where_clause) {
+        Schema schema_copy = node->output_schema;
+        auto filter = std::make_unique<FilterPlanNode>(std::move(schema_copy), clone_expr(*stmt.where_clause));
+        filter->children.push_back(std::move(node));
+        node = std::move(filter);
+    }
+
+    // 3. Build one GroupSelectItem per select_items entry, in order: a plain
+    //    column item must itself be a grouping key (every row in a group
+    //    agrees on that value by definition of grouping - see
+    //    GroupAggregatePlanNode's docs), and an aggregate item is built via
+    //    the SAME build_aggregate_spec() helper plan_select_aggregate() uses
+    //    - shared, not duplicated, so the two paths can never silently drift
+    //    apart on the column-resolution/SUM-AVG-numeric-gate/display_name
+    //    rules.
+    std::vector<GroupSelectItem> group_items;
+    group_items.reserve(stmt.select_items.size());
+    std::vector<Column> output_columns;
+    output_columns.reserve(stmt.select_items.size());
+
+    for (const SelectItem& item : stmt.select_items) {
+        if (item.item_kind == SelectItemKind::Column) {
+            const bool is_grouping_key =
+                std::find(stmt.group_by.begin(), stmt.group_by.end(), item.column_name) != stmt.group_by.end();
+            if (!is_grouping_key) {
+                throw PlanError("column '" + item.column_name +
+                                 "' must appear in GROUP BY clause or be used in an aggregate function");
+            }
+
+            GroupSelectItem group_item;
+            group_item.is_aggregate = false;
+            group_item.column_name = item.column_name;
+            group_items.push_back(std::move(group_item));
+
+            // The plain column's output type is the original table
+            // column's own type - grouping never changes a column's type,
+            // only collapses how many rows share each value.
+            for (const Column& column : full_schema.columns) {
+                if (column.name == item.column_name) {
+                    output_columns.push_back(column);
+                    break;
+                }
+            }
+        } else {
+            AggregateSpecAndColumn built = build_aggregate_spec(*item.aggregate, full_schema, stmt.table);
+
+            GroupSelectItem group_item;
+            group_item.is_aggregate = true;
+            group_item.aggregate = std::move(built.spec);
+            group_items.push_back(std::move(group_item));
+
+            output_columns.push_back(std::move(built.column));
+        }
+    }
+
+    Schema output_schema(std::move(output_columns));
+
+    auto group_node =
+        std::make_unique<GroupAggregatePlanNode>(output_schema, stmt.group_by, std::move(group_items));
+    group_node->children.push_back(std::move(node));
+    node = std::move(group_node);
+
+    // 4. Sort, if an ORDER BY clause is present. Unlike the ordinary SELECT
+    //    path, a sort key here must be one of the grouped OUTPUT's own
+    //    columns (not the original table schema) - grouping has already
+    //    collapsed the row shape by the time Sort would run, so any column
+    //    dropped by grouping/aggregation is simply no longer available to
+    //    sort by.
+    if (!stmt.order_by.empty()) {
+        for (const OrderByClause& key : stmt.order_by) {
+            check_column_exists(output_schema, key.column, stmt.table);
+        }
+        Schema schema_copy = node->output_schema;
+        auto sort = std::make_unique<SortPlanNode>(std::move(schema_copy), stmt.order_by);
+        sort->children.push_back(std::move(node));
+        node = std::move(sort);
+    }
+
+    // 5. Limit/Offset, outermost, if either was specified - meaningful here
+    //    (unlike the whole-table aggregate path) since a grouped query can
+    //    produce many output rows.
+    if (stmt.limit != -1 || stmt.offset != -1) {
+        Schema schema_copy = node->output_schema;
+        auto limit = std::make_unique<LimitPlanNode>(std::move(schema_copy), stmt.limit, stmt.offset);
+        limit->children.push_back(std::move(node));
+        node = std::move(limit);
+    }
+
+    return node;
 }
 
 // ===========================================================================

@@ -260,6 +260,7 @@ add_library(minidb_executor
     src/executor/index_scan_executor.cpp
     src/executor/filter_executor.cpp
     src/executor/aggregate_executor.cpp
+    src/executor/group_aggregate_executor.cpp
     src/executor/projection_executor.cpp
     src/executor/sort_executor.cpp
     src/executor/limit_executor.cpp

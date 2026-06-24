@@ -58,16 +58,28 @@
  * `ProjectionPlanNode` is emitted at all since the scan's own
  * `output_schema` already matches what the caller wants).
  *
- * For an aggregate SELECT (`SelectStatement::aggregates` non-empty), the
- * tree is instead always exactly:
+ * For a whole-table aggregate SELECT (every `SelectStatement::select_items`
+ * entry is an aggregate, `group_by` empty), the tree is instead always
+ * exactly:
  *
  * @code
  *   Scan -> [Filter] -> Aggregate
  * @endcode
  *
- * No Sort/Projection/Limit ever wraps an `AggregatePlanNode` today - see
- * its own docs for why, and for what is expected to change once GROUP BY
- * support exists.
+ * No Sort/Projection/Limit ever wraps an `AggregatePlanNode` - see its own
+ * docs for why.
+ *
+ * For a grouped aggregate SELECT (`SelectStatement::group_by` non-empty),
+ * the tree is:
+ *
+ * @code
+ *   Scan -> [Filter] -> GroupAggregate -> [Sort] -> [Limit]
+ * @endcode
+ *
+ * Unlike the whole-table case, Sort/Limit MAY wrap a `GroupAggregatePlanNode`
+ * - see its own docs for why. No Projection is ever needed in either
+ * aggregate case, for the same reason: each aggregate node's output_schema
+ * already matches the SELECT list exactly.
  *
  * WHY Sort comes before Projection: `ORDER BY` may reference a column
  * that is not present in the `SELECT` list (e.g.
@@ -97,25 +109,24 @@ namespace minidb {
  *
  * No HASH_JOIN/NESTED_LOOP_JOIN type exists yet because the current SQL
  * grammar (Module 7) has no JOIN syntax — that will be added once the
- * parser supports it. GROUP BY syntax also does not exist yet — Aggregate
- * currently only ever appears for a SELECT with no GROUP BY clause (see
- * AggregatePlanNode's own docs).
+ * parser supports it.
  */
 enum class PlanNodeType {
-    SeqScan,     ///< SeqScanPlanNode     — sequential scan over a table.
-    IndexScan,   ///< IndexScanPlanNode   — B+Tree index scan on an equality predicate.
-    Filter,      ///< FilterPlanNode      — filters child rows against a predicate.
-    Aggregate,   ///< AggregatePlanNode   — computes COUNT/SUM/AVG/MIN/MAX over all child rows.
-    Projection,  ///< ProjectionPlanNode  — projects a subset of child columns.
-    Sort,        ///< SortPlanNode        — sorts child rows by ORDER BY keys.
-    Limit,       ///< LimitPlanNode       — limits/offsets child rows.
-    Insert,      ///< InsertPlanNode      — INSERT INTO ... (leaf, no children).
-    Update,      ///< UpdatePlanNode      — UPDATE ... SET ... (leaf, no children).
-    Delete,      ///< DeletePlanNode      — DELETE FROM ... (leaf, no children).
-    CreateTable, ///< CreateTablePlanNode — CREATE TABLE ... (leaf, no children).
-    CreateIndex, ///< CreateIndexPlanNode — CREATE INDEX ... (leaf, no children).
-    DropTable,   ///< DropTablePlanNode   — DROP TABLE ... (leaf, no children).
-    DropIndex    ///< DropIndexPlanNode   — DROP INDEX ... (leaf, no children).
+    SeqScan,       ///< SeqScanPlanNode       — sequential scan over a table.
+    IndexScan,     ///< IndexScanPlanNode     — B+Tree index scan on an equality predicate.
+    Filter,        ///< FilterPlanNode        — filters child rows against a predicate.
+    Aggregate,     ///< AggregatePlanNode     — computes COUNT/SUM/AVG/MIN/MAX over all child rows (no GROUP BY).
+    GroupAggregate,///< GroupAggregatePlanNode — computes COUNT/SUM/AVG/MIN/MAX per GROUP BY group.
+    Projection,    ///< ProjectionPlanNode    — projects a subset of child columns.
+    Sort,          ///< SortPlanNode          — sorts child rows by ORDER BY keys.
+    Limit,         ///< LimitPlanNode         — limits/offsets child rows.
+    Insert,        ///< InsertPlanNode        — INSERT INTO ... (leaf, no children).
+    Update,        ///< UpdatePlanNode        — UPDATE ... SET ... (leaf, no children).
+    Delete,        ///< DeletePlanNode        — DELETE FROM ... (leaf, no children).
+    CreateTable,   ///< CreateTablePlanNode   — CREATE TABLE ... (leaf, no children).
+    CreateIndex,   ///< CreateIndexPlanNode   — CREATE INDEX ... (leaf, no children).
+    DropTable,     ///< DropTablePlanNode     — DROP TABLE ... (leaf, no children).
+    DropIndex      ///< DropIndexPlanNode     — DROP INDEX ... (leaf, no children).
 };
 
 // ===========================================================================
@@ -351,21 +362,22 @@ struct AggregateSpec {
  * around. output_schema has exactly one column per entry in `aggregates`,
  * in order, each named via that entry's display_name.
  *
- * WHY this always produces exactly one row (for now): there is no GROUP BY
- * syntax yet (see PlanNodeType's docs), so an aggregate query has no notion
- * of "groups" - the whole (filtered) child result set is always treated as
- * a single group. A future GROUP BY phase is expected to either extend
- * this node with a grouping-key list or introduce a separate node type for
- * the grouped case; this node's current single-row behavior must keep
- * working unchanged for a query with aggregates but no GROUP BY.
+ * WHY this always produces exactly one row: there is no GROUP BY clause in
+ * the query that reaches this node - the whole (filtered) child result set
+ * is always treated as a single group. A query WITH a GROUP BY clause is
+ * instead handled entirely by GroupAggregatePlanNode (see its own docs) -
+ * a separate node type, not a generalization of this one, since the two
+ * cases differ fundamentally in row count (always exactly 1 here, vs 0-or-
+ * more there) and in what a plain SELECT-list column even means (forbidden
+ * here, allowed there only for a column that is itself a grouping key).
  *
  * WHY Planner never places a SortPlanNode/ProjectionPlanNode/
- * LimitPlanNode around this node today: with exactly one output row,
- * ORDER BY/LIMIT/OFFSET would be meaningless, and a SELECT-list that
- * reached this node is, by construction, already exactly the aggregate
- * list (no separate projection step is needed) - see SelectStatement::
- * aggregates' docs for the PlanError Planner::plan_select() raises if a
- * query tries to combine any of these with a non-empty aggregates list.
+ * LimitPlanNode around this node: with exactly one output row, ORDER BY/
+ * LIMIT/OFFSET would be meaningless, and a SELECT-list that reached this
+ * node is, by construction, already exactly the aggregate list (no
+ * separate projection step is needed) - see SelectStatement::select_items'
+ * docs for the PlanError Planner::plan_select_aggregate() raises if a
+ * query tries to combine any of these with a whole-table aggregate query.
  */
 struct AggregatePlanNode : PlanNode {
     /** @brief The aggregate functions to compute, in SELECT-list order. */
@@ -387,6 +399,97 @@ struct AggregatePlanNode : PlanNode {
      * @return PlanNodeType::Aggregate.
      */
     PlanNodeType type() const override { return PlanNodeType::Aggregate; }
+};
+
+/**
+ * @brief One item in a GroupAggregatePlanNode's output, in SELECT-list
+ *        order - the planned counterpart of an AST SelectItem.
+ *
+ * Mirrors SelectItem's Column-vs-Aggregate shape exactly, except the
+ * Aggregate case reuses the existing AggregateSpec (the same type
+ * AggregatePlanNode uses) rather than introducing a parallel spec type.
+ */
+struct GroupSelectItem {
+    /** @brief True iff this item is an aggregate call; false iff it is a plain group-by column reference. */
+    bool is_aggregate;
+
+    /**
+     * @brief The column's name, valid iff !is_aggregate.
+     *
+     * Always one of GroupAggregatePlanNode::group_by_columns - Planner::
+     * plan_select_group_by() rejects (via PlanError) any plain column item
+     * whose name is not a grouping key, so this invariant always holds by
+     * construction; the executor relies on it (see GroupAggregatePlanNode's
+     * own docs) rather than re-validating it at execution time.
+     */
+    std::string column_name;
+
+    /** @brief The aggregate function to compute, valid iff is_aggregate. */
+    AggregateSpec aggregate;
+};
+
+/**
+ * @brief Computes one or more aggregate functions over EACH group of rows
+ *        produced by its single child, where rows belong to the same group
+ *        iff they agree on every column in group_by_columns - one output
+ *        row per distinct group.
+ *
+ * Always has exactly one child (children[0]), whose rows have already
+ * passed through any WHERE-clause FilterPlanNode beneath this node -
+ * exactly like AggregatePlanNode, grouping and aggregation both happen
+ * over already-filtered rows. output_schema has exactly one column per
+ * entry in `select_items`, in order, each named via that entry's
+ * column_name (if a plain column) or its aggregate's display_name (if an
+ * aggregate call) - this can freely interleave the two kinds, unlike
+ * AggregatePlanNode, which only ever holds aggregate entries.
+ *
+ * WHY zero rows is possible here (unlike AggregatePlanNode, which always
+ * produces exactly one row even over zero input rows): a group only
+ * exists because at least one input row had that particular combination
+ * of group_by_columns values. Zero input rows means zero groups, which
+ * means zero output rows - there is no single fallback "the one group" to
+ * report identity/throw values for, the way there is for a whole-table
+ * aggregate. A direct, useful consequence: Avg/Min/Max's "throw on an
+ * empty set" rule (see AggregateSpec's docs) can never actually fire here
+ * - every group that exists has at least one row by construction.
+ *
+ * WHY a plain column item's value is well-defined per group: Planner::
+ * plan_select_group_by() only ever allows a plain column item whose name
+ * is itself one of group_by_columns (every row in a group agrees on that
+ * value by definition of grouping), so the executor can read it from ANY
+ * one row in the group - conventionally the first one encountered.
+ *
+ * Unlike AggregatePlanNode, a SortPlanNode and/or LimitPlanNode MAY wrap
+ * this node - with potentially many output rows now, ORDER BY/LIMIT/OFFSET
+ * are meaningful again (see SelectStatement::select_items' "Grouped
+ * aggregate" docs). No ProjectionPlanNode is ever needed, for the same
+ * reason as AggregatePlanNode: output_schema already matches the SELECT
+ * list exactly.
+ */
+struct GroupAggregatePlanNode : PlanNode {
+    /** @brief GROUP BY column names, in SQL source order (as written, not necessarily in select_items' order). */
+    std::vector<std::string> group_by_columns;
+
+    /** @brief The output items, in SELECT-list order - may freely interleave plain columns and aggregate calls. */
+    std::vector<GroupSelectItem> select_items;
+
+    /**
+     * @brief Constructs a GroupAggregatePlanNode.
+     *
+     * @param schema The output schema: one column per entry in @p items,
+     *        in order, named per GroupSelectItem's docs.
+     * @param group_cols GROUP BY column names, in SQL source order.
+     * @param items  The output items, in SELECT-list order.
+     */
+    GroupAggregatePlanNode(Schema schema, std::vector<std::string> group_cols, std::vector<GroupSelectItem> items)
+        : PlanNode(std::move(schema)), group_by_columns(std::move(group_cols)), select_items(std::move(items)) {}
+
+    /**
+     * @brief Returns PlanNodeType::GroupAggregate.
+     *
+     * @return PlanNodeType::GroupAggregate.
+     */
+    PlanNodeType type() const override { return PlanNodeType::GroupAggregate; }
 };
 
 /**

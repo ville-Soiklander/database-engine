@@ -63,6 +63,7 @@ static const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
     // Clause keywords
     {"ORDER",      TokenType::ORDER},
     {"BY",         TokenType::BY},
+    {"GROUP",      TokenType::GROUP},
     {"ASC",        TokenType::ASC},
     {"DESC",       TokenType::DESC},
     {"LIMIT",      TokenType::LIMIT},

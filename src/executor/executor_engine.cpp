@@ -12,6 +12,7 @@
 #include "executor/drop_table_executor.hpp"
 #include "executor/execution_error.hpp"
 #include "executor/filter_executor.hpp"
+#include "executor/group_aggregate_executor.hpp"
 #include "executor/index_scan_executor.hpp"
 #include "executor/insert_executor.hpp"
 #include "executor/limit_executor.hpp"
@@ -79,6 +80,9 @@ std::unique_ptr<Executor> ExecutorEngine::create_executor(const PlanNode* plan) 
         case PlanNodeType::Aggregate:
             return std::make_unique<AggregateExecutor>(&ctx_, static_cast<const AggregatePlanNode*>(plan),
                                                           create_executor(plan->children[0].get()));
+        case PlanNodeType::GroupAggregate:
+            return std::make_unique<GroupAggregateExecutor>(&ctx_, static_cast<const GroupAggregatePlanNode*>(plan),
+                                                              create_executor(plan->children[0].get()));
         case PlanNodeType::Projection:
             return std::make_unique<ProjectionExecutor>(&ctx_, static_cast<const ProjectionPlanNode*>(plan),
                                                           create_executor(plan->children[0].get()));

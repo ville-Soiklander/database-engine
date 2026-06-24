@@ -479,6 +479,135 @@ TEST_F(PlannerTest, AggregateWithWhereProducesFilterBeneathAggregate) {
 }
 
 // ===========================================================================
+// SELECT GROUP BY planning
+// ===========================================================================
+
+// SELECT name, COUNT(*) FROM users GROUP BY name: a GroupAggregatePlanNode
+// wrapping a bare SeqScan (no WHERE), with select_items in source order:
+// Column "name" first, then the Aggregate.
+TEST_F(PlannerTest, GroupBySimpleColumnThenCount) {
+    auto stmt = parse_sql("SELECT name, COUNT(*) FROM users GROUP BY name;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::GroupAggregate);
+    auto& grp = static_cast<GroupAggregatePlanNode&>(*plan);
+
+    ASSERT_EQ(grp.group_by_columns.size(), 1u);
+    EXPECT_EQ(grp.group_by_columns[0], "name");
+
+    ASSERT_EQ(grp.select_items.size(), 2u);
+    EXPECT_FALSE(grp.select_items[0].is_aggregate);
+    EXPECT_EQ(grp.select_items[0].column_name, "name");
+    EXPECT_TRUE(grp.select_items[1].is_aggregate);
+    EXPECT_TRUE(grp.select_items[1].aggregate.is_count_star);
+
+    ASSERT_EQ(grp.output_schema.get_column_count(), 2u);
+    EXPECT_EQ(grp.output_schema.get_column(0).name, "name");
+    EXPECT_EQ(grp.output_schema.get_column(1).name, "COUNT(*)");
+
+    ASSERT_EQ(grp.children.size(), 1u);
+    EXPECT_EQ(grp.children[0]->type(), PlanNodeType::SeqScan);
+}
+
+// SELECT COUNT(*), name FROM users GROUP BY name: the REVERSED order is
+// preserved through planning, not just parsing - proving order-preservation
+// survives the AST -> PlanNode translation too.
+TEST_F(PlannerTest, GroupByCountThenColumnPreservesReversedOrder) {
+    auto stmt = parse_sql("SELECT COUNT(*), name FROM users GROUP BY name;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::GroupAggregate);
+    auto& grp = static_cast<GroupAggregatePlanNode&>(*plan);
+
+    ASSERT_EQ(grp.select_items.size(), 2u);
+    EXPECT_TRUE(grp.select_items[0].is_aggregate);
+    EXPECT_FALSE(grp.select_items[1].is_aggregate);
+    EXPECT_EQ(grp.select_items[1].column_name, "name");
+
+    ASSERT_EQ(grp.output_schema.get_column_count(), 2u);
+    EXPECT_EQ(grp.output_schema.get_column(0).name, "COUNT(*)");
+    EXPECT_EQ(grp.output_schema.get_column(1).name, "name");
+}
+
+// A plain column item whose name is NOT in GROUP BY must raise PlanError -
+// every plain output column must itself be a grouping key.
+TEST_F(PlannerTest, GroupByPlainColumnNotInGroupByThrows) {
+    auto stmt = parse_sql("SELECT name, age, COUNT(*) FROM users GROUP BY name;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// SELECT * combined with GROUP BY must raise PlanError.
+TEST_F(PlannerTest, GroupByWithSelectStarThrows) {
+    auto stmt = parse_sql("SELECT * FROM users GROUP BY name;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// A GROUP BY clause referencing a column that does not exist in the table's
+// schema must raise PlanError.
+TEST_F(PlannerTest, GroupByNonexistentColumnThrows) {
+    auto stmt = parse_sql("SELECT nonexistent_col, COUNT(*) FROM users GROUP BY nonexistent_col;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// SUM/AVG on a non-numeric column inside a GROUP BY query must still raise
+// PlanError, proving the shared build_aggregate_spec() helper's SUM/AVG
+// numeric-type gate applies here exactly as it does for the whole-table
+// aggregate path.
+TEST_F(PlannerTest, GroupBySumOnVarcharColumnThrows) {
+    auto stmt = parse_sql("SELECT name, SUM(name) FROM users GROUP BY name;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// GROUP BY + ORDER BY on a plain group-by column builds a SortPlanNode
+// wrapping the GroupAggregatePlanNode correctly.
+TEST_F(PlannerTest, GroupByWithOrderByOnGroupColumnBuildsSortNode) {
+    auto stmt = parse_sql("SELECT name, COUNT(*) FROM users GROUP BY name ORDER BY name;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Sort);
+    auto& sort = static_cast<SortPlanNode&>(*plan);
+    ASSERT_EQ(sort.order_by.size(), 1u);
+    EXPECT_EQ(sort.order_by[0].column, "name");
+
+    ASSERT_EQ(sort.children.size(), 1u);
+    EXPECT_EQ(sort.children[0]->type(), PlanNodeType::GroupAggregate);
+}
+
+// GROUP BY + ORDER BY on a column that does NOT exist in the grouped
+// output (here, "age" was never selected nor grouped on) must raise
+// PlanError - a sort key must be one of the grouped output's own columns,
+// since grouping has already collapsed the row shape by the time Sort
+// would run.
+TEST_F(PlannerTest, GroupByOrderByColumnNotInOutputSchemaThrows) {
+    auto stmt = parse_sql("SELECT name, COUNT(*) FROM users GROUP BY name ORDER BY age;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// GROUP BY + LIMIT builds a LimitPlanNode on top correctly - unlike the
+// whole-table aggregate path, LIMIT is meaningful here since a grouped
+// query can produce many rows.
+TEST_F(PlannerTest, GroupByWithLimitBuildsLimitNode) {
+    auto stmt = parse_sql("SELECT name, COUNT(*) FROM users GROUP BY name LIMIT 1;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Limit);
+    auto& limit = static_cast<LimitPlanNode&>(*plan);
+    EXPECT_EQ(limit.limit, 1);
+
+    ASSERT_EQ(limit.children.size(), 1u);
+    EXPECT_EQ(limit.children[0]->type(), PlanNodeType::GroupAggregate);
+}
+
+// ===========================================================================
 // INSERT planning
 // ===========================================================================
 

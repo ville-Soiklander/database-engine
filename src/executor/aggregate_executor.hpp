@@ -7,6 +7,127 @@
 namespace minidb {
 
 /**
+ * @brief Accumulates one AggregateSpec's running state across however many
+ *        rows it is fed, and finalizes that state into a single Value.
+ *
+ * Factored out so AggregateExecutor and GroupAggregateExecutor (see
+ * group_aggregate_executor.hpp) share EXACTLY the same per-function
+ * accumulation and finalization rules, rather than each reimplementing
+ * the same subtle logic (the DISTINCT-skip-for-Min/Max rule, the empty-
+ * set identity-vs-throw rule, reading the output type from the plan
+ * instead of re-deriving it) independently and risking the two drifting
+ * apart. AggregateExecutor uses exactly one instance per AggregateSpec,
+ * fed every row from its child; GroupAggregateExecutor uses one instance
+ * per (group, AggregateSpec) pair, each fed only that group's rows - the
+ * accumulation/finalization rules themselves are identical either way,
+ * only the row set fed in differs.
+ *
+ * ## Per-function accumulation rule
+ *
+ * For the bound AggregateSpec, independently of any other accumulator:
+ *  - Count: increments a running count for every row consume() is called
+ *    with (if is_count_star) or for every row whose `argument` evaluates
+ *    without error (otherwise) - this engine has no NULL representation
+ *    for stored data (see Value::is_null()'s docs: it is a transient,
+ *    never-persisted sentinel), so every evaluated argument always
+ *    counts. If `distinct`, only the first occurrence of each distinct
+ *    evaluated Value counts (compared via compare_values(), tracked in a
+ *    linear-scan seen-list).
+ *  - Sum: evaluates `argument` for every row, widens it to a running
+ *    accumulator (int64_t if the output type is BIGINT, double if
+ *    DOUBLE - decided by the constructor's output_type parameter, never
+ *    re-derived here), honoring `distinct` exactly like Count.
+ *  - Avg: evaluates `argument` for every row, accumulates BOTH a running
+ *    double sum and a running count (honoring `distinct`), and divides at
+ *    finalize() time.
+ *  - Min/Max: evaluates `argument` for every row, tracks the
+ *    smallest/largest Value seen so far via compare_values() (DISTINCT has
+ *    no effect on Min/Max - a duplicate value cannot change which value is
+ *    smallest/largest, so consume() does not bother deduplicating for
+ *    these two even if `distinct` happens to be true).
+ *
+ * ## Empty result set (consume() was never called, or every call was a
+ * DISTINCT-skipped duplicate)
+ *
+ * Count and Sum have a well-defined identity element and finalize() emits
+ * it (0, typed per output_type): see AggregatePlanNode's docs - this is a
+ * deliberate engine-specific convention chosen in place of standard SQL's
+ * "return NULL", since this engine has no NULL representation for stored
+ * data. Avg, Min, and Max have no such identity element and instead
+ * finalize() throws ExecutionError - fabricating a value (e.g. 0) would
+ * silently look like a real result rather than communicating "there was
+ * nothing to aggregate".
+ */
+class AggregateAccumulator {
+public:
+    /**
+     * @brief Constructs an accumulator for one AggregateSpec, with no rows
+     *        consumed yet.
+     *
+     * @param spec   The aggregate spec to accumulate. Not owned; must
+     *        outlive this accumulator.
+     * @param output_type The TypeId finalize() must produce - read by the
+     *        caller from the owning plan node's output_schema at this
+     *        spec's column index (see AggregatePlanNode/
+     *        GroupAggregatePlanNode's docs for how the Planner decided
+     *        this type; it is never re-derived here).
+     */
+    AggregateAccumulator(const AggregateSpec* spec, TypeId output_type);
+
+    /**
+     * @brief Feeds one row into this accumulator's running state, per the
+     *        class docs' "Per-function accumulation rule".
+     *
+     * @param row    The row to evaluate spec's argument against (not read
+     *        at all if spec->is_count_star).
+     * @param schema @p row's schema, for evaluating spec->argument via
+     *        ExprEvaluator.
+     *
+     * @throws ExecutionError if evaluating spec->argument against @p row
+     *         throws (e.g. a column it references does not exist in
+     *         @p schema), or if a Min/Max comparison fails because the
+     *         evaluated value is not comparable to the running extreme
+     *         (see compare_values()).
+     */
+    void consume(const Tuple& row, const Schema& schema);
+
+    /**
+     * @brief Finalizes the accumulated state into a single Value, per the
+     *        class docs' "Empty result set" section.
+     *
+     * @return The finalized Value, typed per the constructor's output_type.
+     *
+     * @throws ExecutionError if this accumulator's function is Avg, Min,
+     *         or Max and consume() was never called, or every call was a
+     *         DISTINCT-skipped duplicate (Count/Sum never throw here -
+     *         they finalize to their identity element, 0, instead).
+     */
+    Value finalize() const;
+
+private:
+    /** The aggregate spec this accumulator computes. Not owned. */
+    const AggregateSpec* spec_;
+
+    /** The TypeId finalize() must produce. */
+    TypeId output_type_;
+
+    /** Running count, used by Count directly and by Avg alongside sum_. */
+    int64_t count_ = 0;
+
+    /** Running sum, used by Sum and Avg. Always accumulated as double regardless of output_type_; narrowed to int64_t in finalize() only if output_type_ is BIGINT. */
+    double sum_ = 0.0;
+
+    /** True once a Min/Max running extreme has been recorded at least once. */
+    bool has_extreme_ = false;
+
+    /** The current running minimum/maximum, valid iff has_extreme_. */
+    Value extreme_;
+
+    /** Values already counted/summed by a DISTINCT spec, for linear-scan dedup. Unused (stays empty) if !spec_->distinct or spec_'s function is Min/Max. */
+    std::vector<Value> seen_;
+};
+
+/**
  * @brief Executes an AggregatePlanNode: computes COUNT/SUM/AVG/MIN/MAX over
  *        every row produced by its single child, collapsing them into
  *        exactly one output row.
@@ -17,44 +138,11 @@ namespace minidb {
  * next() can yield the (single) result row, since no AggregateSpec's final
  * value is known until every row has been seen.
  *
- * ## Per-function accumulation rule
- *
- * For each AggregateSpec in plan_->aggregates, independently:
- *  - Count: increments a running count for every child row (if
- *    is_count_star) or for every row whose `argument` evaluates without
- *    error (otherwise) - this engine has no NULL representation for stored
- *    data (see Value::is_null()'s docs: it is a transient, never-persisted
- *    sentinel), so every evaluated argument always counts. If `distinct`,
- *    only the first occurrence of each distinct evaluated Value counts
- *    (compared via compare_values(), tracked in a per-spec linear-scan
- *    seen-list - see DistinctValueSet below).
- *  - Sum: evaluates `argument` for every row, widens it to a running
- *    accumulator (int64_t if the output column's type is BIGINT, double if
- *    DOUBLE - the Planner already decided this when building output_schema,
- *    so this executor never re-derives it), honoring `distinct` exactly
- *    like Count.
- *  - Avg: evaluates `argument` for every row, accumulates BOTH a running
- *    double sum and a running count (honoring `distinct`), and divides at
- *    the end.
- *  - Min/Max: evaluates `argument` for every row, tracks the
- *    smallest/largest Value seen so far via compare_values() (DISTINCT has
- *    no effect on Min/Max - a duplicate value cannot change which value is
- *    smallest/largest, so this executor does not bother deduplicating for
- *    these two even if `distinct` happens to be true).
- *
- * ## Empty result set (the child produced zero rows)
- *
- * Count and Sum have a well-defined identity element and emit it (0,
- * typed per output_schema): see AggregatePlanNode's docs - this is a
- * deliberate engine-specific convention chosen in place of standard SQL's
- * "return NULL", since this engine has no NULL representation for stored
- * data. Avg, Min, and Max have no such identity element and instead throw
- * ExecutionError - fabricating a value (e.g. 0) would silently look like a
- * real result rather than communicating "there was nothing to aggregate".
- *
- * This decision applies per-spec, independently - e.g.
- * `SELECT COUNT(*), MAX(salary) FROM empty_table` throws (because of
- * MAX), even though COUNT(*) alone would have succeeded with 0.
+ * Builds one AggregateAccumulator per entry in plan_->aggregates (see that
+ * class's docs for the full per-function accumulation/empty-result rules
+ * this executor relies on, rather than re-implementing them), feeds every
+ * child row to every accumulator via consume(), then calls finalize() on
+ * each to build the single result row.
  */
 class AggregateExecutor : public Executor {
 public:
@@ -74,18 +162,17 @@ public:
     /**
      * @brief Exhausts the child and computes every AggregateSpec's final value.
      *
-     * Calls child_->init(), then repeatedly calls child_->next(), feeding
-     * each row to every AggregateSpec's accumulator per this class's
-     * per-function accumulation rule (see class docs). Once the child is
-     * exhausted, finalizes each accumulator into one Value per spec (in
-     * plan_->aggregates order), builds the single result Tuple, and sets
-     * has_emitted_ = false so the first next() call returns it.
+     * Builds one AggregateAccumulator per entry in plan_->aggregates
+     * (reading each one's output type from plan_->output_schema at the
+     * matching index - never re-derived). Calls child_->init(), then
+     * repeatedly calls child_->next(), calling every accumulator's
+     * consume() on each row. Once the child is exhausted, calls every
+     * accumulator's finalize() (in plan_->aggregates order), builds the
+     * single result Tuple, and sets has_emitted_ = false so the first
+     * next() call returns it.
      *
-     * @throws ExecutionError if Avg, Min, or Max's accumulator never saw a
-     *         single row (see class docs' "Empty result set" section), or
-     *         if evaluating any spec's argument against any row throws
-     *         (e.g. a comparison inside Min/Max's compare_values() call
-     *         fails because the column's type is not comparable).
+     * @throws ExecutionError if any accumulator's consume() or finalize()
+     *         throws (see AggregateAccumulator's docs).
      */
     void init() override;
 

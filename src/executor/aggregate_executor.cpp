@@ -38,34 +38,6 @@ double to_double(const Value& v) {
 }
 
 /**
- * @brief Per-spec running accumulator state, one instance per AggregateSpec.
- *
- * Kept as a single local struct (rather than several parallel vectors) so
- * each spec's running state travels together through the accumulation loop
- * in AggregateExecutor::init().
- */
-struct Accumulator {
-    /** @brief Running row/value count. Used directly by Count; also doubles as AVG's per-spec divisor. */
-    int64_t count = 0;
-
-    /** @brief Running sum for Sum/Avg, widened to double regardless of the eventual output type. */
-    double sum = 0.0;
-
-    /** @brief Smallest/largest Value seen so far for Min/Max. */
-    Value extreme;
-
-    /** @brief True once `extreme` holds a real value (Min/Max saw at least one row). */
-    bool has_extreme = false;
-
-    /**
-     * @brief Distinct-value tracker for Count/Sum/Avg when `distinct` is
-     *        true. Never consulted for Min/Max (DISTINCT has no effect on
-     *        which value is smallest/largest).
-     */
-    std::vector<Value> seen;
-};
-
-/**
  * @brief Returns true iff @p candidate is already present in @p seen
  *        (compared via compare_values()), and appends it to @p seen if not.
  *
@@ -92,6 +64,111 @@ bool already_seen_or_insert(std::vector<Value>& seen, const Value& candidate) {
 
 }  // namespace
 
+// ===========================================================================
+// AggregateAccumulator
+// ===========================================================================
+
+AggregateAccumulator::AggregateAccumulator(const AggregateSpec* spec, TypeId output_type)
+    : spec_(spec), output_type_(output_type) {}
+
+void AggregateAccumulator::consume(const Tuple& row, const Schema& schema) {
+    if (spec_->is_count_star) {
+        // COUNT(*) counts every row unconditionally - no expression to
+        // evaluate at all.
+        ++count_;
+        return;
+    }
+
+    ExprEvaluator evaluator(&row, &schema);
+    // This engine has no NULL representation for stored data (see
+    // Value::is_null()'s docs: it is a transient, never-persisted
+    // sentinel), so every successfully evaluated argument always counts -
+    // there is no "skip NULL" branch to handle here.
+    Value v = evaluator.evaluate(*spec_->argument);
+
+    switch (spec_->func) {
+        case AggregateFunc::Count:
+            if (spec_->distinct && already_seen_or_insert(seen_, v)) {
+                break;
+            }
+            ++count_;
+            break;
+        case AggregateFunc::Sum:
+            if (spec_->distinct && already_seen_or_insert(seen_, v)) {
+                break;
+            }
+            sum_ += to_double(v);
+            break;
+        case AggregateFunc::Avg:
+            if (spec_->distinct && already_seen_or_insert(seen_, v)) {
+                break;
+            }
+            sum_ += to_double(v);
+            ++count_;
+            break;
+        case AggregateFunc::Min:
+            // DISTINCT has no effect on Min/Max - a duplicate value cannot
+            // change which value is smallest/largest, so `seen_` is never
+            // consulted for these two funcs even if `distinct` happens to
+            // be true.
+            if (!has_extreme_ || compare_values(v, extreme_) < 0) {
+                extreme_ = v;
+                has_extreme_ = true;
+            }
+            break;
+        case AggregateFunc::Max:
+            if (!has_extreme_ || compare_values(v, extreme_) > 0) {
+                extreme_ = v;
+                has_extreme_ = true;
+            }
+            break;
+    }
+}
+
+Value AggregateAccumulator::finalize() const {
+    switch (spec_->func) {
+        case AggregateFunc::Count:
+            // Count has a well-defined identity element (0) and emits it
+            // for an empty result set - a deliberate engine-specific
+            // convention in place of standard SQL's "return NULL", since
+            // this engine has no NULL representation for stored data.
+            return Value(static_cast<int64_t>(count_), TypeId::BIGINT);
+        case AggregateFunc::Sum:
+            // Sum also has a well-defined identity element (0): if zero
+            // rows contributed, sum_ is naturally still 0.0, which
+            // correctly yields integer 0 for a BIGINT output column.
+            if (output_type_ == TypeId::BIGINT) {
+                return Value(static_cast<int64_t>(sum_), TypeId::BIGINT);
+            }
+            return Value(sum_);
+        case AggregateFunc::Avg:
+            // Avg has no identity element - fabricating a value (e.g. 0)
+            // would silently look like a real result rather than
+            // communicating "there was nothing to aggregate".
+            if (count_ == 0) {
+                throw ExecutionError("AVG of zero rows");
+            }
+            return Value(sum_ / static_cast<double>(count_));
+        case AggregateFunc::Min:
+            if (!has_extreme_) {
+                throw ExecutionError("MIN of zero rows");
+            }
+            return extreme_;
+        case AggregateFunc::Max:
+            if (!has_extreme_) {
+                throw ExecutionError("MAX of zero rows");
+            }
+            return extreme_;
+    }
+    // Unreachable as long as AggregateFunc's enumerator list (ast.hpp) stays
+    // in sync with the cases above; kept to silence -Wreturn-type.
+    throw ExecutionError("internal error: unknown AggregateFunc in AggregateAccumulator::finalize");
+}
+
+// ===========================================================================
+// AggregateExecutor
+// ===========================================================================
+
 AggregateExecutor::AggregateExecutor(ExecutorContext* ctx, const AggregatePlanNode* plan,
                                       std::unique_ptr<Executor> child)
     : ctx_(ctx), plan_(plan), child_(std::move(child)) {}
@@ -100,73 +177,21 @@ void AggregateExecutor::init() {
     child_->init();
 
     const std::vector<AggregateSpec>& specs = plan_->aggregates;
-    std::vector<Accumulator> accs(specs.size());
+
+    // One AggregateAccumulator per spec, reading each one's output type
+    // from plan_->output_schema at the matching index - never re-derived.
+    std::vector<std::unique_ptr<AggregateAccumulator>> accumulators;
+    accumulators.reserve(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) {
+        const TypeId output_type = plan_->output_schema.get_column(static_cast<uint32_t>(i)).type;
+        accumulators.push_back(std::make_unique<AggregateAccumulator>(&specs[i], output_type));
+    }
 
     const Schema& child_schema = child_->output_schema();
     Tuple row;
     while (child_->next(&row)) {
-        ExprEvaluator evaluator(&row, &child_schema);
-
-        for (size_t i = 0; i < specs.size(); ++i) {
-            const AggregateSpec& spec = specs[i];
-            Accumulator& acc = accs[i];
-
-            if (spec.is_count_star) {
-                // COUNT(*) counts every child row unconditionally - no
-                // expression to evaluate at all.
-                ++acc.count;
-                continue;
-            }
-
-            // This engine has no NULL representation for stored data (see
-            // Value::is_null()'s docs: it is a transient, never-persisted
-            // sentinel), so every successfully evaluated argument always
-            // counts - there is no "skip NULL" branch to handle here.
-            Value v = evaluator.evaluate(*spec.argument);
-
-            switch (spec.func) {
-                case AggregateFunc::Count:
-                    if (spec.distinct) {
-                        if (already_seen_or_insert(acc.seen, v)) {
-                            break;
-                        }
-                    }
-                    ++acc.count;
-                    break;
-                case AggregateFunc::Sum:
-                    if (spec.distinct) {
-                        if (already_seen_or_insert(acc.seen, v)) {
-                            break;
-                        }
-                    }
-                    acc.sum += to_double(v);
-                    break;
-                case AggregateFunc::Avg:
-                    if (spec.distinct) {
-                        if (already_seen_or_insert(acc.seen, v)) {
-                            break;
-                        }
-                    }
-                    acc.sum += to_double(v);
-                    ++acc.count;
-                    break;
-                case AggregateFunc::Min:
-                    // DISTINCT has no effect on Min/Max - a duplicate value
-                    // cannot change which value is smallest/largest, so
-                    // `seen` is never consulted for these two funcs even if
-                    // `distinct` happens to be true.
-                    if (!acc.has_extreme || compare_values(v, acc.extreme) < 0) {
-                        acc.extreme = v;
-                        acc.has_extreme = true;
-                    }
-                    break;
-                case AggregateFunc::Max:
-                    if (!acc.has_extreme || compare_values(v, acc.extreme) > 0) {
-                        acc.extreme = v;
-                        acc.has_extreme = true;
-                    }
-                    break;
-            }
+        for (auto& acc : accumulators) {
+            acc->consume(row, child_schema);
         }
     }
 
@@ -176,53 +201,8 @@ void AggregateExecutor::init() {
     // never re-derives it from scratch.
     std::vector<Value> results;
     results.reserve(specs.size());
-
-    for (size_t i = 0; i < specs.size(); ++i) {
-        const AggregateSpec& spec = specs[i];
-        const Accumulator& acc = accs[i];
-        const TypeId output_type = plan_->output_schema.get_column(static_cast<uint32_t>(i)).type;
-
-        switch (spec.func) {
-            case AggregateFunc::Count:
-                // Count has a well-defined identity element (0) and emits
-                // it for an empty result set - a deliberate engine-specific
-                // convention in place of standard SQL's "return NULL",
-                // since this engine has no NULL representation for stored
-                // data.
-                results.push_back(Value(static_cast<int64_t>(acc.count), TypeId::BIGINT));
-                break;
-            case AggregateFunc::Sum:
-                // Sum also has a well-defined identity element (0): if zero
-                // rows contributed, acc.sum is naturally still 0.0, which
-                // correctly yields integer 0 for a BIGINT output column.
-                if (output_type == TypeId::BIGINT) {
-                    results.push_back(Value(static_cast<int64_t>(acc.sum), TypeId::BIGINT));
-                } else {
-                    results.push_back(Value(acc.sum));
-                }
-                break;
-            case AggregateFunc::Avg:
-                // Avg has no identity element - fabricating a value (e.g.
-                // 0) would silently look like a real result rather than
-                // communicating "there was nothing to aggregate".
-                if (acc.count == 0) {
-                    throw ExecutionError("AVG of zero rows");
-                }
-                results.push_back(Value(acc.sum / static_cast<double>(acc.count)));
-                break;
-            case AggregateFunc::Min:
-                if (!acc.has_extreme) {
-                    throw ExecutionError("MIN of zero rows");
-                }
-                results.push_back(acc.extreme);
-                break;
-            case AggregateFunc::Max:
-                if (!acc.has_extreme) {
-                    throw ExecutionError("MAX of zero rows");
-                }
-                results.push_back(acc.extreme);
-                break;
-        }
+    for (auto& acc : accumulators) {
+        results.push_back(acc->finalize());
     }
 
     result_ = Tuple(results, &plan_->output_schema);

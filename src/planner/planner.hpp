@@ -66,17 +66,24 @@ private:
     /**
      * @brief Builds the plan tree for a SELECT statement.
      *
-     * If `stmt.aggregates` is non-empty, dispatches immediately to
-     * plan_select_aggregate() instead of the ordinary path below - see
-     * that method's docs and SelectStatement::aggregates' own docs for the
-     * additional restrictions this implies.
-     *
-     * Otherwise (the ordinary, non-aggregate path - by far the common
-     * case), emits, innermost to outermost: a SeqScanPlanNode over
-     * @p stmt's table, then (if present) a FilterPlanNode for the WHERE
-     * clause, then (if present) a SortPlanNode for ORDER BY, then (unless
-     * @p stmt is `SELECT *`) a ProjectionPlanNode for the explicit column
-     * list, then (if present) a LimitPlanNode for LIMIT/OFFSET.
+     * Dispatch order (see SelectStatement::select_items' docs for the full
+     * description of these three shapes):
+     *  1. If `stmt.group_by` is non-empty, dispatches to
+     *     plan_select_group_by() - checked FIRST, since a grouped query's
+     *     `select_items` may itself be non-empty and contain aggregates,
+     *     which would otherwise look like case 2 below.
+     *  2. Else if `stmt.select_star` is false and at least one
+     *     `stmt.select_items` entry is `SelectItemKind::Aggregate`,
+     *     dispatches to plan_select_aggregate().
+     *  3. Otherwise (the ordinary, non-aggregate, non-grouped path - by far
+     *     the common case), emits, innermost to outermost: a
+     *     SeqScanPlanNode over @p stmt's table, then (if present) a
+     *     FilterPlanNode for the WHERE clause, then (if present) a
+     *     SortPlanNode for ORDER BY, then (unless @p stmt is `SELECT *`) a
+     *     ProjectionPlanNode for the explicit column list (every
+     *     `select_items` entry here is guaranteed `SelectItemKind::Column`
+     *     - see case 2's condition - so the column names are extracted
+     *     directly), then (if present) a LimitPlanNode for LIMIT/OFFSET.
      *
      * @param stmt The SELECT statement to plan.
      *
@@ -84,15 +91,17 @@ private:
      *
      * @throws PlanError if @p stmt's table does not exist, or if any
      *         referenced column (in the column list, WHERE clause, ORDER
-     *         BY clause, or an aggregate's argument) does not exist in the
-     *         table's schema, or (for an aggregate query) any of the
-     *         restrictions plan_select_aggregate() documents are violated.
+     *         BY clause, an aggregate's argument, or GROUP BY) does not
+     *         exist in the table's schema, or any of the restrictions
+     *         plan_select_aggregate()/plan_select_group_by() document are
+     *         violated.
      */
     std::unique_ptr<PlanNode> plan_select(const SelectStatement& stmt);
 
     /**
-     * @brief Builds the plan tree for an aggregate SELECT statement (one
-     *        whose `stmt.aggregates` is non-empty).
+     * @brief Builds the plan tree for a whole-table aggregate SELECT
+     *        statement (`stmt.group_by` empty, every `stmt.select_items`
+     *        entry is `SelectItemKind::Aggregate`).
      *
      * Emits a SeqScanPlanNode over @p stmt's table, then (if present) a
      * FilterPlanNode for the WHERE clause, then a single AggregatePlanNode
@@ -100,20 +109,23 @@ private:
      * docs and AggregatePlanNode's own docs for why no Sort/Projection/
      * Limit node is ever added here.
      *
-     * For each `AggregateExpr` in `stmt.aggregates`, builds one
-     * `AggregateSpec`: clones the argument expression (via the same
-     * `clone_expr()` helper used for `FilterPlanNode::predicate`) and
-     * resolves it against the table's schema if it is a bare
-     * `ColumnRefExpr` (the only argument shape this phase needs to
-     * validate column existence for - a more general expression argument
-     * is type-checked the same way a WHERE clause expression already is,
-     * by evaluation-time failure, not ahead of time). Computes each
-     * spec's `display_name` by rendering the aggregate call as written
-     * (e.g. `"COUNT(*)"`, `"AVG(salary)"`, `"COUNT(DISTINCT dept)"`).
+     * For each `SelectItem` in `stmt.select_items` (every one of which is
+     * `SelectItemKind::Aggregate` here - callers must check this first),
+     * builds one `AggregateSpec` from its `aggregate` field: clones the
+     * argument expression (via the same `clone_expr()` helper used for
+     * `FilterPlanNode::predicate`) and resolves it against the table's
+     * schema if it is a bare `ColumnRefExpr` (the only argument shape this
+     * phase needs to validate column existence for - a more general
+     * expression argument is type-checked the same way a WHERE clause
+     * expression already is, by evaluation-time failure, not ahead of
+     * time). Computes each spec's `display_name` by rendering the
+     * aggregate call as written (e.g. `"COUNT(*)"`, `"AVG(salary)"`,
+     * `"COUNT(DISTINCT dept)"`).
      *
-     * @param stmt The SELECT statement to plan. `stmt.aggregates` must be
-     *        non-empty (callers - i.e. plan_select() - must check this
-     *        first).
+     * @param stmt The SELECT statement to plan. Every `stmt.select_items`
+     *        entry must be `SelectItemKind::Aggregate` and `stmt.group_by`
+     *        must be empty (callers - i.e. plan_select() - must check
+     *        this first).
      *
      * @return The root of the resulting plan subtree - always an
      *         AggregatePlanNode.
@@ -122,14 +134,65 @@ private:
      *         aggregate's argument references a column that does not
      *         exist in the table's schema; if SUM or AVG is applied to a
      *         non-numeric column (anything other than TypeId::INTEGER/
-     *         BIGINT/FLOAT/DOUBLE); if `stmt.select_star` is true or
-     *         `stmt.columns` is non-empty (a plain column cannot appear
-     *         alongside an aggregate without GROUP BY); or if
-     *         `stmt.order_by` is non-empty or `stmt.limit`/`stmt.offset`
-     *         is not -1 (meaningless without GROUP BY, since the result
-     *         is always exactly one row).
+     *         BIGINT/FLOAT/DOUBLE); if `stmt.select_star` is true or any
+     *         `stmt.select_items` entry is `SelectItemKind::Column` (a
+     *         plain column cannot appear alongside an aggregate without
+     *         GROUP BY); or if `stmt.order_by` is non-empty or
+     *         `stmt.limit`/`stmt.offset` is not -1 (meaningless without
+     *         GROUP BY, since the result is always exactly one row).
      */
     std::unique_ptr<PlanNode> plan_select_aggregate(const SelectStatement& stmt);
+
+    /**
+     * @brief Builds the plan tree for a grouped aggregate SELECT statement
+     *        (`stmt.group_by` non-empty).
+     *
+     * Emits a SeqScanPlanNode over @p stmt's table, then (if present) a
+     * FilterPlanNode for the WHERE clause, then a single
+     * GroupAggregatePlanNode on top, then (if present) a SortPlanNode for
+     * ORDER BY, then (if present) a LimitPlanNode for LIMIT/OFFSET - see
+     * plan_node.hpp's "Physical operator order for SELECT" docs and
+     * GroupAggregatePlanNode's own docs for why Sort/Limit (but never
+     * Projection) may wrap this node, unlike plan_select_aggregate()'s
+     * result.
+     *
+     * First resolves and validates every name in `stmt.group_by` against
+     * the table's schema. Then, for each `SelectItem` in
+     * `stmt.select_items`, in order, builds one `GroupSelectItem`:
+     *  - `SelectItemKind::Column`: the column's name must appear in
+     *    `stmt.group_by` (checked by simple membership test) - otherwise
+     *    PlanError. `GroupSelectItem::is_aggregate = false`,
+     *    `column_name` copied directly.
+     *  - `SelectItemKind::Aggregate`: builds an `AggregateSpec` exactly
+     *    the same way plan_select_aggregate() does for each of its items
+     *    (same `clone_expr()`/column-resolution/SUM-AVG-numeric-gate/
+     *    display_name logic - shared, not duplicated, between the two
+     *    methods). `GroupSelectItem::is_aggregate = true`.
+     *
+     * @param stmt The SELECT statement to plan. `stmt.group_by` must be
+     *        non-empty (callers - i.e. plan_select() - must check this
+     *        first).
+     *
+     * @return The root of the resulting plan subtree - a
+     *         GroupAggregatePlanNode, optionally wrapped in a SortPlanNode
+     *         and/or LimitPlanNode.
+     *
+     * @throws PlanError if @p stmt's table does not exist; if
+     *         `stmt.select_star` is true; if any name in `stmt.group_by`
+     *         does not exist as a column in the table's schema; if any
+     *         `SelectItemKind::Column` item's name is not itself one of
+     *         `stmt.group_by`; if any aggregate's argument references a
+     *         column that does not exist in the table's schema; if SUM or
+     *         AVG is applied to a non-numeric column; or if any ORDER BY
+     *         key does not exist in the resulting output_schema (a sort
+     *         key must be one of the SELECT-list's own output columns -
+     *         unlike the ordinary, non-aggregate SELECT path, which can
+     *         sort on any column of the full pre-projection row, sorting
+     *         here happens AFTER grouping/aggregation collapses the row
+     *         shape, so only the grouped output's own columns remain
+     *         available to sort by).
+     */
+    std::unique_ptr<PlanNode> plan_select_group_by(const SelectStatement& stmt);
 
     /**
      * @brief Builds the plan tree for an INSERT statement.

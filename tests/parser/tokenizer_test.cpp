@@ -82,6 +82,13 @@ TEST(TokenizerKeywords, CreateTable) {
     EXPECT_EQ(t[1].type, TokenType::TABLE);
 }
 
+TEST(TokenizerKeywords, GroupBy) {
+    auto t = tok("GROUP BY");
+    ASSERT_EQ(t.size(), 2u);
+    EXPECT_EQ(t[0].type, TokenType::GROUP);
+    EXPECT_EQ(t[1].type, TokenType::BY);
+}
+
 TEST(TokenizerKeywords, DropIndex) {
     auto t = tok("DROP INDEX");
     ASSERT_EQ(t.size(), 2u);

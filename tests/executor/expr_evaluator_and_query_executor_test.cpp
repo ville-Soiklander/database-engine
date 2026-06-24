@@ -27,6 +27,7 @@
 #include "executor/executor.hpp"
 #include "executor/expr_evaluator.hpp"
 #include "executor/filter_executor.hpp"
+#include "executor/group_aggregate_executor.hpp"
 #include "executor/index_scan_executor.hpp"
 #include "executor/limit_executor.hpp"
 #include "executor/projection_executor.hpp"
@@ -979,6 +980,360 @@ TEST_F(QueryExecutorTest, AggregateNextAfterExhaustionKeepsReturningFalse) {
     exec.init();
 
     Tuple t;
+    EXPECT_TRUE(exec.next(&t));
+    EXPECT_FALSE(exec.next(&t));
+    EXPECT_FALSE(exec.next(&t));
+}
+
+// ===========================================================================
+// GroupAggregateExecutor
+//
+// A separate "emp" table (dept, region, salary, role) is built per-test via
+// the make_emp_table() helper below, since "users" has no columns suited to
+// grouping. Standard fixture data (see make_emp_table()'s own docs):
+//   (Engineering, North, 1000, Eng), (Engineering, North, 2000, Mgr),
+//   (Sales,       North, 1500, Eng), (Sales,       South, 1500, Eng)
+// so dept={Engineering: 2 rows, Sales: 2 rows}, region x dept has 3 distinct
+// combinations (Engineering/North, Sales/North, Sales/South), and "Eng"
+// appears as a role in both dept groups (for per-group DISTINCT scoping).
+// ===========================================================================
+
+namespace {
+
+/** @brief Builds a GroupSelectItem for a plain group-by column. */
+GroupSelectItem make_group_column_item(const std::string& col) {
+    GroupSelectItem item;
+    item.is_aggregate = false;
+    item.column_name = col;
+    return item;
+}
+
+/** @brief Builds a GroupSelectItem wrapping a COUNT(*) AggregateSpec. */
+GroupSelectItem make_group_count_star_item() {
+    GroupSelectItem item;
+    item.is_aggregate = true;
+    item.aggregate = make_count_star_spec();
+    return item;
+}
+
+/** @brief Builds a GroupSelectItem wrapping a FUNC(col)/FUNC(DISTINCT col) AggregateSpec. */
+GroupSelectItem make_group_agg_item(AggregateFunc func, const std::string& col, bool distinct = false) {
+    GroupSelectItem item;
+    item.is_aggregate = true;
+    item.aggregate = make_col_spec(func, col, distinct);
+    return item;
+}
+
+}  // namespace
+
+/**
+ * @brief Extension of QueryExecutorTest adding a second "emp" table with
+ *        columns suited to GROUP BY: dept (VARCHAR), region (VARCHAR),
+ *        salary (INTEGER), role (VARCHAR).
+ *
+ * Reuses the same Catalog/BufferPoolManager the base fixture already set
+ * up (SetUp() runs first), so "users" and "emp" coexist in one Catalog
+ * exactly like a real multi-table database would.
+ */
+class GroupAggregateExecutorTest : public QueryExecutorTest {
+protected:
+    void SetUp() override {
+        QueryExecutorTest::SetUp();
+
+        emp_schema_ = std::make_unique<Schema>(std::vector<Column>{
+            Column("dept", /*length=*/20, /*nullable=*/true, /*primary_key=*/false),
+            Column("region", /*length=*/20, /*nullable=*/true, /*primary_key=*/false),
+            Column("salary", TypeId::INTEGER, /*nullable=*/true, /*primary_key=*/false),
+            Column("role", /*length=*/20, /*nullable=*/true, /*primary_key=*/false),
+        });
+        emp_info_ = catalog_->create_table("emp", *emp_schema_);
+        ASSERT_NE(emp_info_, nullptr);
+
+        TableHeap heap(bpm_.get(), emp_info_->first_page_id);
+        insert_emp_row(heap, "Engineering", "North", 1000, "Eng");
+        insert_emp_row(heap, "Engineering", "North", 2000, "Mgr");
+        insert_emp_row(heap, "Sales", "North", 1500, "Eng");
+        insert_emp_row(heap, "Sales", "South", 1500, "Eng");
+    }
+
+    void TearDown() override {
+        emp_info_ = nullptr;
+        emp_schema_.reset();
+        QueryExecutorTest::TearDown();
+    }
+
+    void insert_emp_row(TableHeap& heap, const std::string& dept, const std::string& region, int32_t salary,
+                         const std::string& role) {
+        RID rid;
+        Tuple tuple({Value(std::string(dept)), Value(std::string(region)), Value(salary), Value(std::string(role))},
+                    emp_schema_.get());
+        ASSERT_TRUE(heap.insert_tuple(tuple, &rid));
+    }
+
+    /** @brief Finds a result row by its "dept" column value (column index 0 in the group's output). */
+    static const Tuple* find_row_by_first_column(const std::vector<Tuple>& rows, const Schema& schema,
+                                                  const std::string& value) {
+        for (const Tuple& row : rows) {
+            if (row.get_value(&schema, 0).get_varchar() == value) {
+                return &row;
+            }
+        }
+        return nullptr;
+    }
+
+    std::unique_ptr<Schema> emp_schema_;
+    TableInfo* emp_info_ = nullptr;
+};
+
+TEST_F(GroupAggregateExecutorTest, GroupByDeptCountStarOneRowPerGroup) {
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("dept"));
+    items.push_back(make_group_count_star_item());
+    Schema out_schema(std::vector<Column>{
+        Column("dept", /*length=*/20, true, false),
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 2u);
+
+    const Tuple* eng = find_row_by_first_column(rows, out_schema, "Engineering");
+    const Tuple* sales = find_row_by_first_column(rows, out_schema, "Sales");
+    ASSERT_NE(eng, nullptr);
+    ASSERT_NE(sales, nullptr);
+    EXPECT_EQ(eng->get_value(&out_schema, 1).get_bigint(), 2);
+    EXPECT_EQ(sales->get_value(&out_schema, 1).get_bigint(), 2);
+}
+
+TEST_F(GroupAggregateExecutorTest, GroupByCountStarThenDeptOutputColumnOrderMatchesSelectList) {
+    // SELECT COUNT(*), dept ... - output column order must be COUNT(*) then
+    // dept, proving the executor reads select_items strictly in order
+    // regardless of how it internally tracks aggregates vs. plain columns.
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_count_star_item());
+    items.push_back(make_group_column_item("dept"));
+    Schema out_schema(std::vector<Column>{
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+        Column("dept", /*length=*/20, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 2u);
+
+    // Verify output Schema's own column order, not just values.
+    EXPECT_EQ(exec.output_schema().get_column(0).name, "COUNT(*)");
+    EXPECT_EQ(exec.output_schema().get_column(1).name, "dept");
+
+    for (const Tuple& row : rows) {
+        int64_t count = row.get_value(&out_schema, 0).get_bigint();
+        std::string dept = row.get_value(&out_schema, 1).get_varchar();
+        EXPECT_EQ(count, 2);
+        EXPECT_TRUE(dept == "Engineering" || dept == "Sales");
+    }
+}
+
+TEST_F(GroupAggregateExecutorTest, GroupBySumAvgMinMaxOverSalaryPerDept) {
+    // Engineering salaries: {1000, 2000} -> sum=3000, avg=1500, min=1000, max=2000.
+    // Sales salaries: {1500, 1500} -> sum=3000, avg=1500, min=1500, max=1500.
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("dept"));
+    items.push_back(make_group_agg_item(AggregateFunc::Sum, "salary"));
+    items.push_back(make_group_agg_item(AggregateFunc::Avg, "salary"));
+    items.push_back(make_group_agg_item(AggregateFunc::Min, "salary"));
+    items.push_back(make_group_agg_item(AggregateFunc::Max, "salary"));
+    Schema out_schema(std::vector<Column>{
+        Column("dept", /*length=*/20, true, false),
+        Column("SUM", TypeId::BIGINT, true, false),
+        Column("AVG", TypeId::DOUBLE, true, false),
+        Column("MIN", TypeId::INTEGER, true, false),
+        Column("MAX", TypeId::INTEGER, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 2u);
+
+    const Tuple* eng = find_row_by_first_column(rows, out_schema, "Engineering");
+    ASSERT_NE(eng, nullptr);
+    EXPECT_EQ(eng->get_value(&out_schema, 1).get_bigint(), 3000);
+    EXPECT_DOUBLE_EQ(eng->get_value(&out_schema, 2).get_double(), 1500.0);
+    EXPECT_EQ(eng->get_value(&out_schema, 3).get_integer(), 1000);
+    EXPECT_EQ(eng->get_value(&out_schema, 4).get_integer(), 2000);
+
+    const Tuple* sales = find_row_by_first_column(rows, out_schema, "Sales");
+    ASSERT_NE(sales, nullptr);
+    EXPECT_EQ(sales->get_value(&out_schema, 1).get_bigint(), 3000);
+    EXPECT_DOUBLE_EQ(sales->get_value(&out_schema, 2).get_double(), 1500.0);
+    EXPECT_EQ(sales->get_value(&out_schema, 3).get_integer(), 1500);
+    EXPECT_EQ(sales->get_value(&out_schema, 4).get_integer(), 1500);
+}
+
+TEST_F(GroupAggregateExecutorTest, GroupByCountDistinctRoleIsScopedPerGroupNotGlobally) {
+    // "Eng" appears as a role in BOTH dept groups (Engineering and Sales).
+    // Per-group DISTINCT must count it once in EACH group, not deduplicate
+    // it globally across groups - Engineering roles {Eng, Mgr} -> 2 distinct;
+    // Sales roles {Eng, Eng} -> 1 distinct.
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("dept"));
+    items.push_back(make_group_agg_item(AggregateFunc::Count, "role", /*distinct=*/true));
+    Schema out_schema(std::vector<Column>{
+        Column("dept", /*length=*/20, true, false),
+        Column("COUNT(DISTINCT role)", TypeId::BIGINT, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 2u);
+
+    const Tuple* eng = find_row_by_first_column(rows, out_schema, "Engineering");
+    const Tuple* sales = find_row_by_first_column(rows, out_schema, "Sales");
+    ASSERT_NE(eng, nullptr);
+    ASSERT_NE(sales, nullptr);
+    EXPECT_EQ(eng->get_value(&out_schema, 1).get_bigint(), 2);
+    EXPECT_EQ(sales->get_value(&out_schema, 1).get_bigint(), 1);
+}
+
+TEST_F(GroupAggregateExecutorTest, GroupByWithFilterBeneathReflectsOnlyFilteredRows) {
+    // WHERE salary > 1000 excludes the Engineering/1000/Eng row, leaving
+    // Engineering with just 1 row (the Mgr/2000 one) and Sales with 2.
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    FilterPlanNode filter_plan(*emp_schema_, make_cmp("salary", BinaryOp::Gt, Value(int32_t{1000})));
+    auto filter = std::make_unique<FilterExecutor>(ctx_.get(), &filter_plan, std::move(scan));
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("dept"));
+    items.push_back(make_group_count_star_item());
+    Schema out_schema(std::vector<Column>{
+        Column("dept", /*length=*/20, true, false),
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(filter));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 2u);
+
+    const Tuple* eng = find_row_by_first_column(rows, out_schema, "Engineering");
+    const Tuple* sales = find_row_by_first_column(rows, out_schema, "Sales");
+    ASSERT_NE(eng, nullptr);
+    ASSERT_NE(sales, nullptr);
+    EXPECT_EQ(eng->get_value(&out_schema, 1).get_bigint(), 1);
+    EXPECT_EQ(sales->get_value(&out_schema, 1).get_bigint(), 2);
+}
+
+TEST_F(GroupAggregateExecutorTest, GroupByMultiColumnRegionAndDeptProducesSeparateGroups) {
+    // Sales/North and Sales/South must be separate groups even though both
+    // share dept="Sales" - proving multi-column grouping distinguishes rows
+    // that agree on one key but differ on another.
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("region"));
+    items.push_back(make_group_column_item("dept"));
+    items.push_back(make_group_count_star_item());
+    Schema out_schema(std::vector<Column>{
+        Column("region", /*length=*/20, true, false),
+        Column("dept", /*length=*/20, true, false),
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"region", "dept"}, std::move(items));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    // 3 distinct (region, dept) combinations: (North, Engineering),
+    // (North, Sales), (South, Sales).
+    ASSERT_EQ(rows.size(), 3u);
+
+    int64_t total = 0;
+    for (const Tuple& row : rows) {
+        total += row.get_value(&out_schema, 2).get_bigint();
+    }
+    EXPECT_EQ(total, 4);
+}
+
+TEST_F(GroupAggregateExecutorTest, GroupByWithFilterExcludingAllRowsReturnsZeroRows) {
+    // WHERE salary > 999999 matches nothing, so the Filter passes zero rows
+    // to GroupAggregateExecutor - zero groups are ever created, so next()
+    // must return false immediately, NOT one row with a 0 count (the key
+    // semantic difference from AggregateExecutor's always-one-row
+    // behavior over a whole-table aggregate).
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    FilterPlanNode filter_plan(*emp_schema_, make_cmp("salary", BinaryOp::Gt, Value(int32_t{999999})));
+    auto filter = std::make_unique<FilterExecutor>(ctx_.get(), &filter_plan, std::move(scan));
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("dept"));
+    items.push_back(make_group_count_star_item());
+    Schema out_schema(std::vector<Column>{
+        Column("dept", /*length=*/20, true, false),
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(filter));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    EXPECT_EQ(rows.size(), 0u);
+
+    // Double-check via next() directly, in case drain() masked something.
+    Tuple t;
+    EXPECT_FALSE(exec.next(&t));
+}
+
+TEST_F(GroupAggregateExecutorTest, GroupByNextAfterExhaustionKeepsReturningFalse) {
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("dept"));
+    items.push_back(make_group_count_star_item());
+    Schema out_schema(std::vector<Column>{
+        Column("dept", /*length=*/20, true, false),
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(scan));
+    exec.init();
+
+    Tuple t;
+    EXPECT_TRUE(exec.next(&t));
     EXPECT_TRUE(exec.next(&t));
     EXPECT_FALSE(exec.next(&t));
     EXPECT_FALSE(exec.next(&t));

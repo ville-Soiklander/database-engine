@@ -164,13 +164,22 @@ std::unique_ptr<SelectStatement> Parser::parse_select() {
         stmt->select_star = true;
     } else {
         stmt->select_star = false;
-        parse_select_list(stmt->columns, stmt->aggregates);
+        parse_select_list(stmt->select_items);
     }
 
     consume(TokenType::FROM);
     stmt->table = consume_identifier();
 
     stmt->where_clause = try_consume(TokenType::WHERE) ? parse_expr() : nullptr;
+
+    // GROUP BY items are always plain identifiers (never aggregate calls),
+    // so the existing comma-separated identifier list parser used for
+    // INSERT's column list is reused here rather than duplicating that
+    // small loop.
+    if (try_consume(TokenType::GROUP)) {
+        consume(TokenType::BY);
+        stmt->group_by = parse_column_name_list();
+    }
 
     if (try_consume(TokenType::ORDER)) {
         consume(TokenType::BY);
@@ -191,11 +200,13 @@ std::unique_ptr<SelectStatement> Parser::parse_select() {
     return stmt;
 }
 
-void Parser::parse_select_list(std::vector<std::string>& out_columns,
-                                std::vector<std::unique_ptr<AggregateExpr>>& out_aggregates) {
+void Parser::parse_select_list(std::vector<SelectItem>& out_items) {
     // Loop body parses exactly one comma-separated item per iteration; the
     // outer while (try_consume(COMMA)) drives repetition, matching the style
-    // of parse_column_name_list() and parse_order_by_list() above.
+    // of parse_column_name_list() and parse_order_by_list() above. Each item
+    // is appended directly to out_items, in order, so a plain column and an
+    // aggregate call can freely interleave in the resulting list exactly as
+    // they appeared in the SQL source.
     while (true) {
         AggregateFunc func;
         bool is_aggregate_call = true;
@@ -219,6 +230,9 @@ void Parser::parse_select_list(std::vector<std::string>& out_columns,
             consume_any();  // the COUNT_KW/SUM_KW/AVG_KW/MIN_KW/MAX_KW token
             consume(TokenType::LPAREN);
 
+            SelectItem item;
+            item.item_kind = SelectItemKind::Aggregate;
+
             if (peek_type() == TokenType::STAR) {
                 // STAR is only legal directly after COUNT - SUM(*)/AVG(*)/
                 // MIN(*)/MAX(*) are not valid SQL.
@@ -227,19 +241,23 @@ void Parser::parse_select_list(std::vector<std::string>& out_columns,
                 }
                 consume_any();
                 consume(TokenType::RPAREN);
-                out_aggregates.push_back(std::make_unique<AggregateExpr>(
-                    AggregateFunc::Count, /*count_star=*/true, /*dist=*/false, nullptr));
+                item.aggregate = std::make_unique<AggregateExpr>(
+                    AggregateFunc::Count, /*count_star=*/true, /*dist=*/false, nullptr);
             } else {
                 bool dist = try_consume(TokenType::DISTINCT);
                 std::unique_ptr<Expr> arg = parse_expr();
                 consume(TokenType::RPAREN);
-                out_aggregates.push_back(std::make_unique<AggregateExpr>(
-                    func, /*count_star=*/false, dist, std::move(arg)));
+                item.aggregate = std::make_unique<AggregateExpr>(
+                    func, /*count_star=*/false, dist, std::move(arg));
             }
+            out_items.push_back(std::move(item));
         } else {
             // Plain projection item: a bare column name, exactly like
             // parse_column_name_list() handles each element.
-            out_columns.push_back(consume_identifier());
+            SelectItem item;
+            item.item_kind = SelectItemKind::Column;
+            item.column_name = consume_identifier();
+            out_items.push_back(std::move(item));
         }
 
         if (!try_consume(TokenType::COMMA)) {

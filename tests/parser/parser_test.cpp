@@ -70,7 +70,7 @@ TEST(ParserSelect, StarProjection) {
     auto& sel = static_cast<SelectStatement&>(*stmt);
     EXPECT_TRUE(sel.select_star);
     EXPECT_EQ(sel.table, "t");
-    EXPECT_TRUE(sel.columns.empty());
+    EXPECT_TRUE(sel.select_items.empty());
     EXPECT_FALSE(sel.distinct);
     EXPECT_EQ(sel.where_clause, nullptr);
 }
@@ -80,10 +80,13 @@ TEST(ParserSelect, ExplicitColumnList) {
     ASSERT_NE(stmt, nullptr);
     auto& sel = static_cast<SelectStatement&>(*stmt);
     EXPECT_FALSE(sel.select_star);
-    ASSERT_EQ(sel.columns.size(), 3u);
-    EXPECT_EQ(sel.columns[0], "a");
-    EXPECT_EQ(sel.columns[1], "b");
-    EXPECT_EQ(sel.columns[2], "c");
+    ASSERT_EQ(sel.select_items.size(), 3u);
+    EXPECT_EQ(sel.select_items[0].item_kind, SelectItemKind::Column);
+    EXPECT_EQ(sel.select_items[0].column_name, "a");
+    EXPECT_EQ(sel.select_items[1].item_kind, SelectItemKind::Column);
+    EXPECT_EQ(sel.select_items[1].column_name, "b");
+    EXPECT_EQ(sel.select_items[2].item_kind, SelectItemKind::Column);
+    EXPECT_EQ(sel.select_items[2].column_name, "c");
 }
 
 TEST(ParserSelect, DistinctModifier) {
@@ -91,8 +94,8 @@ TEST(ParserSelect, DistinctModifier) {
     auto& sel = static_cast<SelectStatement&>(*stmt);
     EXPECT_TRUE(sel.distinct);
     EXPECT_FALSE(sel.select_star);
-    ASSERT_EQ(sel.columns.size(), 1u);
-    EXPECT_EQ(sel.columns[0], "a");
+    ASSERT_EQ(sel.select_items.size(), 1u);
+    EXPECT_EQ(sel.select_items[0].column_name, "a");
 }
 
 TEST(ParserSelect, WhereEqualityComparison) {
@@ -287,30 +290,31 @@ TEST(ParserSelectAggregate, CountStar) {
     ASSERT_NE(stmt, nullptr);
     auto& sel = static_cast<SelectStatement&>(*stmt);
     EXPECT_FALSE(sel.select_star);
-    EXPECT_TRUE(sel.columns.empty());
-    ASSERT_EQ(sel.aggregates.size(), 1u);
-    EXPECT_EQ(sel.aggregates[0]->func, AggregateFunc::Count);
-    EXPECT_TRUE(sel.aggregates[0]->is_count_star);
-    EXPECT_FALSE(sel.aggregates[0]->distinct);
-    EXPECT_EQ(sel.aggregates[0]->argument, nullptr);
+    ASSERT_EQ(sel.select_items.size(), 1u);
+    EXPECT_EQ(sel.select_items[0].item_kind, SelectItemKind::Aggregate);
+    EXPECT_EQ(sel.select_items[0].aggregate->func, AggregateFunc::Count);
+    EXPECT_TRUE(sel.select_items[0].aggregate->is_count_star);
+    EXPECT_FALSE(sel.select_items[0].aggregate->distinct);
+    EXPECT_EQ(sel.select_items[0].aggregate->argument, nullptr);
 }
 
 TEST(ParserSelectAggregate, AllFiveFunctionsOnColumn) {
     auto stmt = parse_sql("SELECT COUNT(col), SUM(col), AVG(col), MIN(col), MAX(col) FROM t;");
     ASSERT_NE(stmt, nullptr);
     auto& sel = static_cast<SelectStatement&>(*stmt);
-    EXPECT_TRUE(sel.columns.empty());
-    ASSERT_EQ(sel.aggregates.size(), 5u);
+    ASSERT_EQ(sel.select_items.size(), 5u);
 
     const AggregateFunc expected_funcs[] = {AggregateFunc::Count, AggregateFunc::Sum, AggregateFunc::Avg,
                                              AggregateFunc::Min, AggregateFunc::Max};
     for (size_t i = 0; i < 5; ++i) {
-        EXPECT_EQ(sel.aggregates[i]->func, expected_funcs[i]);
-        EXPECT_FALSE(sel.aggregates[i]->is_count_star);
-        EXPECT_FALSE(sel.aggregates[i]->distinct);
-        ASSERT_NE(sel.aggregates[i]->argument, nullptr);
-        ASSERT_EQ(sel.aggregates[i]->argument->kind(), ExprKind::ColumnRef);
-        auto& col_ref = static_cast<ColumnRefExpr&>(*sel.aggregates[i]->argument);
+        ASSERT_EQ(sel.select_items[i].item_kind, SelectItemKind::Aggregate);
+        const AggregateExpr& agg = *sel.select_items[i].aggregate;
+        EXPECT_EQ(agg.func, expected_funcs[i]);
+        EXPECT_FALSE(agg.is_count_star);
+        EXPECT_FALSE(agg.distinct);
+        ASSERT_NE(agg.argument, nullptr);
+        ASSERT_EQ(agg.argument->kind(), ExprKind::ColumnRef);
+        auto& col_ref = static_cast<ColumnRefExpr&>(*agg.argument);
         EXPECT_EQ(col_ref.column_name, "col");
     }
 }
@@ -318,25 +322,95 @@ TEST(ParserSelectAggregate, AllFiveFunctionsOnColumn) {
 TEST(ParserSelectAggregate, CountDistinct) {
     auto stmt = parse_sql("SELECT COUNT(DISTINCT col) FROM t;");
     auto& sel = static_cast<SelectStatement&>(*stmt);
-    ASSERT_EQ(sel.aggregates.size(), 1u);
-    EXPECT_EQ(sel.aggregates[0]->func, AggregateFunc::Count);
-    EXPECT_FALSE(sel.aggregates[0]->is_count_star);
-    EXPECT_TRUE(sel.aggregates[0]->distinct);
-    ASSERT_NE(sel.aggregates[0]->argument, nullptr);
-    auto& col_ref = static_cast<ColumnRefExpr&>(*sel.aggregates[0]->argument);
+    ASSERT_EQ(sel.select_items.size(), 1u);
+    ASSERT_EQ(sel.select_items[0].item_kind, SelectItemKind::Aggregate);
+    const AggregateExpr& agg = *sel.select_items[0].aggregate;
+    EXPECT_EQ(agg.func, AggregateFunc::Count);
+    EXPECT_FALSE(agg.is_count_star);
+    EXPECT_TRUE(agg.distinct);
+    ASSERT_NE(agg.argument, nullptr);
+    auto& col_ref = static_cast<ColumnRefExpr&>(*agg.argument);
     EXPECT_EQ(col_ref.column_name, "col");
 }
 
 TEST(ParserSelectAggregate, MixedPlainColumnAndAggregateParsesSuccessfully) {
-    // Rejecting this mix is the Planner's job (a semantic check), not the
-    // Parser's (a syntax check) - see SelectStatement::aggregates' docs.
+    // Rejecting this mix without GROUP BY is the Planner's job (a semantic
+    // check), not the Parser's (a syntax check) - see SelectStatement::
+    // select_items' docs.
     auto stmt = parse_sql("SELECT dept, COUNT(*) FROM t;");
     ASSERT_NE(stmt, nullptr);
     auto& sel = static_cast<SelectStatement&>(*stmt);
-    ASSERT_EQ(sel.columns.size(), 1u);
-    EXPECT_EQ(sel.columns[0], "dept");
-    ASSERT_EQ(sel.aggregates.size(), 1u);
-    EXPECT_TRUE(sel.aggregates[0]->is_count_star);
+    ASSERT_EQ(sel.select_items.size(), 2u);
+    EXPECT_EQ(sel.select_items[0].item_kind, SelectItemKind::Column);
+    EXPECT_EQ(sel.select_items[0].column_name, "dept");
+    EXPECT_EQ(sel.select_items[1].item_kind, SelectItemKind::Aggregate);
+    EXPECT_TRUE(sel.select_items[1].aggregate->is_count_star);
+}
+
+// ===========================================================================
+// SELECT GROUP BY
+// ===========================================================================
+
+TEST(ParserSelectGroupBy, ColumnThenAggregatePreservesOrder) {
+    auto stmt = parse_sql("SELECT dept, COUNT(*) FROM t GROUP BY dept;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+
+    ASSERT_EQ(sel.group_by.size(), 1u);
+    EXPECT_EQ(sel.group_by[0], "dept");
+
+    ASSERT_EQ(sel.select_items.size(), 2u);
+    EXPECT_EQ(sel.select_items[0].item_kind, SelectItemKind::Column);
+    EXPECT_EQ(sel.select_items[0].column_name, "dept");
+    EXPECT_EQ(sel.select_items[1].item_kind, SelectItemKind::Aggregate);
+    EXPECT_TRUE(sel.select_items[1].aggregate->is_count_star);
+}
+
+TEST(ParserSelectGroupBy, AggregateThenColumnPreservesReversedOrder) {
+    // The key new capability this round adds: a plain column and an
+    // aggregate call may appear in EITHER order in the select list, and
+    // the parser must preserve whichever order was written.
+    auto stmt = parse_sql("SELECT COUNT(*), dept FROM t GROUP BY dept;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+
+    ASSERT_EQ(sel.select_items.size(), 2u);
+    EXPECT_EQ(sel.select_items[0].item_kind, SelectItemKind::Aggregate);
+    EXPECT_TRUE(sel.select_items[0].aggregate->is_count_star);
+    EXPECT_EQ(sel.select_items[1].item_kind, SelectItemKind::Column);
+    EXPECT_EQ(sel.select_items[1].column_name, "dept");
+}
+
+TEST(ParserSelectGroupBy, MultiColumnGroupBy) {
+    auto stmt = parse_sql("SELECT dept, region, COUNT(*) FROM t GROUP BY dept, region;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+
+    ASSERT_EQ(sel.group_by.size(), 2u);
+    EXPECT_EQ(sel.group_by[0], "dept");
+    EXPECT_EQ(sel.group_by[1], "region");
+
+    ASSERT_EQ(sel.select_items.size(), 3u);
+    EXPECT_EQ(sel.select_items[0].column_name, "dept");
+    EXPECT_EQ(sel.select_items[1].column_name, "region");
+    EXPECT_EQ(sel.select_items[2].item_kind, SelectItemKind::Aggregate);
+}
+
+TEST(ParserSelectGroupBy, GroupByWithOrderByAndLimitParseTogether) {
+    // Semantic validation of this combination is the Planner's job - this
+    // test only checks that all three clauses parse onto the same
+    // statement without conflict.
+    auto stmt = parse_sql("SELECT dept, COUNT(*) FROM t GROUP BY dept ORDER BY dept LIMIT 5;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+
+    ASSERT_EQ(sel.group_by.size(), 1u);
+    EXPECT_EQ(sel.group_by[0], "dept");
+
+    ASSERT_EQ(sel.order_by.size(), 1u);
+    EXPECT_EQ(sel.order_by[0].column, "dept");
+
+    EXPECT_EQ(sel.limit, 5);
 }
 
 TEST(ParserSelectAggregateError, StarOnlyValidAfterCount) {
