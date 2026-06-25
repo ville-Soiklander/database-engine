@@ -96,8 +96,9 @@ public:
      * Dispatches on `plan->type()`, `static_cast`s to the concrete
      * PlanNode subtype, recursively builds an Executor for each of
      * `plan->children` first (for the row-producing non-leaf node types:
-     * Filter, Projection, Sort, Limit), then constructs the matching
-     * concrete Executor.
+     * Join - exactly two children - Filter, Aggregate, GroupAggregate,
+     * Projection, Sort, Limit - one child each), then constructs the
+     * matching concrete Executor.
      *
      * @param plan The plan node to build an executor for. Must not be
      *        nullptr.

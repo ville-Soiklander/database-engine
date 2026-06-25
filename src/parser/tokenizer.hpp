@@ -80,6 +80,9 @@ enum class TokenType {
     DROP,     ///< DROP
     INDEX,    ///< INDEX
     ON,       ///< ON
+    JOIN,     ///< JOIN
+    INNER,    ///< INNER (INNER JOIN)
+    AS,       ///< AS (table alias)
 
     // ------------------------------------------------------------------
     // Clause keywords

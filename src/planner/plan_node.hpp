@@ -58,6 +58,16 @@
  * `ProjectionPlanNode` is emitted at all since the scan's own
  * `output_schema` already matches what the caller wants).
  *
+ * If `SelectStatement::joins` is non-empty (Phase 4c-1+), every "Scan"
+ * above is instead a `JoinPlanNode` combining the FROM table's scan with
+ * each joined table's scan in turn (see `JoinPlanNode`'s own docs for the
+ * left-deep tree shape and why each leaf scan's columns are alias-
+ * qualified before joining) - every stage ABOVE it (Filter, Sort,
+ * Projection, Limit, and the two aggregate shapes below) is completely
+ * unaffected by this substitution: each one only ever sees "a single
+ * child producing rows of some schema," never caring whether that child
+ * is a plain scan or an entire join chain.
+ *
  * For a whole-table aggregate SELECT (every `SelectStatement::select_items`
  * entry is an aggregate, `group_by` empty), the tree is instead always
  * exactly:
@@ -120,6 +130,7 @@ namespace minidb {
 enum class PlanNodeType {
     SeqScan,       ///< SeqScanPlanNode       — sequential scan over a table.
     IndexScan,     ///< IndexScanPlanNode     — B+Tree index scan on an equality predicate.
+    Join,          ///< JoinPlanNode          — nested-loop join of two children on an ON condition.
     Filter,        ///< FilterPlanNode        — filters child rows against a predicate.
     Aggregate,     ///< AggregatePlanNode     — computes COUNT/SUM/AVG/MIN/MAX over all child rows (no GROUP BY).
     GroupAggregate,///< GroupAggregatePlanNode — computes COUNT/SUM/AVG/MIN/MAX per GROUP BY group.
@@ -170,11 +181,13 @@ struct PlanNode {
     /**
      * @brief This node's child plan nodes, if any.
      *
-     * Row-producing non-scan nodes (Filter, Projection, Sort, Limit)
-     * always have exactly one child at `children[0]`. The two scan nodes
-     * (SeqScan, IndexScan) and all DML/DDL leaf nodes have an empty
-     * `children` vector. Owned via `unique_ptr` since each child has
-     * exactly one parent in the tree.
+     * Row-producing single-child nodes (Filter, Aggregate, GroupAggregate,
+     * Projection, Sort, Limit) always have exactly one child at
+     * `children[0]`. Join always has exactly two children, at
+     * `children[0]` (left/outer) and `children[1]` (right/inner) - see
+     * JoinPlanNode's own docs. The two scan nodes (SeqScan, IndexScan) and
+     * all DML/DDL leaf nodes have an empty `children` vector. Owned via
+     * `unique_ptr` since each child has exactly one parent in the tree.
      */
     std::vector<std::unique_ptr<PlanNode>> children;
 
@@ -290,6 +303,94 @@ struct IndexScanPlanNode : PlanNode {
      * @return PlanNodeType::IndexScan.
      */
     PlanNodeType type() const override { return PlanNodeType::IndexScan; }
+};
+
+/**
+ * @brief Combines rows from two children via a nested-loop join on
+ *        on_condition.
+ *
+ * Always has exactly two children: children[0] (the "left"/"outer" side)
+ * and children[1] (the "right"/"inner" side). For a single `JOIN`
+ * (Phase 4c-1's scope: exactly two tables), children[0] is the FROM
+ * table's SeqScanPlanNode and children[1] is the joined table's
+ * SeqScanPlanNode - both already alias-qualified (see this struct's
+ * "Column aliasing" section below). For a 3+ table chain (Phase 4c-2),
+ * Planner::plan_select() builds this LEFT-DEEP: the second JoinPlanNode's
+ * children[0] is the FIRST JoinPlanNode in its entirety, children[1] is
+ * the third table's scan - and so on for further joins.
+ *
+ * output_schema is exactly children[0]'s output_schema columns followed
+ * by children[1]'s, concatenated in order, with NO further renaming at
+ * this node - see "Column aliasing" below for why aliasing is already
+ * done by the time a JoinPlanNode is built, never something this node
+ * itself performs.
+ *
+ * WHY nested-loop, not hash join or sort-merge join: this is the only
+ * join algorithm this engine implements. For every left row, the ENTIRE
+ * right child is re-iterated from the start (JoinExecutor calls the
+ * right child's init() again for each left row) - O(left_rows *
+ * right_rows), acceptable for a teaching engine over small tables, not a
+ * production-scale design. See executor/join_executor.hpp for the exact
+ * algorithm.
+ *
+ * ## Column aliasing
+ *
+ * Schema/Column (catalog.hpp) have no notion of "which table a column
+ * came from" - column names are unique only WITHIN one table's own
+ * Schema. A join's combined output_schema can easily contain two columns
+ * with the SAME plain name (e.g. both `employees` and `departments` have
+ * an `id` column), which would make an unqualified-by-table lookup
+ * ambiguous and a qualified one (`e.id`) impossible to resolve by name
+ * alone. Rather than adding a table-tag field to the frozen Column
+ * struct (which is shared by every other module - storage, indexing,
+ * catalog - and not something this phase should touch), Planner::
+ * plan_select() instead renames each table's columns ONCE, at the leaf,
+ * before any joining happens: every SeqScanPlanNode that takes part in a
+ * JOIN query gets a schema where each Column::name is rewritten from
+ * `"name"` to `"<effective_alias>.<name>"` (effective_alias = that
+ * table's table_alias if given, else its real table name - see
+ * SelectStatement::table_alias's docs). Only the NAME changes; type/
+ * length/nullable/primary_key are copied through unchanged, so tuple
+ * byte layout (which depends only on those fields, never on name) is
+ * unaffected - SeqScanExecutor decodes exactly as it always has.
+ * JoinPlanNode itself therefore never renames anything; it only
+ * concatenates already-alias-qualified schemas. See ExprEvaluator::
+ * evaluate_column_ref()'s docs for the resolution algorithm that reads
+ * these dot-qualified names back out at evaluation time, and for why
+ * this renaming is skipped entirely (preserving every pre-existing
+ * query's plain, unqualified output column names) when a SELECT has no
+ * JOIN at all.
+ */
+struct JoinPlanNode : PlanNode {
+    /** @brief Always Inner in Phase 4c-1; LeftOuter is added in Phase 4c-2. */
+    JoinKind kind;
+
+    /**
+     * @brief The ON condition, evaluated against the CONCATENATED
+     *        (children[0] ++ children[1]) row using this node's own
+     *        output_schema. Never nullptr - every JoinClause requires ON.
+     */
+    std::unique_ptr<Expr> on_condition;
+
+    /**
+     * @brief Constructs a JoinPlanNode. Children must be added separately
+     *        via `children.push_back(...)` (left first, then right) -
+     *        mirroring every other multi-child-capable node in this file.
+     *
+     * @param schema The output schema: children[0]'s columns followed by
+     *        children[1]'s, already alias-qualified (see class docs).
+     * @param k      The join kind. Always Inner in Phase 4c-1.
+     * @param on     The cloned ON condition expression. Must not be nullptr.
+     */
+    JoinPlanNode(Schema schema, JoinKind k, std::unique_ptr<Expr> on)
+        : PlanNode(std::move(schema)), kind(k), on_condition(std::move(on)) {}
+
+    /**
+     * @brief Returns PlanNodeType::Join.
+     *
+     * @return PlanNodeType::Join.
+     */
+    PlanNodeType type() const override { return PlanNodeType::Join; }
 };
 
 /**

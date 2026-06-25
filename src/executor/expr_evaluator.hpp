@@ -106,8 +106,12 @@ public:
      *
      * @throws ExecutionError if expr is a ColumnRefExpr and this
      *         evaluator has no row context (tuple/schema are nullptr),
-     *         if a referenced column name does not exist in the bound
-     *         Schema, if a comparison's operands are not comparable (see
+     *         if a referenced column does not resolve unambiguously to
+     *         exactly one column in the bound Schema (see
+     *         evaluate_column_ref()'s docs for the exact resolution
+     *         algorithm, including the join-aware qualified/unqualified
+     *         matching rules), if a comparison's operands are not
+     *         comparable (see
      *         compare_values), if And/Or/Not is applied to a non-boolean
      *         operand, or if expr is an AggregateExpr and EITHER this
      *         evaluator has no aggregate_values side table (constructed
@@ -124,7 +128,50 @@ private:
     const Schema* schema_;
     const std::vector<std::pair<const AggregateExpr*, Value>>* aggregate_values_;
 
-    /** @brief Resolves a ColumnRefExpr to its Value in the bound row. */
+    /**
+     * @brief Resolves a ColumnRefExpr to its Value in the bound row.
+     *
+     * Schema/Column (catalog.hpp) carry no notion of "which table a
+     * column came from" - a JOIN's combined output_schema instead
+     * encodes this directly into Column::name itself, as `"<alias>.
+     * <name>"` (see JoinPlanNode's "Column aliasing" docs and Planner::
+     * build_from_clause()) - a plain, non-join schema's column names
+     * never contain a `.` at all. This method's resolution algorithm is
+     * built around that convention, and is designed to behave IDENTICALLY
+     * to its pre-JOIN form (a bare name-equality check, ignoring
+     * expr.table_name entirely) for every non-join schema, while
+     * correctly resolving alias-qualified references once dotted names
+     * are present:
+     *
+     *  - **expr.table_name non-empty** ("qualified", e.g. `e.id`): first
+     *    looks for a column whose name is EXACTLY
+     *    `expr.table_name + "." + expr.column_name`. If found, use it -
+     *    this is the normal case for a real JOIN query. If NOT found,
+     *    falls back to matching by `expr.column_name` alone, ignoring
+     *    expr.table_name completely - this fallback is what makes a
+     *    table-qualified reference in a NON-join query (e.g. `SELECT
+     *    employees.id FROM employees`, legal before JOINs existed) keep
+     *    working exactly as before: a non-join schema's columns are never
+     *    dotted, so the exact-match attempt always fails there and the
+     *    fallback always fires, replicating this method's pre-JOIN
+     *    behavior byte-for-byte. (This fallback also means an incorrect
+     *    alias in a non-join query is silently ignored rather than
+     *    rejected - an existing, pre-JOIN quirk this change deliberately
+     *    preserves rather than tightens.)
+     *  - **expr.table_name empty** ("unqualified", e.g. `id`): collects
+     *    every column whose name equals `expr.column_name` exactly (the
+     *    plain, non-join case) OR whose name ENDS WITH
+     *    `"." + expr.column_name` (matches a dot-qualified column by its
+     *    suffix, for an unqualified reference into a JOIN's combined
+     *    schema - e.g. plain `id` matching `"e.id"`). Throws if zero
+     *    matches; throws "ambiguous column reference" if more than one
+     *    (e.g. plain `id` against a schema containing both `"e.id"` and
+     *    `"d.id"`).
+     *
+     * @param expr The column reference to resolve.
+     *
+     * @return The resolved column's Value in the bound row.
+     */
     Value evaluate_column_ref(const ColumnRefExpr& expr) const;
 
     /** @brief Evaluates a BinaryExpr (comparison or logical operator). */

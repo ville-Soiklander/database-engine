@@ -15,6 +15,7 @@
 #include "executor/group_aggregate_executor.hpp"
 #include "executor/index_scan_executor.hpp"
 #include "executor/insert_executor.hpp"
+#include "executor/join_executor.hpp"
 #include "executor/limit_executor.hpp"
 #include "executor/projection_executor.hpp"
 #include "executor/seq_scan_executor.hpp"
@@ -72,6 +73,14 @@ std::unique_ptr<Executor> ExecutorEngine::create_executor(const PlanNode* plan) 
             return std::make_unique<SeqScanExecutor>(&ctx_, static_cast<const SeqScanPlanNode*>(plan));
         case PlanNodeType::IndexScan:
             return std::make_unique<IndexScanExecutor>(&ctx_, static_cast<const IndexScanPlanNode*>(plan));
+        case PlanNodeType::Join:
+            // Recurse into both children first - children[0] is the
+            // left/outer side, children[1] is the right/inner side (see
+            // JoinPlanNode's docs) - so JoinExecutor can take ownership of
+            // both already-built child executors.
+            return std::make_unique<JoinExecutor>(&ctx_, static_cast<const JoinPlanNode*>(plan),
+                                                    create_executor(plan->children[0].get()),
+                                                    create_executor(plan->children[1].get()));
         case PlanNodeType::Filter:
             // Recurse into the single child first so the FilterExecutor can
             // take ownership of an already-built child executor.

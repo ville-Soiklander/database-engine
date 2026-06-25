@@ -357,7 +357,8 @@ TEST(ParserSelectGroupBy, ColumnThenAggregatePreservesOrder) {
     auto& sel = static_cast<SelectStatement&>(*stmt);
 
     ASSERT_EQ(sel.group_by.size(), 1u);
-    EXPECT_EQ(sel.group_by[0], "dept");
+    EXPECT_TRUE(sel.group_by[0].table_name.empty());
+    EXPECT_EQ(sel.group_by[0].column_name, "dept");
 
     ASSERT_EQ(sel.select_items.size(), 2u);
     EXPECT_EQ(sel.select_items[0].item_kind, SelectItemKind::Column);
@@ -387,8 +388,8 @@ TEST(ParserSelectGroupBy, MultiColumnGroupBy) {
     auto& sel = static_cast<SelectStatement&>(*stmt);
 
     ASSERT_EQ(sel.group_by.size(), 2u);
-    EXPECT_EQ(sel.group_by[0], "dept");
-    EXPECT_EQ(sel.group_by[1], "region");
+    EXPECT_EQ(sel.group_by[0].column_name, "dept");
+    EXPECT_EQ(sel.group_by[1].column_name, "region");
 
     ASSERT_EQ(sel.select_items.size(), 3u);
     EXPECT_EQ(sel.select_items[0].column_name, "dept");
@@ -405,7 +406,7 @@ TEST(ParserSelectGroupBy, GroupByWithOrderByAndLimitParseTogether) {
     auto& sel = static_cast<SelectStatement&>(*stmt);
 
     ASSERT_EQ(sel.group_by.size(), 1u);
-    EXPECT_EQ(sel.group_by[0], "dept");
+    EXPECT_EQ(sel.group_by[0].column_name, "dept");
 
     ASSERT_EQ(sel.order_by.size(), 1u);
     EXPECT_EQ(sel.order_by[0].column, "dept");
@@ -495,6 +496,212 @@ TEST(ParserSelectHaving, NoHavingClauseIsNullptr) {
     ASSERT_NE(stmt, nullptr);
     auto& sel = static_cast<SelectStatement&>(*stmt);
     EXPECT_EQ(sel.having_clause, nullptr);
+}
+
+// ===========================================================================
+// JOIN clauses (Phase 4c-1)
+// ===========================================================================
+
+TEST(ParserJoin, BareJoinParsesAsInnerKind) {
+    auto stmt = parse_sql("SELECT * FROM employees JOIN departments ON employees.dept_id = departments.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.joins.size(), 1u);
+    EXPECT_EQ(sel.joins[0].kind, JoinKind::Inner);
+    EXPECT_EQ(sel.joins[0].table_name, "departments");
+    EXPECT_EQ(sel.joins[0].table_alias, "");
+    ASSERT_NE(sel.joins[0].on_condition, nullptr);
+}
+
+TEST(ParserJoin, ExplicitInnerJoinAlsoParsesAsInnerKind) {
+    auto stmt = parse_sql("SELECT * FROM employees INNER JOIN departments ON employees.dept_id = departments.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.joins.size(), 1u);
+    EXPECT_EQ(sel.joins[0].kind, JoinKind::Inner);
+}
+
+TEST(ParserJoin, JoinedTableAliasViaAsKeyword) {
+    auto stmt = parse_sql("SELECT * FROM employees e JOIN departments AS d ON e.dept_id = d.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_EQ(sel.table_alias, "e");
+    ASSERT_EQ(sel.joins.size(), 1u);
+    EXPECT_EQ(sel.joins[0].table_alias, "d");
+}
+
+TEST(ParserJoin, JoinedTableBareAliasNoAsKeyword) {
+    auto stmt = parse_sql("SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_EQ(sel.table_alias, "e");
+    ASSERT_EQ(sel.joins.size(), 1u);
+    EXPECT_EQ(sel.joins[0].table_alias, "d");
+}
+
+TEST(ParserJoin, NoAliasAtAllOnEitherSide) {
+    auto stmt = parse_sql("SELECT * FROM employees JOIN departments ON employees.dept_id = departments.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_EQ(sel.table_alias, "");
+    ASSERT_EQ(sel.joins.size(), 1u);
+    EXPECT_EQ(sel.joins[0].table_alias, "");
+}
+
+TEST(ParserJoin, FromTableAliasWithoutAnyJoin) {
+    // table_alias is parsed for a plain, non-join SELECT too - just unused
+    // by the Planner until a JOIN is present (see SelectStatement::
+    // table_alias's docs).
+    auto stmt = parse_sql("SELECT * FROM employees e;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_EQ(sel.table_alias, "e");
+    EXPECT_TRUE(sel.joins.empty());
+}
+
+TEST(ParserJoin, OnConditionExpressionContents) {
+    auto stmt = parse_sql("SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    auto& on_bin = static_cast<BinaryExpr&>(*sel.joins[0].on_condition);
+    EXPECT_EQ(on_bin.op, BinaryOp::Eq);
+    auto& left = static_cast<ColumnRefExpr&>(*on_bin.left);
+    auto& right = static_cast<ColumnRefExpr&>(*on_bin.right);
+    EXPECT_EQ(left.table_name, "e");
+    EXPECT_EQ(left.column_name, "dept_id");
+    EXPECT_EQ(right.table_name, "d");
+    EXPECT_EQ(right.column_name, "id");
+}
+
+TEST(ParserJoin, SelfJoinWithDistinctAliases) {
+    auto stmt = parse_sql("SELECT * FROM employees e1 JOIN employees e2 ON e1.manager_id = e2.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_EQ(sel.table, "employees");
+    EXPECT_EQ(sel.table_alias, "e1");
+    ASSERT_EQ(sel.joins.size(), 1u);
+    EXPECT_EQ(sel.joins[0].table_name, "employees");
+    EXPECT_EQ(sel.joins[0].table_alias, "e2");
+}
+
+TEST(ParserJoin, MissingOnThrows) {
+    expect_parse_error("SELECT * FROM employees e JOIN departments d;");
+}
+
+TEST(ParserJoin, MissingOnConditionExpressionThrows) {
+    expect_parse_error("SELECT * FROM employees e JOIN departments d ON;");
+}
+
+TEST(ParserJoin, JoinComposesWithWhere) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id WHERE e.age > 30;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.joins.size(), 1u);
+    ASSERT_NE(sel.where_clause, nullptr);
+}
+
+TEST(ParserJoin, JoinComposesWithOrderByAndLimit) {
+    // ORDER BY items may be written unqualified, exactly like a non-join
+    // ORDER BY query - the Phase 4c-1b+ table-qualified form (e.g.
+    // `ORDER BY e.id`) is exercised separately below.
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id ORDER BY name LIMIT 5;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.joins.size(), 1u);
+    ASSERT_EQ(sel.order_by.size(), 1u);
+    EXPECT_TRUE(sel.order_by[0].table_name.empty());
+    EXPECT_EQ(sel.order_by[0].column, "name");
+    EXPECT_EQ(sel.limit, 5);
+}
+
+TEST(ParserJoin, JoinComposesWithGroupByAndHaving) {
+    // GROUP BY (and the plain SELECT-list column) items may be written
+    // unqualified, exactly like a non-join GROUP BY query - the Phase
+    // 4c-1b+ table-qualified form (e.g. `GROUP BY d.name`) is exercised
+    // separately below.
+    auto stmt = parse_sql(
+        "SELECT name, COUNT(*) FROM employees e JOIN departments d ON e.dept_id = d.id "
+        "GROUP BY name HAVING COUNT(*) > 1;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.joins.size(), 1u);
+    ASSERT_EQ(sel.group_by.size(), 1u);
+    EXPECT_TRUE(sel.group_by[0].table_name.empty());
+    EXPECT_EQ(sel.group_by[0].column_name, "name");
+    ASSERT_NE(sel.having_clause, nullptr);
+}
+
+// ===========================================================================
+// Table-qualified SELECT-list / GROUP BY / ORDER BY items (Phase 4c-1b)
+// ===========================================================================
+
+TEST(ParserQualifiedColumnName, SelectListBothItemsQualified) {
+    // The motivating case for this whole round: both joined tables have a
+    // "name" column, so only the qualified form is writable at all.
+    auto stmt = parse_sql(
+        "SELECT e.name, d.name FROM employees e JOIN departments d ON e.dept_id = d.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.select_items.size(), 2u);
+    EXPECT_EQ(sel.select_items[0].item_kind, SelectItemKind::Column);
+    EXPECT_EQ(sel.select_items[0].table_name, "e");
+    EXPECT_EQ(sel.select_items[0].column_name, "name");
+    EXPECT_EQ(sel.select_items[1].item_kind, SelectItemKind::Column);
+    EXPECT_EQ(sel.select_items[1].table_name, "d");
+    EXPECT_EQ(sel.select_items[1].column_name, "name");
+}
+
+TEST(ParserQualifiedColumnName, SelectListUnqualifiedStillWorks) {
+    // Regression check: a plain, unqualified SELECT-list column still parses
+    // exactly as before this round.
+    auto stmt = parse_sql("SELECT a, b FROM t;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.select_items.size(), 2u);
+    EXPECT_TRUE(sel.select_items[0].table_name.empty());
+    EXPECT_EQ(sel.select_items[0].column_name, "a");
+    EXPECT_TRUE(sel.select_items[1].table_name.empty());
+    EXPECT_EQ(sel.select_items[1].column_name, "b");
+}
+
+TEST(ParserQualifiedColumnName, GroupByQualified) {
+    auto stmt = parse_sql(
+        "SELECT d.name, COUNT(*) FROM employees e JOIN departments d ON e.dept_id = d.id "
+        "GROUP BY d.name;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.group_by.size(), 1u);
+    EXPECT_EQ(sel.group_by[0].table_name, "d");
+    EXPECT_EQ(sel.group_by[0].column_name, "name");
+}
+
+TEST(ParserQualifiedColumnName, GroupByUnqualifiedStillWorks) {
+    // Regression check: a plain, unqualified GROUP BY column still parses
+    // exactly as before this round.
+    auto stmt = parse_sql("SELECT dept, COUNT(*) FROM t GROUP BY dept;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.group_by.size(), 1u);
+    EXPECT_TRUE(sel.group_by[0].table_name.empty());
+    EXPECT_EQ(sel.group_by[0].column_name, "dept");
+}
+
+TEST(ParserQualifiedColumnName, OrderByQualified) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id ORDER BY e.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.order_by.size(), 1u);
+    EXPECT_EQ(sel.order_by[0].table_name, "e");
+    EXPECT_EQ(sel.order_by[0].column, "id");
+    EXPECT_TRUE(sel.order_by[0].ascending);
+}
+
+TEST(ParserQualifiedColumnName, OrderByQualifiedWithDescending) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id ORDER BY e.id DESC;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.order_by.size(), 1u);
+    EXPECT_EQ(sel.order_by[0].table_name, "e");
+    EXPECT_EQ(sel.order_by[0].column, "id");
+    EXPECT_FALSE(sel.order_by[0].ascending);
+}
+
+TEST(ParserQualifiedColumnName, OrderByUnqualifiedStillWorks) {
+    // Regression check: a plain, unqualified ORDER BY column still parses
+    // exactly as before this round.
+    auto stmt = parse_sql("SELECT * FROM t ORDER BY id DESC;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.order_by.size(), 1u);
+    EXPECT_TRUE(sel.order_by[0].table_name.empty());
+    EXPECT_EQ(sel.order_by[0].column, "id");
+    EXPECT_FALSE(sel.order_by[0].ascending);
 }
 
 TEST(ParserSelectAggregateError, StarOnlyValidAfterCount) {

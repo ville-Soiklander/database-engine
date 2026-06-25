@@ -108,15 +108,56 @@ Value ExprEvaluator::evaluate_column_ref(const ColumnRefExpr& expr) const {
     }
 
     // Linear scan: schemas in this engine are small (a handful of columns),
-    // so there is no need for a name->index map here. table_name is ignored
-    // because this engine only ever scans one table per query (no joins yet).
+    // so there is no need for a name->index map here.
+    if (!expr.table_name.empty()) {
+        // Qualified reference (e.g. "e.id"): first try an exact match
+        // against "table_name.column_name" - the normal case once a JOIN's
+        // combined schema has dot-qualified column names (see this method's
+        // docs in expr_evaluator.hpp).
+        const std::string qualified = expr.table_name + "." + expr.column_name;
+        for (uint32_t i = 0; i < schema_->get_column_count(); ++i) {
+            if (schema_->get_column(i).name == qualified) {
+                return tuple_->get_value(schema_, i);
+            }
+        }
+        // Fall back to matching by column_name alone, ignoring table_name -
+        // preserves a non-join query's pre-existing "table.col" tolerance
+        // byte-for-byte (a non-join schema's columns are never dotted, so
+        // the exact-match attempt above always fails there and this
+        // fallback always fires).
+        for (uint32_t i = 0; i < schema_->get_column_count(); ++i) {
+            if (schema_->get_column(i).name == expr.column_name) {
+                return tuple_->get_value(schema_, i);
+            }
+        }
+        throw ExecutionError("column '" + expr.table_name + "." + expr.column_name + "' does not exist");
+    }
+
+    // Unqualified reference: collect every column matching column_name
+    // exactly OR by dot-suffix (matches a dot-qualified column from a
+    // JOIN's combined schema, e.g. plain "id" matching "e.id").
+    int32_t match_index = -1;
+    int match_count = 0;
+    const std::string dot_suffix = "." + expr.column_name;
     for (uint32_t i = 0; i < schema_->get_column_count(); ++i) {
-        if (schema_->get_column(i).name == expr.column_name) {
-            return tuple_->get_value(schema_, i);
+        const std::string& name = schema_->get_column(i).name;
+        const bool exact_match = (name == expr.column_name);
+        const bool suffix_match =
+            name.size() > dot_suffix.size() &&
+            name.compare(name.size() - dot_suffix.size(), dot_suffix.size(), dot_suffix) == 0;
+        if (exact_match || suffix_match) {
+            ++match_count;
+            match_index = static_cast<int32_t>(i);
         }
     }
 
-    throw ExecutionError("column '" + expr.column_name + "' does not exist");
+    if (match_count == 0) {
+        throw ExecutionError("column '" + expr.column_name + "' does not exist");
+    }
+    if (match_count > 1) {
+        throw ExecutionError("ambiguous column reference '" + expr.column_name + "'");
+    }
+    return tuple_->get_value(schema_, static_cast<uint32_t>(match_index));
 }
 
 Value ExprEvaluator::evaluate_binary(const BinaryExpr& expr) const {

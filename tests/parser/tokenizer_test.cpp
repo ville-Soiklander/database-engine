@@ -110,6 +110,41 @@ TEST(TokenizerKeywords, DropIndex) {
     EXPECT_EQ(t[1].type, TokenType::INDEX);
 }
 
+TEST(TokenizerKeywords, Join) {
+    auto t = tok("JOIN");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::JOIN);
+    EXPECT_EQ(t[0].value, "JOIN");
+}
+
+TEST(TokenizerKeywords, JoinIsCaseInsensitive) {
+    auto t = tok("join");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::JOIN);
+    EXPECT_EQ(t[0].value, "JOIN");
+}
+
+TEST(TokenizerKeywords, InnerJoin) {
+    auto t = tok("INNER JOIN");
+    ASSERT_EQ(t.size(), 2u);
+    EXPECT_EQ(t[0].type, TokenType::INNER);
+    EXPECT_EQ(t[1].type, TokenType::JOIN);
+}
+
+TEST(TokenizerKeywords, As) {
+    auto t = tok("AS");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::AS);
+    EXPECT_EQ(t[0].value, "AS");
+}
+
+TEST(TokenizerKeywords, AsIsCaseInsensitive) {
+    auto t = tok("as");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::AS);
+    EXPECT_EQ(t[0].value, "AS");
+}
+
 // ---------------------------------------------------------------------------
 // TokenizerAggregateKeywords
 // ---------------------------------------------------------------------------

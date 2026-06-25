@@ -287,11 +287,20 @@ private:
      *
      * Handles the DISTINCT modifier, the projection list (star, or an
      * order-preserving mix of column names and aggregate function calls
-     * via parse_select_list() - see its docs), FROM clause, optional WHERE
-     * clause, optional GROUP BY clause (GROUP BY consumed directly here,
-     * via a plain comma-separated identifier list - reuses
-     * parse_column_name_list(), since GROUP BY items are always plain
-     * column names, never aggregate calls), optional HAVING clause
+     * via parse_select_list() - see its docs), FROM clause (the table
+     * name, then an optional alias via parse_optional_table_alias() -
+     * see its docs - into `table_alias`), zero or more JOIN clauses (one
+     * per parse_join_clause() call, looped for as long as the current
+     * token starts one - see its docs - appended to `joins` in order),
+     * optional WHERE clause, optional GROUP BY clause (GROUP BY consumed
+     * directly here, via a comma-separated list of qualified-or-
+     * unqualified column names - each one via parse_qualified_column_name(),
+     * NOT parse_column_name_list(), since a GROUP BY item may now carry a
+     * table qualifier - e.g. `GROUP BY d.name` - while parse_column_name_list()
+     * is also used by CREATE TABLE's column list and INSERT's optional
+     * column list, neither of which should ever accept a qualifier; GROUP
+     * BY items are still always plain column references, never aggregate
+     * calls), optional HAVING clause
      * (consumed directly here as HAVING followed by a single parse_expr()
      * call - reuses the general expression parser, NOT
      * parse_column_name_list()/parse_select_list(), since a HAVING
@@ -320,25 +329,70 @@ private:
     std::unique_ptr<SelectStatement> parse_select();
 
     /**
+     * @brief Parses an optional table alias: `[AS] IDENTIFIER`, or nothing.
+     *
+     * Used identically by parse_select() (for the FROM table) and
+     * parse_join_clause() (for a joined table) - both need the exact same
+     * "AS alias | bare alias | no alias at all" grammar.
+     *
+     * Whether an alias follows is unambiguous at the token level with no
+     * lookahead tricks needed: if the current token is AS, an alias
+     * (consumed after it) is mandatory; otherwise, if the current token is
+     * a bare IDENTIFIER, it IS the alias (every SQL keyword that could
+     * legally follow a table name here - JOIN, INNER, WHERE, GROUP, ORDER,
+     * LIMIT, or end of statement - tokenizes to its OWN dedicated
+     * TokenType, never IDENTIFIER, so an IDENTIFIER in this position can
+     * never be mistaken for the start of the next clause); otherwise
+     * (anything else - JOIN, WHERE, SEMICOLON, EOF_TOKEN, ...) there is no
+     * alias at all.
+     *
+     * @return The alias, or an empty string if none was written.
+     *
+     * @throws ParseError if the current token is AS but no IDENTIFIER
+     *         follows it.
+     */
+    std::string parse_optional_table_alias();
+
+    /**
+     * @brief Parses one JOIN clause: `[INNER] JOIN table_name
+     *        [parse_optional_table_alias()] ON expr`.
+     *
+     * Assumes the current token is already known to start a JOIN clause
+     * (JOIN, or INNER followed by JOIN) - callers (parse_select()'s loop)
+     * must peek and check this first; this method does not peek for that
+     * initial check, but DOES consume whichever of JOIN/INNER actually
+     * begins the clause. JoinClause::kind is always JoinKind::Inner in
+     * Phase 4c-1, regardless of whether INNER was written explicitly or
+     * the bare JOIN form was used (they are synonyms) - LEFT OUTER JOIN
+     * syntax is recognized starting in Phase 4c-2.
+     *
+     * @return The parsed JoinClause, with a non-null on_condition.
+     *
+     * @throws ParseError if the table name, ON keyword, or the ON
+     *         condition expression is missing.
+     */
+    JoinClause parse_join_clause();
+
+    /**
      * @brief Parses a SELECT statement's non-star projection list into
      *        @p out_items, starting at the first item (the caller has
      *        already ruled out a leading STAR token).
      *
      * Parses one or more comma-separated items, in order. Each item is
      * either:
-     *  - A plain IDENTIFIER - appended to @p out_items as a
-     *    `SelectItem{SelectItemKind::Column, name, nullptr}` (the same
-     *    identifier-consuming logic parse_column_name_list() uses for a
-     *    plain identifier list, but this method cannot simply call that
-     *    one, since it must also recognize aggregate-call syntax
-     *    interleaved at any position in the list).
+     *  - A qualified-or-unqualified column reference - IDENTIFIER ['.'
+     *    IDENTIFIER], via parse_qualified_column_name() (Phase 4c-1b+;
+     *    before JOINs existed this was always unqualified, but the
+     *    grammar itself never restricted it) - appended to @p out_items
+     *    as a `SelectItem{SelectItemKind::Column, table_name, name,
+     *    nullptr}`.
      *  - An aggregate function call, recognized by peeking for one of
      *    COUNT_KW/SUM_KW/AVG_KW/MIN_KW/MAX_KW and, if found, delegating
      *    the actual call syntax to parse_aggregate_call() (shared with
      *    parse_term(), which recognizes the exact same call syntax in any
      *    general expression position, e.g. inside a HAVING clause) -
      *    appended to @p out_items as a
-     *    `SelectItem{SelectItemKind::Aggregate, "", aggregate_expr}`.
+     *    `SelectItem{SelectItemKind::Aggregate, "", "", aggregate_expr}`.
      *
      * @param out_items Appended to, in order, for each item parsed. Must
      *        be empty on entry (this method does not clear it).
@@ -347,6 +401,30 @@ private:
      *         as an aggregate argument for anything other than COUNT_KW.
      */
     void parse_select_list(std::vector<SelectItem>& out_items);
+
+    /**
+     * @brief Parses one qualified-or-unqualified column name:
+     *        `IDENTIFIER ['.' IDENTIFIER]`.
+     *
+     * Shared by parse_select_list() (a Column item), the GROUP BY list
+     * (parsed inline in parse_select() - see its docs), and
+     * parse_order_by_list() - the three SELECT-statement positions where
+     * a column name may optionally carry a table qualifier but is never
+     * itself a general expression (unlike WHERE/ON/HAVING, parsed via
+     * parse_term(), which builds a ColumnRefExpr using this exact same
+     * grammar but through its own, separate logic - not reused here, to
+     * avoid coupling this lighter-weight, list-only helper to full
+     * expression parsing).
+     *
+     * @param out_table_name  Set to the text before the dot, or cleared
+     *        to "" if no dot was present.
+     * @param out_column_name Set to the column name (the text after the
+     *        dot, or the sole identifier if unqualified).
+     *
+     * @throws ParseError if the current token is not an IDENTIFIER, or if
+     *         a DOT is present but not followed by another IDENTIFIER.
+     */
+    void parse_qualified_column_name(std::string& out_table_name, std::string& out_column_name);
 
     /**
      * @brief Parses one aggregate function call, assuming the current
@@ -636,8 +714,11 @@ private:
     /**
      * @brief Parses a comma-separated ORDER BY column list.
      *
-     * Each element is: IDENTIFIER [ASC | DESC]
-     * The direction defaults to ascending (true) if omitted.
+     * Each element is: IDENTIFIER ['.' IDENTIFIER] [ASC | DESC] - the
+     * column name itself is parsed via parse_qualified_column_name() (see
+     * its docs; Phase 4c-1b+ allows an optional table qualifier here, e.g.
+     * `ORDER BY e.id`). The direction defaults to ascending (true) if
+     * omitted.
      *
      * @return Vector of OrderByClause structs in order of appearance.
      *

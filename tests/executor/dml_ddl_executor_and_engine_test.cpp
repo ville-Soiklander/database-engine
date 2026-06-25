@@ -912,3 +912,231 @@ TEST_F(DmlDdlExecutorTest, ExecutorEngine_CreateThenDropIndexLeavesTableIntact) 
 TEST_F(DmlDdlExecutorTest, ExecutorEngine_DropNonexistentIndexIsNoOp) {
     EXPECT_NO_THROW(EXPECT_TRUE(engine_->execute("DROP INDEX no_such_idx;").empty()));
 }
+
+// ===========================================================================
+// JOIN end-to-end (Phase 4c-1)
+// ===========================================================================
+
+/**
+ * @brief Shared fixture for JOIN tests: builds "employees(id, name, dept_id,
+ *        manager_id)" and "departments(id, name)" via real SQL through
+ *        engine_, so every JOIN test below starts from the same two related
+ *        tables described in the task ("employees(id, name, dept_id)" and
+ *        "departments(id, name)", with manager_id added to also support a
+ *        self-join test).
+ */
+class JoinExecutorTest : public DmlDdlExecutorTest {
+protected:
+    void SetUp() override {
+        DmlDdlExecutorTest::SetUp();
+        ASSERT_TRUE(engine_->execute(
+            "CREATE TABLE employees (id INTEGER, name VARCHAR(30), dept_id INTEGER, manager_id INTEGER);")
+            .empty());
+        ASSERT_TRUE(engine_->execute("CREATE TABLE departments (id INTEGER, name VARCHAR(30));").empty());
+    }
+};
+
+/**
+ * @brief Basic 2-table INNER JOIN returns the correctly matched rows, with
+ *        correctly aliased column values readable via the combined schema.
+ */
+TEST_F(JoinExecutorTest, BasicInnerJoinReturnsMatchedRows) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO departments VALUES (2, 'Sales');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 2, NULL);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id;");
+
+    ASSERT_EQ(rows.size(), 2u);
+    ASSERT_EQ(schema.get_column_count(), 6u);
+    EXPECT_EQ(schema.get_column(0).name, "e.id");
+    EXPECT_EQ(schema.get_column(4).name, "d.id");
+    EXPECT_EQ(schema.get_column(5).name, "d.name");
+
+    // Row order follows the nested-loop algorithm: for each employees row
+    // (in scan order), the matching departments row is appended.
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_varchar(), "Alice");
+    EXPECT_EQ(rows[0].get_value(&schema, 5).get_varchar(), "Engineering");
+    EXPECT_EQ(rows[1].get_value(&schema, 1).get_varchar(), "Bob");
+    EXPECT_EQ(rows[1].get_value(&schema, 5).get_varchar(), "Sales");
+}
+
+/**
+ * @brief A row in the left (employees) table with no matching right
+ *        (departments) row must be EXCLUDED from INNER JOIN results - the
+ *        key INNER-vs-OUTER distinguishing behavior.
+ */
+TEST_F(JoinExecutorTest, UnmatchedLeftRowExcludedFromInnerJoin) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    // Carol's dept_id (99) matches no department row.
+    engine_->execute("INSERT INTO employees VALUES (2, 'Carol', 99, NULL);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id;");
+
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_varchar(), "Alice");
+}
+
+/**
+ * @brief Self-join resolving a manager's name via employees.manager_id ->
+ *        employees.id produces correct results.
+ */
+TEST_F(JoinExecutorTest, SelfJoinResolvesManagerName) {
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 1, 1);");
+    engine_->execute("INSERT INTO employees VALUES (3, 'Carol', 1, 1);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e1 JOIN employees e2 ON e1.manager_id = e2.id;");
+
+    // Only Bob and Carol have a non-NULL manager_id that matches an actual
+    // employee row (Alice's manager_id is NULL, which never satisfies an
+    // equality condition, so she is excluded as the left/e1 row).
+    ASSERT_EQ(rows.size(), 2u);
+    ASSERT_EQ(schema.get_column_count(), 8u);
+    EXPECT_EQ(schema.get_column(0).name, "e1.id");
+    EXPECT_EQ(schema.get_column(4).name, "e2.id");
+
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_varchar(), "Bob");
+    EXPECT_EQ(rows[0].get_value(&schema, 5).get_varchar(), "Alice");
+    EXPECT_EQ(rows[1].get_value(&schema, 1).get_varchar(), "Carol");
+    EXPECT_EQ(rows[1].get_value(&schema, 5).get_varchar(), "Alice");
+}
+
+/**
+ * @brief JOIN combined with WHERE filters correctly on top of the join.
+ */
+TEST_F(JoinExecutorTest, JoinWithWhereFiltersOnTopOfJoin) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO departments VALUES (2, 'Sales');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 2, NULL);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id WHERE e.name = 'Bob';");
+
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_varchar(), "Bob");
+    EXPECT_EQ(rows[0].get_value(&schema, 5).get_varchar(), "Sales");
+}
+
+/**
+ * @brief JOIN combined with ORDER BY + LIMIT works correctly.
+ *
+ * Sorts by "manager_id" - a column unique to employees - rather than "id"
+ * or "name", both of which exist in BOTH joined tables and would be
+ * rejected as ambiguous (ORDER BY items, like GROUP BY items, are always a
+ * single unqualified identifier - see OrderByClause's docs - so there is no
+ * way to write "e.id" here to disambiguate).
+ */
+TEST_F(JoinExecutorTest, JoinWithOrderByAndLimitWorks) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Carol', 1, 30);");
+    engine_->execute("INSERT INTO employees VALUES (2, 'Alice', 1, 10);");
+    engine_->execute("INSERT INTO employees VALUES (3, 'Bob', 1, 20);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id ORDER BY manager_id LIMIT 2;");
+
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_varchar(), "Alice");
+    EXPECT_EQ(rows[1].get_value(&schema, 1).get_varchar(), "Bob");
+}
+
+/**
+ * @brief JOIN combined with GROUP BY + HAVING works correctly: count
+ *        employees per department (grouped by dept_id, unambiguous), keeping
+ *        only departments with more than one employee.
+ */
+TEST_F(JoinExecutorTest, JoinWithGroupByAndHavingCountsPerDepartment) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO departments VALUES (2, 'Sales');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (3, 'Carol', 2, NULL);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT dept_id, COUNT(*) FROM employees e JOIN departments d ON e.dept_id = d.id "
+        "GROUP BY dept_id HAVING COUNT(*) > 1;");
+
+    // Only dept_id 1 (Engineering) has more than one employee.
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(schema.get_column_count(), 2u);
+    EXPECT_EQ(rows[0].get_value(&schema, 0).get_integer(), 1);
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_bigint(), 2);
+}
+
+// ===========================================================================
+// JOIN with table-qualified SELECT-list / GROUP BY / ORDER BY (Phase 4c-1b)
+// ===========================================================================
+
+/**
+ * @brief THE motivating case for Phase 4c-1b: both employees and departments
+ *        have a "name" column, so writing `SELECT name, name` would be
+ *        meaningless and `SELECT name FROM ...` ambiguous - only an
+ *        explicitly table-qualified SELECT list (`e.name, d.name`) can
+ *        express "give me both names side by side" at all.
+ */
+TEST_F(JoinExecutorTest, QualifiedSelectListBothNamesSideBySide) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO departments VALUES (2, 'Sales');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 2, NULL);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT e.name, d.name FROM employees e JOIN departments d ON e.dept_id = d.id;");
+
+    ASSERT_EQ(rows.size(), 2u);
+    ASSERT_EQ(schema.get_column_count(), 2u);
+    EXPECT_EQ(rows[0].get_value(&schema, 0).get_varchar(), "Alice");
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_varchar(), "Engineering");
+    EXPECT_EQ(rows[1].get_value(&schema, 0).get_varchar(), "Bob");
+    EXPECT_EQ(rows[1].get_value(&schema, 1).get_varchar(), "Sales");
+}
+
+/**
+ * @brief A qualified GROUP BY column (`GROUP BY d.name`) resolves correctly
+ *        even though both joined tables have a "name" column.
+ */
+TEST_F(JoinExecutorTest, QualifiedGroupByOnAmbiguousColumnName) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO departments VALUES (2, 'Sales');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (3, 'Carol', 2, NULL);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT d.name, COUNT(*) FROM employees e JOIN departments d ON e.dept_id = d.id "
+        "GROUP BY d.name HAVING COUNT(*) > 1;");
+
+    // Only Engineering (dept_id 1) has more than one employee.
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(schema.get_column_count(), 2u);
+    EXPECT_EQ(rows[0].get_value(&schema, 0).get_varchar(), "Engineering");
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_bigint(), 2);
+}
+
+/**
+ * @brief A qualified ORDER BY column (`ORDER BY e.id`) resolves correctly
+ *        even though "id" exists in BOTH joined tables - impossible to write
+ *        correctly before this round, since the unqualified form would be
+ *        rejected as ambiguous.
+ */
+TEST_F(JoinExecutorTest, QualifiedOrderByOnAmbiguousColumnName) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO employees VALUES (3, 'Carol', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 1, NULL);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id ORDER BY e.id;");
+
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_varchar(), "Alice");
+    EXPECT_EQ(rows[1].get_value(&schema, 1).get_varchar(), "Bob");
+    EXPECT_EQ(rows[2].get_value(&schema, 1).get_varchar(), "Carol");
+}

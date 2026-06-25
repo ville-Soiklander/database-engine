@@ -169,16 +169,34 @@ std::unique_ptr<SelectStatement> Parser::parse_select() {
 
     consume(TokenType::FROM);
     stmt->table = consume_identifier();
+    stmt->table_alias = parse_optional_table_alias();
+
+    // Zero or more JOIN clauses, in source order. JOIN/INNER are the only
+    // two TokenTypes that can start one - any other token here ends the
+    // FROM/JOIN chain (WHERE, GROUP, ORDER, HAVING, LIMIT, SEMICOLON,
+    // EOF_TOKEN, ...).
+    while (peek_type() == TokenType::JOIN || peek_type() == TokenType::INNER) {
+        stmt->joins.push_back(parse_join_clause());
+    }
 
     stmt->where_clause = try_consume(TokenType::WHERE) ? parse_expr() : nullptr;
 
-    // GROUP BY items are always plain identifiers (never aggregate calls),
-    // so the existing comma-separated identifier list parser used for
-    // INSERT's column list is reused here rather than duplicating that
-    // small loop.
+    // GROUP BY items are always plain-or-qualified column references (never
+    // aggregate calls), parsed via parse_qualified_column_name() so a GROUP
+    // BY item may carry a table qualifier (e.g. `GROUP BY d.name`, Phase
+    // 4c-1b+) - NOT via parse_column_name_list(), which is also used by
+    // CREATE TABLE's column list and INSERT's optional column list, neither
+    // of which should ever accept a qualifier.
     if (try_consume(TokenType::GROUP)) {
         consume(TokenType::BY);
-        stmt->group_by = parse_column_name_list();
+        while (true) {
+            GroupByItem item;
+            parse_qualified_column_name(item.table_name, item.column_name);
+            stmt->group_by.push_back(std::move(item));
+            if (!try_consume(TokenType::COMMA)) {
+                break;
+            }
+        }
     }
 
     // HAVING is parsed via the general expression entry point (parse_expr()),
@@ -206,6 +224,40 @@ std::unique_ptr<SelectStatement> Parser::parse_select() {
 
     try_consume(TokenType::SEMICOLON);
     return stmt;
+}
+
+std::string Parser::parse_optional_table_alias() {
+    if (try_consume(TokenType::AS)) {
+        // AS mandates a following alias - no fallback to "no alias" once AS
+        // has been consumed.
+        return consume_identifier();
+    }
+    if (peek_type() == TokenType::IDENTIFIER) {
+        // Bare alias, e.g. "FROM employees e" - safe to treat as an alias
+        // unconditionally, since every clause keyword that could legally
+        // follow a table name here tokenizes to its own dedicated TokenType,
+        // never IDENTIFIER (see this method's docs in parser.hpp).
+        return consume_identifier();
+    }
+    return std::string();
+}
+
+JoinClause Parser::parse_join_clause() {
+    // Caller has already peeked and confirmed the current token is JOIN or
+    // INNER - consume the optional INNER first (a no-op if not present),
+    // then the mandatory JOIN.
+    try_consume(TokenType::INNER);
+    consume(TokenType::JOIN);
+
+    JoinClause clause;
+    clause.kind = JoinKind::Inner;
+    clause.table_name = consume_identifier();
+    clause.table_alias = parse_optional_table_alias();
+
+    consume(TokenType::ON);
+    clause.on_condition = parse_expr();
+
+    return clause;
 }
 
 void Parser::parse_select_list(std::vector<SelectItem>& out_items) {
@@ -236,17 +288,34 @@ void Parser::parse_select_list(std::vector<SelectItem>& out_items) {
             item.aggregate = parse_aggregate_call();
             out_items.push_back(std::move(item));
         } else {
-            // Plain projection item: a bare column name, exactly like
-            // parse_column_name_list() handles each element.
+            // Plain projection item: a qualified-or-unqualified column
+            // reference (Phase 4c-1b+), via the helper shared with the
+            // GROUP BY list and parse_order_by_list() - see
+            // parse_qualified_column_name()'s docs.
             SelectItem item;
             item.item_kind = SelectItemKind::Column;
-            item.column_name = consume_identifier();
+            parse_qualified_column_name(item.table_name, item.column_name);
             out_items.push_back(std::move(item));
         }
 
         if (!try_consume(TokenType::COMMA)) {
             break;
         }
+    }
+}
+
+void Parser::parse_qualified_column_name(std::string& out_table_name, std::string& out_column_name) {
+    // First identifier is provisionally the column name; if a DOT follows,
+    // it is actually the table qualifier and the SECOND identifier is the
+    // real column name - mirrors parse_term()'s IDENTIFIER ['.' IDENTIFIER]
+    // handling for a ColumnRefExpr, just without building an Expr node.
+    std::string first = consume_identifier();
+    if (try_consume(TokenType::DOT)) {
+        out_table_name = std::move(first);
+        out_column_name = consume_identifier();
+    } else {
+        out_table_name.clear();
+        out_column_name = std::move(first);
     }
 }
 
@@ -615,24 +684,21 @@ Assignment Parser::parse_assignment() {
 std::vector<OrderByClause> Parser::parse_order_by_list() {
     std::vector<OrderByClause> items;
 
-    std::string col = consume_identifier();
-    bool ascending = true;
-    if (try_consume(TokenType::DESC)) {
-        ascending = false;
-    } else {
-        try_consume(TokenType::ASC);
-    }
-    items.push_back(OrderByClause{col, ascending});
-
-    while (try_consume(TokenType::COMMA)) {
-        col = consume_identifier();
-        ascending = true;
+    while (true) {
+        std::string table_name;
+        std::string col;
+        parse_qualified_column_name(table_name, col);
+        bool ascending = true;
         if (try_consume(TokenType::DESC)) {
             ascending = false;
         } else {
             try_consume(TokenType::ASC);
         }
-        items.push_back(OrderByClause{col, ascending});
+        items.push_back(OrderByClause{std::move(table_name), std::move(col), ascending});
+
+        if (!try_consume(TokenType::COMMA)) {
+            break;
+        }
     }
 
     return items;

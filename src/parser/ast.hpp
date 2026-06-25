@@ -519,6 +519,18 @@ struct ColumnDef {
  * the sort key, then applies the direction flag.
  */
 struct OrderByClause {
+    /**
+     * @brief Optional table qualifier for `column`, from `table.column`
+     *        syntax (Phase 4c-1b+). Empty if unqualified - the only form
+     *        that existed before JOIN, and still the overwhelmingly common
+     *        case for a non-join query. Parsed by Parser::
+     *        parse_qualified_column_name() and resolved the same way
+     *        ColumnRefExpr::table_name is - see Planner::plan_select()'s
+     *        docs and ExprEvaluator::evaluate_column_ref()'s resolution
+     *        algorithm, which this field's resolution mirrors.
+     */
+    std::string table_name;
+
     /** @brief Name of the column to sort by. */
     std::string column;
 
@@ -600,20 +612,102 @@ enum class SelectItemKind {
  * a single, order-preserving vector instead.
  *
  * Two distinct shapes, discriminated by item_kind:
- *  - Column: `column_name` is the column's name as written; `aggregate` is
- *    nullptr.
- *  - Aggregate: `aggregate` is the parsed function call; `column_name` is
- *    empty.
+ *  - Column: `column_name` (and optionally `table_name`) is the column's
+ *    name as written; `aggregate` is nullptr.
+ *  - Aggregate: `aggregate` is the parsed function call; `column_name`
+ *    and `table_name` are empty.
  */
 struct SelectItem {
     /** @brief Which field of this item is valid. */
     SelectItemKind item_kind;
+
+    /**
+     * @brief Optional table qualifier for `column_name`, from
+     *        `table.column` syntax (Phase 4c-1b+). Empty if unqualified,
+     *        or if item_kind == SelectItemKind::Aggregate. Parsed by
+     *        Parser::parse_qualified_column_name() and resolved the same
+     *        way ColumnRefExpr::table_name is - see
+     *        OrderByClause::table_name's docs for the cross-reference to
+     *        exactly how this is resolved.
+     */
+    std::string table_name;
 
     /** @brief The column's name, valid iff item_kind == SelectItemKind::Column. */
     std::string column_name;
 
     /** @brief The aggregate call, valid iff item_kind == SelectItemKind::Aggregate. */
     std::unique_ptr<AggregateExpr> aggregate;
+};
+
+/**
+ * @brief A single column reference in a GROUP BY clause.
+ *
+ * Mirrors OrderByClause's shape (table_name + column_name) rather than a
+ * bare `std::string` (the pre-4c-1b representation), for the same reason:
+ * once a JOIN is present, a GROUP BY column may need a table qualifier to
+ * resolve unambiguously (e.g. `GROUP BY d.name` when both joined tables
+ * have a `name` column) - see SelectStatement::group_by's docs.
+ */
+struct GroupByItem {
+    /**
+     * @brief Optional table qualifier, from `table.column` syntax. Empty
+     *        if unqualified. Parsed by Parser::parse_qualified_column_name()
+     *        and resolved the same way ColumnRefExpr::table_name is.
+     */
+    std::string table_name;
+
+    /** @brief The column name to group by. */
+    std::string column_name;
+};
+
+// ===========================================================================
+// JOIN clause
+// ===========================================================================
+
+/**
+ * @brief Kind of JOIN a JoinClause performs.
+ *
+ * Only Inner exists in Phase 4c-1 - LeftOuter is added in Phase 4c-2,
+ * along with the multi-table-chain (3+ tables) and NULL-filled-unmatched-
+ * row machinery it requires. No CROSS JOIN / comma-join / USING(...)
+ * shorthand exists at all - every join in this engine is an explicit
+ * `JOIN ... ON ...`.
+ */
+enum class JoinKind { Inner };
+
+/**
+ * @brief One JOIN clause within a SELECT's FROM list:
+ *        `[INNER] JOIN table_name [[AS] table_alias] ON on_condition`.
+ *
+ * The ON condition is mandatory - ParseError if it is missing. See
+ * SelectStatement::joins' docs for how a chain of these clauses combines
+ * with the FROM table into a left-deep join tree, and SelectStatement::
+ * table_alias's docs for the "effective name" rule table_alias implies.
+ */
+struct JoinClause {
+    /** @brief Always Inner in Phase 4c-1. */
+    JoinKind kind;
+
+    /** @brief Name of the table to join in. */
+    std::string table_name;
+
+    /**
+     * @brief Optional alias for table_name, from `[AS] table_alias`.
+     *        Empty if no alias was written - see SelectStatement::
+     *        table_alias's docs for the "effective name" rule this implies
+     *        (table_alias if non-empty, else table_name itself).
+     */
+    std::string table_alias;
+
+    /**
+     * @brief The ON condition - a boolean expression evaluated against
+     *        the COMBINED row (every column from every table joined so
+     *        far, including this clause's table_name, all alias-
+     *        qualified - see Planner::plan_select()'s docs for exactly
+     *        how column references within this expression are resolved).
+     *        Never nullptr - the Parser requires ON for every JoinClause.
+     */
+    std::unique_ptr<Expr> on_condition;
 };
 
 // ===========================================================================
@@ -623,9 +717,12 @@ struct SelectItem {
 /**
  * @brief AST node for a SELECT statement.
  *
- * Represents: SELECT [DISTINCT] (* | item [, item] ...) FROM table
+ * Represents: SELECT [DISTINCT] (* | item [, item] ...)
+ *             FROM table [[AS] table_alias]
+ *               [JOIN table2 [[AS] alias2] ON cond2] ...
  *             [WHERE expr]
  *             [GROUP BY col [, col] ...]
+ *             [HAVING expr]
  *             [ORDER BY col [ASC|DESC] [, ...]]
  *             [LIMIT n [OFFSET m]]
  *
@@ -633,11 +730,18 @@ struct SelectItem {
  * aggregate function call (COUNT/SUM/AVG/MIN/MAX) - see SelectItem.
  *
  * If select_star is true, select_items is empty and all columns of the
- * table are projected. If select_star is false, select_items contains the
+ * table (or, for a JOIN query, every joined table, in FROM/JOIN order)
+ * are projected. If select_star is false, select_items contains the
  * select list in SQL source order - see select_items' own docs for the
  * three distinct query shapes this can represent (plain projection,
  * whole-table aggregate, or grouped aggregate) and what each one currently
  * allows/forbids elsewhere in this statement.
+ *
+ * A JOIN query (joins non-empty) combines with any of those three shapes
+ * orthogonally - e.g. a grouped aggregate over a 2-table join is valid
+ * (`SELECT e.dept, COUNT(*) FROM employees e JOIN departments d ON ...
+ * GROUP BY e.dept`) - the FROM/JOIN chain is resolved first, entirely
+ * independently of which of the three SELECT-list shapes follows it.
  */
 struct SelectStatement : Stmt {
     /**
@@ -692,15 +796,18 @@ struct SelectStatement : Stmt {
     std::vector<SelectItem> select_items;
 
     /**
-     * @brief GROUP BY column names, in SQL source order. Empty if no GROUP
-     *        BY clause was written.
+     * @brief GROUP BY columns, in SQL source order. Empty if no GROUP BY
+     *        clause was written.
      *
      * Non-empty marks this as a "grouped aggregate" query - see
-     * select_items' docs for what that implies. Each name is resolved
-     * against the table's schema by Planner::plan_select_group_by(),
-     * which raises PlanError if any name does not exist as a column.
+     * select_items' docs for what that implies. Each item is resolved
+     * against the FROM/JOIN subtree's combined schema by Planner::
+     * plan_select_group_by() (via check_column_resolves_or_throw(), which
+     * honors each item's optional table_name qualifier exactly like a
+     * WHERE/ON clause's ColumnRefExpr does), which raises PlanError if any
+     * item does not resolve to exactly one column.
      */
-    std::vector<std::string> group_by;
+    std::vector<GroupByItem> group_by;
 
     /**
      * @brief HAVING clause filter expression, or nullptr if absent.
@@ -736,6 +843,52 @@ struct SelectStatement : Stmt {
 
     /** @brief Name of the table to read from. */
     std::string table;
+
+    /**
+     * @brief Optional alias for `table`, from `FROM table [AS] alias`.
+     *        Empty if no alias was written.
+     *
+     * For an ordinary, non-join query (`joins` empty), this field is
+     * parsed but never needed - Planner::plan_select() has only one
+     * table's columns to resolve, so no qualifier is ever required to
+     * disambiguate anything (a `t.col` reference still parses, via
+     * ColumnRefExpr::table_name, but is resolved by column name alone,
+     * exactly as before this field existed - see
+     * ExprEvaluator::evaluate_column_ref()'s docs).
+     *
+     * It becomes meaningful once `joins` is non-empty: every table in the
+     * FROM/JOIN chain needs a name other expressions can use to
+     * disambiguate a column that exists in more than one of them (e.g.
+     * `e.id` vs `d.id` when both `employees` and `departments` have an
+     * `id` column). The "effective name" used for this purpose is
+     * `table_alias` if non-empty, else `table` itself - see
+     * Planner::plan_select()'s docs for exactly how this drives column
+     * resolution, and JoinClause::table_alias for the identical rule
+     * applied to each joined table.
+     */
+    std::string table_alias;
+
+    /**
+     * @brief JOIN clauses following `table`, in SQL source order. Empty
+     *        iff this is an ordinary, non-join query - the overwhelming
+     *        majority of queries, and the only shape Planner::plan_select()
+     *        supported before this field existed.
+     *
+     * `table` plus every entry here together form an ordered chain of
+     * tables - Planner::plan_select() builds a LEFT-DEEP join tree from
+     * them: the first JoinClause joins `table` with its own table_name;
+     * the second JoinClause joins THAT pair's combined result with its
+     * own table_name; and so on. See JoinPlanNode's docs (plan_node.hpp)
+     * for the resulting plan shape.
+     *
+     * Every "effective name" (table_alias-or-table_name, per `table`'s
+     * own docs) across `table` and every entry here must be distinct -
+     * Planner::plan_select() raises PlanError ("duplicate table alias")
+     * otherwise. A SELF-JOIN (the same real table name appearing more
+     * than once) is allowed as long as their effective names differ
+     * (e.g. `FROM employees e1 JOIN employees e2 ON ...`).
+     */
+    std::vector<JoinClause> joins;
 
     /**
      * @brief WHERE clause filter expression, or nullptr if absent.

@@ -1,6 +1,7 @@
 #include "planner/planner.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <set>
 #include <utility>
 
@@ -129,7 +130,90 @@ bool contains_aggregate(const Expr& node) {
     throw PlanError("internal error: unknown ExprKind in contains_aggregate");
 }
 
+/**
+ * @brief Resolves a (table_name, column_name) reference against @p schema to
+ *        the ACTUAL Column::name it matches, raising PlanError if it does
+ *        not resolve to exactly one column - the shared algorithm directly
+ *        backing Planner::check_column_resolves_or_throw() (a thin wrapper
+ *        needed only because this function is called from outside this
+ *        translation unit's anonymous namespace - see planner.hpp),
+ *        build_aggregate_spec()'s own column lookup, and (for any call site
+ *        not already routed through check_column_resolves_or_throw())
+ *        every other ahead-of-time column-name resolution in this file, all
+ *        of which need the identical qualified/unqualified matching rules.
+ *
+ * Mirrors ExprEvaluator::evaluate_column_ref()'s resolution algorithm
+ * exactly (see its docs in expr_evaluator.hpp) - qualified references first
+ * try an exact `"table_name.column_name"` match, falling back to a bare
+ * column_name match (ignoring table_name) if that fails; unqualified
+ * references collect every column matching column_name exactly OR by
+ * dot-suffix, throwing on zero or more-than-one match. Schema/Column
+ * (catalog.hpp) carry no notion of "which table a column came from" - a
+ * JOIN's combined output_schema instead encodes this directly into
+ * Column::name as `"<alias>.<name>"` (see JoinPlanNode's "Column aliasing"
+ * docs) - this function's resolution algorithm is built around that exact
+ * convention, just like ExprEvaluator's.
+ *
+ * @param schema The schema to resolve against.
+ * @param table_name The reference's table qualifier, or empty if unqualified.
+ * @param column_name The column name to resolve.
+ *
+ * @return A reference to the matched Column::name string, owned by @p schema.
+ *
+ * @throws PlanError if the reference does not resolve to exactly one column.
+ */
+const std::string& resolve_column_actual_name(const Schema& schema, const std::string& table_name,
+                                               const std::string& column_name) {
+    if (!table_name.empty()) {
+        const std::string qualified = table_name + "." + column_name;
+        for (const Column& column : schema.columns) {
+            if (column.name == qualified) {
+                return column.name;
+            }
+        }
+        // Fall back to matching by column_name alone, ignoring table_name -
+        // preserves a non-join query's pre-existing "table.col" tolerance
+        // (see ExprEvaluator::evaluate_column_ref()'s docs for why).
+        for (const Column& column : schema.columns) {
+            if (column.name == column_name) {
+                return column.name;
+            }
+        }
+        throw PlanError("column '" + table_name + "." + column_name + "' does not exist");
+    }
+
+    // Unqualified: collect every column matching column_name exactly OR by
+    // dot-suffix (matches a dot-qualified column from a JOIN's combined
+    // schema, e.g. plain "id" matching "e.id").
+    const Column* match = nullptr;
+    int match_count = 0;
+    const std::string dot_suffix = "." + column_name;
+    for (const Column& column : schema.columns) {
+        const bool exact_match = (column.name == column_name);
+        const bool suffix_match =
+            column.name.size() > dot_suffix.size() &&
+            column.name.compare(column.name.size() - dot_suffix.size(), dot_suffix.size(), dot_suffix) == 0;
+        if (exact_match || suffix_match) {
+            ++match_count;
+            match = &column;
+        }
+    }
+
+    if (match_count == 0) {
+        throw PlanError("column '" + column_name + "' does not exist");
+    }
+    if (match_count > 1) {
+        throw PlanError("ambiguous column reference '" + column_name + "'");
+    }
+    return match->name;
+}
+
 }  // namespace
+
+std::string Planner::check_column_resolves_or_throw(const PlanNode& source, const std::string& table_name,
+                                                     const std::string& column_name) {
+    return resolve_column_actual_name(source.output_schema, table_name, column_name);
+}
 
 // ===========================================================================
 // Planner construction
@@ -177,6 +261,187 @@ Schema Planner::build_projection_schema(const Schema& full_schema,
         }
     }
     return Schema(std::move(projected));
+}
+
+namespace {
+
+/**
+ * @brief Builds an alias-qualified copy of @p table_info's Catalog schema,
+ *        renaming every Column::name from `"name"` to
+ *        `"<effective_name>.<name>"` - the leaf-renaming step
+ *        Planner::build_from_clause() applies to every table participating
+ *        in a JOIN query, per JoinPlanNode's "Column aliasing" docs.
+ *
+ * Only Column::name changes; type/length/nullable/primary_key are copied
+ * through unchanged via whichever Column constructor matches each source
+ * column's type (mirroring how build_projection_schema()/build_aggregate_spec()
+ * already copy a Column's other fields through unchanged elsewhere in this
+ * file), so tuple byte layout is completely unaffected.
+ *
+ * @param table_info The table whose schema to rename.
+ * @param effective_name The alias-or-table-name prefix to apply to every column.
+ *
+ * @return A new Schema with every column renamed to `effective_name + "." + name`.
+ */
+Schema build_alias_qualified_schema(const TableInfo& table_info, const std::string& effective_name) {
+    std::vector<Column> renamed;
+    renamed.reserve(table_info.schema.columns.size());
+    for (const Column& column : table_info.schema.columns) {
+        const std::string qualified_name = effective_name + "." + column.name;
+        if (column.type == TypeId::VARCHAR) {
+            renamed.emplace_back(qualified_name, column.length, column.nullable, column.primary_key);
+        } else {
+            renamed.emplace_back(qualified_name, column.type, column.nullable, column.primary_key);
+        }
+    }
+    return Schema(std::move(renamed));
+}
+
+/**
+ * @brief Recursively walks @p expr, invoking @p check_column for every
+ *        ColumnRefExpr node found.
+ *
+ * Used by Planner::build_from_clause()/plan_select()/plan_select_aggregate()/
+ * plan_select_group_by() to validate every column reference inside an ON
+ * condition or WHERE clause - mirrors the existing collect_having_aggregates()
+ * walk's recursion shape (Binary/Unary recurse into children, a leaf either
+ * matches or does not), but simpler: no aggregate-specific handling is
+ * needed for an ON condition's structure (an aggregate call is rejected
+ * outright, see the Aggregate case below), and a WHERE clause is already
+ * checked for aggregates by its own caller before this walk ever begins.
+ *
+ * WHY @p check_column is a callback rather than this function calling
+ * Planner::check_column_resolves_or_throw() directly: this is a free
+ * function (so the same recursion can be shared by build_from_clause()'s
+ * ON-condition check and every plan_select*() method's WHERE-clause check),
+ * but check_column_resolves_or_throw() is a private Planner member - a free
+ * function cannot call it without being a friend (which would require
+ * editing the frozen planner.hpp). Every call site instead passes a small
+ * lambda that captures `this` and forwards to check_column_resolves_or_throw()
+ * - see e.g. build_from_clause()'s call below - so each ColumnRefExpr this
+ * walk finds is still ultimately validated through that exact member, per
+ * its own documented contract ("every column-checking call site ... calls
+ * this").
+ *
+ * @param expr The expression tree to walk (an ON/WHERE condition or a
+ *        sub-tree of one).
+ * @param check_column Invoked once per ColumnRefExpr found, with its
+ *        (table_name, column_name) - expected to throw PlanError if the
+ *        reference does not resolve.
+ *
+ * @throws PlanError if any ColumnRefExpr found does not resolve (via
+ *         @p check_column), or if @p expr contains an AggregateExpr (not
+ *         meaningful in an ON condition - see the Aggregate case below).
+ */
+void validate_columns_in_expr(const Expr& expr,
+                               const std::function<void(const std::string&, const std::string&)>& check_column) {
+    switch (expr.kind()) {
+        case ExprKind::Literal:
+            return;
+        case ExprKind::ColumnRef: {
+            const auto& col_ref = static_cast<const ColumnRefExpr&>(expr);
+            check_column(col_ref.table_name, col_ref.column_name);
+            return;
+        }
+        case ExprKind::Binary: {
+            const auto& bin = static_cast<const BinaryExpr&>(expr);
+            validate_columns_in_expr(*bin.left, check_column);
+            validate_columns_in_expr(*bin.right, check_column);
+            return;
+        }
+        case ExprKind::Unary:
+            validate_columns_in_expr(*static_cast<const UnaryExpr&>(expr).operand, check_column);
+            return;
+        case ExprKind::Aggregate:
+            // An ON condition is parsed via the general parse_expr() entry
+            // point, which syntactically permits an aggregate call anywhere
+            // (see parse_term()'s docs) - but an ON condition runs per
+            // candidate row pair during the join itself, before any
+            // aggregation could have happened, so this is rejected here
+            // exactly like a WHERE clause rejects one (see plan_select()'s
+            // contains_aggregate() check). A WHERE clause caller already
+            // rejects this case before reaching this walk at all, via its
+            // own contains_aggregate() check, so this case is only ever
+            // actually reached for an ON condition in practice.
+            throw PlanError("aggregate functions are not allowed in an ON condition");
+    }
+    // Unreachable as long as ExprKind's enumerator list (ast.hpp) stays in
+    // sync with the cases above; kept to silence -Wreturn-type.
+    throw PlanError("internal error: unknown ExprKind in validate_columns_in_expr");
+}
+
+}  // namespace
+
+std::unique_ptr<PlanNode> Planner::build_from_clause(const SelectStatement& stmt) {
+    if (stmt.joins.empty()) {
+        // Ordinary, non-join query: a single SeqScanPlanNode over the
+        // table's UNCHANGED Catalog schema - no renaming, exactly as every
+        // query produced before Phase 4c-1.
+        TableInfo* table_info = resolve_table(stmt.table);
+        return std::make_unique<SeqScanPlanNode>(table_info->schema, stmt.table);
+    }
+
+    // Phase 4c-1 is capped at exactly 2 tables: stmt.table plus at most one
+    // JoinClause. A chain of 2+ JoinClause entries (3+ tables total) is
+    // Phase 4c-2's job.
+    if (stmt.joins.size() > 1) {
+        throw PlanError("JOIN chains of more than 2 tables are not yet supported");
+    }
+
+    // 1. Compute every table's effective name (table_alias if non-empty,
+    //    else the real table name) and reject duplicates up front, before
+    //    any Catalog lookup or Schema construction happens.
+    const std::string from_effective_name = stmt.table_alias.empty() ? stmt.table : stmt.table_alias;
+    const JoinClause& join = stmt.joins[0];
+    const std::string join_effective_name = join.table_alias.empty() ? join.table_name : join.table_alias;
+
+    if (from_effective_name == join_effective_name) {
+        throw PlanError("duplicate table alias '" + from_effective_name + "'");
+    }
+
+    // 2. Resolve each table's Catalog schema and build its alias-qualified
+    //    leaf scan - see build_alias_qualified_schema()'s docs for the
+    //    renaming rule this applies.
+    TableInfo* from_table_info = resolve_table(stmt.table);
+    TableInfo* join_table_info = resolve_table(join.table_name);
+
+    Schema from_scan_schema = build_alias_qualified_schema(*from_table_info, from_effective_name);
+    Schema join_scan_schema = build_alias_qualified_schema(*join_table_info, join_effective_name);
+
+    auto left_scan = std::make_unique<SeqScanPlanNode>(std::move(from_scan_schema), stmt.table);
+    auto right_scan = std::make_unique<SeqScanPlanNode>(std::move(join_scan_schema), join.table_name);
+
+    // 3. Concatenate both scans' columns, in order, into the JoinPlanNode's
+    //    own output_schema - JoinPlanNode itself never renames anything,
+    //    only concatenates already-alias-qualified schemas (see its docs).
+    std::vector<Column> combined_columns;
+    combined_columns.reserve(left_scan->output_schema.columns.size() + right_scan->output_schema.columns.size());
+    for (const Column& column : left_scan->output_schema.columns) {
+        combined_columns.push_back(column);
+    }
+    for (const Column& column : right_scan->output_schema.columns) {
+        combined_columns.push_back(column);
+    }
+    Schema join_output_schema(std::move(combined_columns));
+
+    auto join_node = std::make_unique<JoinPlanNode>(std::move(join_output_schema), join.kind,
+                                                     clone_expr(*join.on_condition));
+    join_node->children.push_back(std::move(left_scan));
+    join_node->children.push_back(std::move(right_scan));
+
+    // Validate every column reference inside the (cloned) ON condition
+    // against THIS JoinPlanNode's own already-built output_schema - an ON
+    // condition may reference any table joined up to and including this
+    // step (both stmt.table and join.table_name, in this single-JOIN-clause
+    // phase). The lambda forwards each (table_name, column_name) pair found
+    // to check_column_resolves_or_throw() - see validate_columns_in_expr()'s
+    // own docs for why this indirection is needed.
+    const JoinPlanNode& join_node_ref = *join_node;
+    validate_columns_in_expr(*join_node->on_condition, [this, &join_node_ref](const std::string& t, const std::string& c) {
+        check_column_resolves_or_throw(join_node_ref, t, c);
+    });
+
+    return join_node;
 }
 
 // ===========================================================================
@@ -248,39 +513,55 @@ std::unique_ptr<PlanNode> Planner::plan_select(const SelectStatement& stmt) {
         throw PlanError("HAVING requires GROUP BY or an aggregate function in the SELECT list");
     }
 
-    TableInfo* table_info = resolve_table(stmt.table);
-    const Schema& full_schema = table_info->schema;
+    // 1. Resolve the FROM/JOIN chain into a single subtree - a plain
+    //    SeqScanPlanNode for an ordinary query, or a JoinPlanNode chain if
+    //    stmt.joins is non-empty (see build_from_clause()'s docs). Every
+    //    stage below treats this subtree as an opaque, single row-producing
+    //    child.
+    std::unique_ptr<PlanNode> node = build_from_clause(stmt);
+    const Schema& from_schema = node->output_schema;
 
-    // 1. SeqScan is always the innermost (leaf) node. Schema's copy
-    //    constructor is implicit (no user-declared special members in
-    //    Schema/Column prevent it), so passing full_schema by value here
-    //    copies it — the live Catalog Schema itself is never touched.
-    std::unique_ptr<PlanNode> node = std::make_unique<SeqScanPlanNode>(full_schema, stmt.table);
-
-    // 2. Filter, if a WHERE clause is present. Validate referenced columns
-    //    lazily is not done here — column existence in WHERE/ORDER BY is not
-    //    separately enforced beyond what the executor would need; the AST
-    //    does not give us a structured column list to walk for WHERE, so we
-    //    rely on the executor to resolve ColumnRefExpr names at run time, as
-    //    documented by plan_node.hpp/ast.hpp's resolution model. An aggregate
-    //    function call inside WHERE, however, IS rejected here - a WHERE
-    //    predicate runs per-row during the scan, before any aggregation
-    //    could have happened, so an aggregate there is never meaningful.
+    // 2. Filter, if a WHERE clause is present. Every ColumnRefExpr inside it
+    //    is validated against from_schema via check_column_resolves_or_throw()
+    //    - this is what makes a table-qualified reference like `e.id`
+    //    resolve correctly once a JOIN is present, while behaving exactly
+    //    like the old single-table check for a non-join query. An aggregate
+    //    function call inside WHERE is rejected - a WHERE predicate runs
+    //    per-row during the scan, before any aggregation could have
+    //    happened, so an aggregate there is never meaningful.
     if (stmt.where_clause) {
         if (contains_aggregate(*stmt.where_clause)) {
             throw PlanError("aggregate functions are not allowed in WHERE");
         }
+        const PlanNode& where_source = *node;
+        validate_columns_in_expr(*stmt.where_clause, [this, &where_source](const std::string& t, const std::string& c) {
+            check_column_resolves_or_throw(where_source, t, c);
+        });
         Schema schema_copy = node->output_schema;
         auto filter = std::make_unique<FilterPlanNode>(std::move(schema_copy), clone_expr(*stmt.where_clause));
         filter->children.push_back(std::move(node));
         node = std::move(filter);
     }
 
-    // 3. Sort, if an ORDER BY clause is present. OrderByClause is a plain
-    //    copyable struct, so the vector is copied directly.
+    // 3. Sort, if an ORDER BY clause is present. Each sort key's column
+    //    (optionally table-qualified - see OrderByClause::table_name's docs,
+    //    Phase 4c-1b+) is resolved against from_schema to its ACTUAL
+    //    (possibly alias-qualified) name - SortExecutor itself only does an
+    //    EXACT name match against its child's schema (see sort_executor.cpp),
+    //    so a plain `name` (or an explicitly qualified `e.name`) must be
+    //    rewritten to e.g. `e.name` here, exactly like the projection-
+    //    column-name resolution above, for ORDER BY to resolve correctly
+    //    once a JOIN is present.
     if (!stmt.order_by.empty()) {
+        std::vector<OrderByClause> resolved_order_by;
+        resolved_order_by.reserve(stmt.order_by.size());
+        for (const OrderByClause& key : stmt.order_by) {
+            resolved_order_by.push_back(
+                OrderByClause{std::string(), check_column_resolves_or_throw(*node, key.table_name, key.column),
+                              key.ascending});
+        }
         Schema schema_copy = node->output_schema;
-        auto sort = std::make_unique<SortPlanNode>(std::move(schema_copy), stmt.order_by);
+        auto sort = std::make_unique<SortPlanNode>(std::move(schema_copy), std::move(resolved_order_by));
         sort->children.push_back(std::move(node));
         node = std::move(sort);
     }
@@ -288,9 +569,14 @@ std::unique_ptr<PlanNode> Planner::plan_select(const SelectStatement& stmt) {
     // 4. Projection, unless this is SELECT * (per plan_node.hpp's documented
     //    convention: no ProjectionPlanNode is emitted for SELECT *, since
     //    the scan's own output_schema already matches the caller's request).
-    //    Projected against full_schema (the original table schema) rather
-    //    than node->output_schema, since Filter/Sort both pass the full row
-    //    shape through unchanged — full_schema is always correct here.
+    //    Each select-list column name (optionally table-qualified - see
+    //    SelectItem::table_name's docs, Phase 4c-1b+) is resolved against
+    //    from_schema to its ACTUAL (possibly alias-qualified) name first,
+    //    since build_projection_schema()'s contract requires an exact match
+    //    against the schema it is given - this is what lets a SELECT-list
+    //    column (qualified, e.g. `e.name`, or unqualified, e.g. plain
+    //    `name`) resolve into a JOIN's dot-qualified output_schema (e.g.
+    //    `e.name`) correctly.
     if (!stmt.select_star) {
         // Every select_items entry here is guaranteed SelectItemKind::Column
         // - the any_of() check above already ruled out an Aggregate entry
@@ -299,11 +585,11 @@ std::unique_ptr<PlanNode> Planner::plan_select(const SelectStatement& stmt) {
         column_names.reserve(stmt.select_items.size());
         for (const SelectItem& item : stmt.select_items) {
             if (item.item_kind == SelectItemKind::Column) {
-                column_names.push_back(item.column_name);
+                column_names.push_back(check_column_resolves_or_throw(*node, item.table_name, item.column_name));
             }
         }
 
-        Schema proj_schema = build_projection_schema(full_schema, column_names, stmt.table);
+        Schema proj_schema = build_projection_schema(from_schema, column_names, stmt.table);
         auto proj = std::make_unique<ProjectionPlanNode>(std::move(proj_schema), column_names);
         proj->children.push_back(std::move(node));
         node = std::move(proj);
@@ -360,35 +646,6 @@ std::string aggregate_func_name(AggregateFunc func) {
 bool is_numeric_type(TypeId type) {
     return type == TypeId::INTEGER || type == TypeId::BIGINT ||
            type == TypeId::FLOAT || type == TypeId::DOUBLE;
-}
-
-/**
- * @brief Verifies that @p column_name exists in @p schema, or throws.
- *
- * WHY a free function duplicating Planner::check_column_exists() rather
- * than calling it directly: build_aggregate_spec() below is itself a free
- * function (not a Planner member - see its own WHY comment), since
- * planner.hpp's class declaration is frozen and has no slot reserved for
- * a new private member. A free function cannot call a private Planner
- * method, so this tiny linear-scan check is duplicated here instead of
- * shared - the same tradeoff Planner::build_projection_schema() already
- * makes by calling the member version inline.
- *
- * @param schema The schema to search.
- * @param column_name Name of the column that must exist in @p schema.
- * @param table_name Name of the table @p schema belongs to, used only to
- *        produce a clear error message.
- *
- * @throws PlanError if no column named @p column_name exists in @p schema.
- */
-void check_column_exists_or_throw(const Schema& schema, const std::string& column_name,
-                                   const std::string& table_name) {
-    for (const Column& column : schema.columns) {
-        if (column.name == column_name) {
-            return;
-        }
-    }
-    throw PlanError("column '" + column_name + "' does not exist in table '" + table_name + "'");
 }
 
 /**
@@ -454,10 +711,17 @@ AggregateSpecAndColumn build_aggregate_spec(const AggregateExpr& expr, const Sch
 
     if (!expr.is_count_star && expr.argument->kind() == ExprKind::ColumnRef) {
         const auto& col_ref = static_cast<const ColumnRefExpr&>(*expr.argument);
-        check_column_exists_or_throw(schema, col_ref.column_name, table_name);
+        // resolve_column_actual_name() applies the same join-aware
+        // qualified/unqualified/dot-suffix matching ExprEvaluator::
+        // evaluate_column_ref() uses at execution time - this both
+        // validates existence/ambiguity and yields the column's ACTUAL
+        // (possibly alias-qualified) name, needed below for the exact-match
+        // lookup against schema.columns.
+        const std::string& actual_name =
+            resolve_column_actual_name(schema, col_ref.table_name, col_ref.column_name);
 
         for (const Column& column : schema.columns) {
-            if (column.name == col_ref.column_name) {
+            if (column.name == actual_name) {
                 resolved_column = &column;
                 break;
             }
@@ -467,7 +731,7 @@ AggregateSpecAndColumn build_aggregate_spec(const AggregateExpr& expr, const Sch
             !is_numeric_type(resolved_column->type)) {
             throw PlanError(aggregate_func_name(spec.func) +
                              " requires a numeric column (INTEGER/BIGINT/FLOAT/DOUBLE), but '" +
-                             col_ref.column_name + "' is not");
+                             col_ref.column_name + "' in '" + table_name + "' is not");
         }
 
         table_qualified = !col_ref.table_name.empty();
@@ -662,9 +926,6 @@ HavingPlan plan_having(const Expr& having_clause, const Schema& schema, const st
 }  // namespace
 
 std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& stmt) {
-    TableInfo* table_info = resolve_table(stmt.table);
-    const Schema& full_schema = table_info->schema;
-
     // With no GROUP BY, an aggregate query always produces exactly one
     // result row, for which ORDER BY/LIMIT/OFFSET are meaningless.
     if (!stmt.order_by.empty() || stmt.limit != -1 || stmt.offset != -1) {
@@ -675,9 +936,11 @@ std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& 
         throw PlanError("a query with aggregate functions cannot also select a plain column without GROUP BY");
     }
 
-    // 1. SeqScan is always the innermost (leaf) node, exactly like the
-    //    ordinary path above.
-    std::unique_ptr<PlanNode> node = std::make_unique<SeqScanPlanNode>(full_schema, stmt.table);
+    // 1. Resolve the FROM/JOIN chain into a single subtree - a plain
+    //    SeqScanPlanNode for an ordinary query, or a JOIN subtree if
+    //    stmt.joins is non-empty (see build_from_clause()'s docs).
+    std::unique_ptr<PlanNode> node = build_from_clause(stmt);
+    const Schema& from_schema = node->output_schema;
 
     // 2. Filter, if a WHERE clause is present - aggregates are computed over
     //    already-filtered rows, never the other way around. An aggregate
@@ -687,6 +950,10 @@ std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& 
         if (contains_aggregate(*stmt.where_clause)) {
             throw PlanError("aggregate functions are not allowed in WHERE");
         }
+        const PlanNode& where_source = *node;
+        validate_columns_in_expr(*stmt.where_clause, [this, &where_source](const std::string& t, const std::string& c) {
+            check_column_resolves_or_throw(where_source, t, c);
+        });
         Schema schema_copy = node->output_schema;
         auto filter = std::make_unique<FilterPlanNode>(std::move(schema_copy), clone_expr(*stmt.where_clause));
         filter->children.push_back(std::move(node));
@@ -698,7 +965,12 @@ std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& 
     //    column item cannot appear here - without GROUP BY there is no
     //    well-defined per-row value for it, checked per-item (rather than
     //    via a single "stmt.columns non-empty" check, now that columns and
-    //    aggregates share one interleaved vector).
+    //    aggregates share one interleaved vector). build_aggregate_spec()
+    //    resolves its argument's column against from_schema (the FROM/JOIN
+    //    subtree's output_schema), not a single table's Catalog schema
+    //    directly - this is what makes an alias-qualified aggregate
+    //    argument (e.g. `COUNT(e.id)`) resolve correctly once a JOIN is
+    //    present.
     std::vector<AggregateSpec> specs;
     specs.reserve(stmt.select_items.size());
     std::vector<Column> output_columns;
@@ -709,7 +981,7 @@ std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& 
             throw PlanError("a query with aggregate functions cannot also select a plain column without GROUP BY");
         }
 
-        AggregateSpecAndColumn built = build_aggregate_spec(*item.aggregate, full_schema, stmt.table);
+        AggregateSpecAndColumn built = build_aggregate_spec(*item.aggregate, from_schema, stmt.table);
         output_columns.push_back(std::move(built.column));
         specs.push_back(std::move(built.spec));
     }
@@ -724,7 +996,7 @@ std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& 
     // three fields directly (they default to null/empty for a HAVING-less
     // query).
     if (stmt.having_clause) {
-        HavingPlan having = plan_having(*stmt.having_clause, full_schema, stmt.table);
+        HavingPlan having = plan_having(*stmt.having_clause, from_schema, stmt.table);
         agg_node->having_predicate = std::move(having.having_predicate);
         agg_node->having_aggregates = std::move(having.having_aggregates);
         agg_node->having_aggregate_nodes = std::move(having.having_aggregate_nodes);
@@ -739,21 +1011,28 @@ std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& 
 // ===========================================================================
 
 std::unique_ptr<PlanNode> Planner::plan_select_group_by(const SelectStatement& stmt) {
-    TableInfo* table_info = resolve_table(stmt.table);
-    const Schema& full_schema = table_info->schema;
-
     if (stmt.select_star) {
         throw PlanError("SELECT * cannot be combined with GROUP BY");
     }
 
-    // Every GROUP BY column name must exist in the table's schema.
-    for (const std::string& group_col : stmt.group_by) {
-        check_column_exists(full_schema, group_col, stmt.table);
-    }
+    // 1. Resolve the FROM/JOIN chain into a single subtree - a plain
+    //    SeqScanPlanNode for an ordinary query, or a JOIN subtree if
+    //    stmt.joins is non-empty (see build_from_clause()'s docs).
+    std::unique_ptr<PlanNode> node = build_from_clause(stmt);
+    const Schema& from_schema = node->output_schema;
 
-    // 1. SeqScan is always the innermost (leaf) node, exactly like the other
-    //    two SELECT paths.
-    std::unique_ptr<PlanNode> node = std::make_unique<SeqScanPlanNode>(full_schema, stmt.table);
+    // Every GROUP BY item (optionally table-qualified - see GroupByItem's
+    // docs, Phase 4c-1b+) must resolve against from_schema. Resolved to its
+    // ACTUAL (possibly alias-qualified) name so that both this method's own
+    // grouping-key membership check below and GroupAggregateExecutor's
+    // exact-match lookups (against GroupAggregatePlanNode::group_by_columns)
+    // keep working unchanged for a JOIN query - exactly like plan_select()'s
+    // projection-column-name resolution.
+    std::vector<std::string> resolved_group_by;
+    resolved_group_by.reserve(stmt.group_by.size());
+    for (const GroupByItem& group_item : stmt.group_by) {
+        resolved_group_by.push_back(check_column_resolves_or_throw(*node, group_item.table_name, group_item.column_name));
+    }
 
     // 2. Filter, if a WHERE clause is present - grouping/aggregation both
     //    happen over already-filtered rows, never the other way around. An
@@ -763,6 +1042,10 @@ std::unique_ptr<PlanNode> Planner::plan_select_group_by(const SelectStatement& s
         if (contains_aggregate(*stmt.where_clause)) {
             throw PlanError("aggregate functions are not allowed in WHERE");
         }
+        const PlanNode& where_source = *node;
+        validate_columns_in_expr(*stmt.where_clause, [this, &where_source](const std::string& t, const std::string& c) {
+            check_column_resolves_or_throw(where_source, t, c);
+        });
         Schema schema_copy = node->output_schema;
         auto filter = std::make_unique<FilterPlanNode>(std::move(schema_copy), clone_expr(*stmt.where_clause));
         filter->children.push_back(std::move(node));
@@ -784,8 +1067,18 @@ std::unique_ptr<PlanNode> Planner::plan_select_group_by(const SelectStatement& s
 
     for (const SelectItem& item : stmt.select_items) {
         if (item.item_kind == SelectItemKind::Column) {
+            // Resolve the select-list column's actual name the same way the
+            // GROUP BY list itself was resolved above (honoring its own
+            // optional table_name qualifier), then check THAT resolved name
+            // appears in resolved_group_by - this lets `SELECT d.name ...
+            // GROUP BY d.name` (both written identically) match correctly
+            // even though d.name's actual schema column is dot-qualified,
+            // AND lets an unqualified select-list item match a qualified
+            // GROUP BY item (or vice versa) naming the same actual column,
+            // since both sides compare resolved identities, not raw text.
+            const std::string actual_name = check_column_resolves_or_throw(*node, item.table_name, item.column_name);
             const bool is_grouping_key =
-                std::find(stmt.group_by.begin(), stmt.group_by.end(), item.column_name) != stmt.group_by.end();
+                std::find(resolved_group_by.begin(), resolved_group_by.end(), actual_name) != resolved_group_by.end();
             if (!is_grouping_key) {
                 throw PlanError("column '" + item.column_name +
                                  "' must appear in GROUP BY clause or be used in an aggregate function");
@@ -793,20 +1086,20 @@ std::unique_ptr<PlanNode> Planner::plan_select_group_by(const SelectStatement& s
 
             GroupSelectItem group_item;
             group_item.is_aggregate = false;
-            group_item.column_name = item.column_name;
+            group_item.column_name = actual_name;
             group_items.push_back(std::move(group_item));
 
             // The plain column's output type is the original table
             // column's own type - grouping never changes a column's type,
             // only collapses how many rows share each value.
-            for (const Column& column : full_schema.columns) {
-                if (column.name == item.column_name) {
+            for (const Column& column : from_schema.columns) {
+                if (column.name == actual_name) {
                     output_columns.push_back(column);
                     break;
                 }
             }
         } else {
-            AggregateSpecAndColumn built = build_aggregate_spec(*item.aggregate, full_schema, stmt.table);
+            AggregateSpecAndColumn built = build_aggregate_spec(*item.aggregate, from_schema, stmt.table);
 
             GroupSelectItem group_item;
             group_item.is_aggregate = true;
@@ -820,7 +1113,7 @@ std::unique_ptr<PlanNode> Planner::plan_select_group_by(const SelectStatement& s
     Schema output_schema(std::move(output_columns));
 
     auto group_node =
-        std::make_unique<GroupAggregatePlanNode>(output_schema, stmt.group_by, std::move(group_items));
+        std::make_unique<GroupAggregatePlanNode>(output_schema, resolved_group_by, std::move(group_items));
 
     // HAVING, if present: same approach as plan_select_aggregate() (see its
     // matching comment) - a plain ColumnRefExpr inside having_clause is
@@ -829,7 +1122,7 @@ std::unique_ptr<PlanNode> Planner::plan_select_group_by(const SelectStatement& s
     // representative row - see plan_select_group_by()'s own docs in
     // planner.hpp.
     if (stmt.having_clause) {
-        HavingPlan having = plan_having(*stmt.having_clause, full_schema, stmt.table);
+        HavingPlan having = plan_having(*stmt.having_clause, from_schema, stmt.table);
         group_node->having_predicate = std::move(having.having_predicate);
         group_node->having_aggregates = std::move(having.having_aggregates);
         group_node->having_aggregate_nodes = std::move(having.having_aggregate_nodes);
@@ -845,11 +1138,21 @@ std::unique_ptr<PlanNode> Planner::plan_select_group_by(const SelectStatement& s
     //    dropped by grouping/aggregation is simply no longer available to
     //    sort by.
     if (!stmt.order_by.empty()) {
+        // Resolved to the grouped output's ACTUAL column name, exactly like
+        // plan_select()'s ORDER BY handling - SortExecutor only does an
+        // EXACT name match (see sort_executor.cpp), so a plain `dept_id` (or
+        // an explicitly qualified `e.dept_id`) must be rewritten to e.g.
+        // `e.dept_id` here if the grouped output schema's matching column is
+        // alias-qualified.
+        std::vector<OrderByClause> resolved_order_by;
+        resolved_order_by.reserve(stmt.order_by.size());
         for (const OrderByClause& key : stmt.order_by) {
-            check_column_exists(output_schema, key.column, stmt.table);
+            resolved_order_by.push_back(
+                OrderByClause{std::string(), check_column_resolves_or_throw(*node, key.table_name, key.column),
+                              key.ascending});
         }
         Schema schema_copy = node->output_schema;
-        auto sort = std::make_unique<SortPlanNode>(std::move(schema_copy), stmt.order_by);
+        auto sort = std::make_unique<SortPlanNode>(std::move(schema_copy), std::move(resolved_order_by));
         sort->children.push_back(std::move(node));
         node = std::move(sort);
     }

@@ -561,7 +561,7 @@ TEST_F(QueryExecutorTest, SortByAgeAscending) {
     SeqScanPlanNode scan_plan(*users_schema_, "users");
     auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
 
-    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"age", /*ascending=*/true}});
+    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"", "age", /*ascending=*/true}});
     SortExecutor exec(ctx_.get(), &sort_plan, std::move(scan));
     exec.init();
 
@@ -577,7 +577,7 @@ TEST_F(QueryExecutorTest, SortByAgeDescending) {
     SeqScanPlanNode scan_plan(*users_schema_, "users");
     auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
 
-    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"age", /*ascending=*/false}});
+    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"", "age", /*ascending=*/false}});
     SortExecutor exec(ctx_.get(), &sort_plan, std::move(scan));
     exec.init();
 
@@ -593,7 +593,7 @@ TEST_F(QueryExecutorTest, SortOutputSchemaMatchesChild) {
     SeqScanPlanNode scan_plan(*users_schema_, "users");
     auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
 
-    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"id", true}});
+    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"", "id", true}});
     SortExecutor exec(ctx_.get(), &sort_plan, std::move(scan));
 
     EXPECT_EQ(exec.output_schema().get_column_count(), users_schema_->get_column_count());
@@ -603,7 +603,7 @@ TEST_F(QueryExecutorTest, SortProducesAllRowsEvenAfterFullExhaustion) {
     SeqScanPlanNode scan_plan(*users_schema_, "users");
     auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
 
-    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"id", true}});
+    SortPlanNode sort_plan(*users_schema_, std::vector<OrderByClause>{{"", "id", true}});
     SortExecutor exec(ctx_.get(), &sort_plan, std::move(scan));
     exec.init();
 

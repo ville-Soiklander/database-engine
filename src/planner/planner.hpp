@@ -66,8 +66,26 @@ private:
     /**
      * @brief Builds the plan tree for a SELECT statement.
      *
-     * Dispatch order (see SelectStatement::select_items' docs for the full
-     * description of these three shapes):
+     * FIRST calls build_from_clause(stmt) to resolve `stmt.table` and
+     * (if `stmt.joins` is non-empty) its JOIN chain into a single subtree
+     * - either a plain SeqScanPlanNode (the ordinary, non-join case,
+     *   producing byte-for-byte the same result as before Phase 4c-1) or
+     *   a chain of JoinPlanNodes (see build_from_clause()'s and
+     *   JoinPlanNode's own docs). Every subsequent stage below treats
+     *   this subtree as an opaque, single row-producing child - WHERE/
+     *   SELECT-list/GROUP BY/ORDER BY/aggregate-argument/HAVING column
+     *   references are all validated against ITS output_schema (via
+     *   check_column_resolves_or_throw(), which mirrors ExprEvaluator::
+     *   evaluate_column_ref()'s qualified/unqualified resolution rules -
+     *   see its docs), not against a single table's Catalog schema
+     *   directly - this is what makes table-qualified references like
+     *   `e.id` resolve correctly once a JOIN is present, while every
+     *   pre-existing, non-join query's column resolution is completely
+     *   unaffected (build_from_clause() never renames a non-join query's
+     *   columns - see its docs).
+     *
+     * Dispatch order onto that subtree (see SelectStatement::select_items'
+     * docs for the full description of these three shapes):
      *  1. If `stmt.group_by` is non-empty, dispatches to
      *     plan_select_group_by() - checked FIRST, since a grouped query's
      *     `select_items` may itself be non-empty and contain aggregates,
@@ -80,38 +98,152 @@ private:
      *     PlanError immediately (HAVING has no defined meaning without
      *     GROUP BY or an aggregate in the SELECT list - see
      *     SelectStatement::having_clause's docs). Otherwise emits,
-     *     innermost to outermost: a SeqScanPlanNode over @p stmt's table,
-     *     then (if present) a FilterPlanNode for the WHERE clause, then
-     *     (if present) a SortPlanNode for ORDER BY, then (unless @p stmt
-     *     is `SELECT *`) a ProjectionPlanNode for the explicit column list
-     *     (every `select_items` entry here is guaranteed
-     *     `SelectItemKind::Column` - see case 2's condition - so the
-     *     column names are extracted directly), then (if present) a
-     *     LimitPlanNode for LIMIT/OFFSET.
+     *     innermost to outermost: the FROM/JOIN subtree built above, then
+     *     (if present) a FilterPlanNode for the WHERE clause, then
+     *     (if present) a SortPlanNode for ORDER BY (each `OrderByClause`'s
+     *     optional `table_name` resolved via check_column_resolves_or_throw()
+     *     against the FROM/JOIN subtree, then rewritten to the ACTUAL
+     *     resolved schema column name before building SortPlanNode - which,
+     *     like ProjectionPlanNode below, only ever looks up by exact name),
+     *     then (unless @p stmt is `SELECT *`) a ProjectionPlanNode for the
+     *     explicit column list (every `select_items` entry here is
+     *     guaranteed `SelectItemKind::Column` - see case 2's condition -
+     *     each one's optional `table_name` resolved and rewritten to its
+     *     ACTUAL resolved schema column name the same way), then (if
+     *     present) a LimitPlanNode for LIMIT/OFFSET.
      *
      * @param stmt The SELECT statement to plan.
      *
      * @return The root of the resulting plan subtree.
      *
-     * @throws PlanError if @p stmt's table does not exist, or if any
-     *         referenced column (in the column list, WHERE clause, ORDER
-     *         BY clause, an aggregate's argument, GROUP BY, or HAVING)
-     *         does not exist in the table's schema, or any of the
-     *         restrictions plan_select_aggregate()/plan_select_group_by()
-     *         document are violated.
+     * @throws PlanError if @p stmt's table or any joined table does not
+     *         exist, if two tables in the FROM/JOIN chain share the same
+     *         effective name, or if any referenced column (in the column
+     *         list, WHERE clause, ORDER BY clause, an aggregate's
+     *         argument, GROUP BY, HAVING, or an ON condition) does not
+     *         resolve unambiguously against the relevant subtree's
+     *         output_schema, or any of the restrictions
+     *         plan_select_aggregate()/plan_select_group_by() document
+     *         are violated.
      */
     std::unique_ptr<PlanNode> plan_select(const SelectStatement& stmt);
+
+    /**
+     * @brief Resolves `stmt.table` and its JOIN chain (if any) into a
+     *        single plan subtree, per this class's "Physical operator
+     *        order for SELECT" docs and JoinPlanNode's "Column aliasing"
+     *        docs.
+     *
+     * If `stmt.joins` is empty: looks up `stmt.table` in the Catalog
+     * (PlanError if it does not exist) and returns a single
+     * SeqScanPlanNode over its UNCHANGED Catalog schema - column names
+     * stay plain, exactly as every query produced before Phase 4c-1. No
+     * aliasing, no PlanError about duplicate names is possible in this
+     * branch (there is only one table).
+     *
+     * If `stmt.joins` is non-empty:
+     *  1. Computes the "effective name" of `stmt.table` (its
+     *     `table_alias` if non-empty, else `stmt.table` itself) and of
+     *     each `JoinClause` (same rule, against its own `table_alias`/
+     *     `table_name`). Raises PlanError ("duplicate table alias '...'")
+     *     if any two effective names are equal.
+     *  2. For `stmt.table` and each `JoinClause::table_name`, looks up
+     *     the table in the Catalog (PlanError if it does not exist, same
+     *     message as the non-join case), then builds a NEW Schema whose
+     *     Columns are copies of the Catalog schema's, each renamed from
+     *     `"name"` to `"<effective_name>.<name>"` (type/length/nullable/
+     *     primary_key unchanged), and constructs a SeqScanPlanNode with
+     *     that renamed schema.
+     *  3. Builds a left-deep chain of JoinPlanNodes: `stmt.table`'s scan
+     *     becomes the first JoinPlanNode's children[0]; the first
+     *     JoinClause's table scan becomes its children[1]; for each
+     *     FURTHER JoinClause, the PREVIOUS JoinPlanNode becomes the new
+     *     one's children[0] and that clause's table scan becomes
+     *     children[1]. Each JoinPlanNode's output_schema is simply its
+     *     two children's output_schema columns concatenated, in order.
+     *     Each JoinPlanNode's on_condition is `clone_expr(*join.
+     *     on_condition)`, with every ColumnRefExpr inside it validated via
+     *     check_column_resolves_or_throw() against THAT JoinPlanNode's own
+     *     (already-built) output_schema - so an ON condition may reference
+     *     any table joined up to and including this step, but not a table
+     *     introduced by a LATER JoinClause (it does not exist yet at this
+     *     point in the chain).
+     *
+     * @param stmt The SELECT statement whose FROM/JOIN chain to build.
+     *
+     * @return A single SeqScanPlanNode if `stmt.joins` is empty, otherwise
+     *         the final (outermost) JoinPlanNode in the chain.
+     *
+     * @throws PlanError if any table name does not exist in the Catalog,
+     *         if two effective table names collide, or if any ON
+     *         condition references a column that does not resolve
+     *         unambiguously (see check_column_resolves_or_throw()).
+     */
+    std::unique_ptr<PlanNode> build_from_clause(const SelectStatement& stmt);
+
+    /**
+     * @brief Validates that a column reference resolves unambiguously
+     *        against @p source's output_schema, returning its ACTUAL
+     *        resolved schema column name - the ahead-of-time counterpart
+     *        of ExprEvaluator::evaluate_column_ref()'s resolution
+     *        algorithm (see its docs for the exact qualified/unqualified
+     *        matching rules this method mirrors).
+     *
+     * Every column-checking call site in plan_select()/
+     * plan_select_aggregate()/plan_select_group_by() (WHERE, SELECT list,
+     * GROUP BY, ORDER BY, an aggregate's argument, HAVING) calls this
+     * instead of a single-table existence check, so that table-qualified
+     * references resolve correctly once `source` is a JOIN subtree, while
+     * behaving identically to the old single-table check when `source` is
+     * a plain (non-join) SeqScanPlanNode - whose column names never
+     * contain a `.`, so the qualified-fallback and dot-suffix-matching
+     * branches of the algorithm never have anything extra to match
+     * against (and the returned name is simply @p column_name unchanged
+     * in that case).
+     *
+     * The RETURNED actual name matters whenever a plan node built further
+     * up needs to look a column up by exact name rather than re-running
+     * this resolution itself (ProjectionPlanNode, SortPlanNode,
+     * GroupAggregatePlanNode - none of which know anything about table
+     * qualifiers) - callers rewrite a SelectItem/OrderByClause/GroupByItem
+     * (or an AggregateSpec's bare-ColumnRefExpr argument) to carry this
+     * returned name before handing it to one of those plan nodes. Two
+     * references that resolve to the SAME actual column (e.g. an
+     * unqualified select-list item and an explicitly-qualified GROUP BY
+     * item naming the same column) are then trivially comparable by
+     * comparing their two returned strings, even though their original
+     * written table_name/column_name text need not match syntactically.
+     *
+     * @param source       The already-built subtree whose output_schema
+     *        to validate against (a SeqScanPlanNode, a JoinPlanNode, or
+     *        any other already-built node in the chain so far).
+     * @param table_name   The reference's table qualifier, or empty if
+     *        unqualified (ColumnRefExpr::table_name).
+     * @param column_name  The column name to resolve (ColumnRefExpr::column_name).
+     *
+     * @return The matched column's actual name in @p source's
+     *         output_schema (identical to @p column_name for any non-join
+     *         subtree; alias-qualified, e.g. `"e.id"`, for a JOIN subtree).
+     *
+     * @throws PlanError if the column does not resolve to exactly one
+     *         column of `source`'s output_schema.
+     */
+    std::string check_column_resolves_or_throw(const PlanNode& source, const std::string& table_name, const std::string& column_name);
 
     /**
      * @brief Builds the plan tree for a whole-table aggregate SELECT
      *        statement (`stmt.group_by` empty, every `stmt.select_items`
      *        entry is `SelectItemKind::Aggregate`).
      *
-     * Emits a SeqScanPlanNode over @p stmt's table, then (if present) a
-     * FilterPlanNode for the WHERE clause, then a single AggregatePlanNode
-     * on top - see plan_node.hpp's "Physical operator order for SELECT"
-     * docs and AggregatePlanNode's own docs for why no Sort/Projection/
-     * Limit node is ever added here.
+     * Emits build_from_clause(stmt) (a plain SeqScanPlanNode for an
+     * ordinary query, or a JOIN subtree if `stmt.joins` is non-empty -
+     * see that method's docs; every column-existence check below uses
+     * check_column_resolves_or_throw() against this subtree's
+     * output_schema, not a single table's Catalog schema directly), then
+     * (if present) a FilterPlanNode for the WHERE clause, then a single
+     * AggregatePlanNode on top - see plan_node.hpp's "Physical operator
+     * order for SELECT" docs and AggregatePlanNode's own docs for why no
+     * Sort/Projection/Limit node is ever added here.
      *
      * For each `SelectItem` in `stmt.select_items` (every one of which is
      * `SelectItemKind::Aggregate` here - callers must check this first),
@@ -162,22 +294,40 @@ private:
      * @brief Builds the plan tree for a grouped aggregate SELECT statement
      *        (`stmt.group_by` non-empty).
      *
-     * Emits a SeqScanPlanNode over @p stmt's table, then (if present) a
-     * FilterPlanNode for the WHERE clause, then a single
-     * GroupAggregatePlanNode on top, then (if present) a SortPlanNode for
-     * ORDER BY, then (if present) a LimitPlanNode for LIMIT/OFFSET - see
-     * plan_node.hpp's "Physical operator order for SELECT" docs and
-     * GroupAggregatePlanNode's own docs for why Sort/Limit (but never
-     * Projection) may wrap this node, unlike plan_select_aggregate()'s
-     * result.
+     * Emits build_from_clause(stmt) (a plain SeqScanPlanNode for an
+     * ordinary query, or a JOIN subtree if `stmt.joins` is non-empty -
+     * see that method's docs), then (if present) a FilterPlanNode for the
+     * WHERE clause, then a single GroupAggregatePlanNode on top, then (if
+     * present) a SortPlanNode for ORDER BY, then (if present) a
+     * LimitPlanNode for LIMIT/OFFSET - see plan_node.hpp's "Physical
+     * operator order for SELECT" docs and GroupAggregatePlanNode's own
+     * docs for why Sort/Limit (but never Projection) may wrap this node,
+     * unlike plan_select_aggregate()'s result.
      *
-     * First resolves and validates every name in `stmt.group_by` against
-     * the table's schema. Then, for each `SelectItem` in
-     * `stmt.select_items`, in order, builds one `GroupSelectItem`:
-     *  - `SelectItemKind::Column`: the column's name must appear in
-     *    `stmt.group_by` (checked by simple membership test) - otherwise
-     *    PlanError. `GroupSelectItem::is_aggregate = false`,
-     *    `column_name` copied directly.
+     * First resolves and validates every item in `stmt.group_by` (each
+     * one's optional `table_name` honored exactly like a WHERE/ON
+     * clause's `ColumnRefExpr::table_name` - see GroupByItem's docs) via
+     * check_column_resolves_or_throw() against the FROM/JOIN subtree's
+     * output_schema (not a single table's Catalog schema directly - see
+     * that method's docs), recording each one's ACTUAL resolved schema
+     * column name (which, for a JOIN query, is the alias-qualified
+     * `"<alias>.<name>"` form - see JoinPlanNode's "Column aliasing"
+     * docs). Then, for each `SelectItem` in `stmt.select_items`, in
+     * order, builds one `GroupSelectItem`:
+     *  - `SelectItemKind::Column`: resolves the item's own (optional
+     *    `table_name` +) `column_name` against the SAME subtree, and
+     *    checks the resulting ACTUAL schema column matches one of
+     *    `stmt.group_by`'s already-resolved actual columns - comparing
+     *    resolved identities, NOT the raw written table_name/column_name
+     *    text (which need not match syntactically even when they refer to
+     *    the same column - e.g. an unqualified select-list item resolving
+     *    via dot-suffix matching to the same column a qualified GROUP BY
+     *    item named explicitly). Otherwise PlanError. `GroupSelectItem::
+     *    is_aggregate = false`, `column_name` set to the ACTUAL resolved
+     *    name (so GroupAggregatePlanNode/GroupAggregateExecutor, which
+     *    only ever look up by exact name - see their own docs, unchanged
+     *    from Phase 4b-1 - keep working without needing to know anything
+     *    about qualifiers themselves).
      *  - `SelectItemKind::Aggregate`: builds an `AggregateSpec` exactly
      *    the same way plan_select_aggregate() does for each of its items
      *    (same `clone_expr()`/column-resolution/SUM-AVG-numeric-gate/

@@ -85,6 +85,24 @@ protected:
         });
         ASSERT_NE(catalog_->create_table("users", users_schema), nullptr);
 
+        // "employees"/"departments" pair shared by the JOIN tests (Phase
+        // 4c-1): employees(id PK, name, dept_id, manager_id - the last two
+        // support both a normal JOIN on dept_id and a self-join on
+        // manager_id), departments(id PK, name).
+        Schema employees_schema(std::vector<Column>{
+            Column("id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true),
+            Column("name", /*length=*/50, /*nullable=*/true, /*primary_key=*/false),
+            Column("dept_id", TypeId::INTEGER, /*nullable=*/true, /*primary_key=*/false),
+            Column("manager_id", TypeId::INTEGER, /*nullable=*/true, /*primary_key=*/false),
+        });
+        ASSERT_NE(catalog_->create_table("employees", employees_schema), nullptr);
+
+        Schema departments_schema(std::vector<Column>{
+            Column("id", TypeId::INTEGER, /*nullable=*/false, /*primary_key=*/true),
+            Column("name", /*length=*/50, /*nullable=*/true, /*primary_key=*/false),
+        });
+        ASSERT_NE(catalog_->create_table("departments", departments_schema), nullptr);
+
         planner_ = std::make_unique<Planner>(catalog_.get());
     }
 
@@ -1053,4 +1071,198 @@ TEST_F(PlannerTest, DropNonexistentIndexDoesNotThrow) {
 
     auto& drop = static_cast<DropIndexPlanNode&>(*plan);
     EXPECT_EQ(drop.index_name, "no_such_index");
+}
+
+// ===========================================================================
+// JOIN planning (Phase 4c-1)
+// ===========================================================================
+
+// Basic 2-table JOIN with aliases on both sides: the resulting JoinPlanNode's
+// output_schema must concatenate the alias-qualified columns from both
+// sides, in left-then-right order.
+TEST_F(PlannerTest, JoinWithAliasesBuildsJoinPlanNode) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Join);
+    auto& join = static_cast<JoinPlanNode&>(*plan);
+
+    EXPECT_EQ(join.kind, JoinKind::Inner);
+    ASSERT_EQ(join.children.size(), 2u);
+    EXPECT_EQ(join.children[0]->type(), PlanNodeType::SeqScan);
+    EXPECT_EQ(join.children[1]->type(), PlanNodeType::SeqScan);
+
+    // employees has 4 columns, departments has 2 - concatenated in order.
+    ASSERT_EQ(join.output_schema.get_column_count(), 6u);
+    EXPECT_EQ(join.output_schema.get_column(0).name, "e.id");
+    EXPECT_EQ(join.output_schema.get_column(1).name, "e.name");
+    EXPECT_EQ(join.output_schema.get_column(2).name, "e.dept_id");
+    EXPECT_EQ(join.output_schema.get_column(3).name, "e.manager_id");
+    EXPECT_EQ(join.output_schema.get_column(4).name, "d.id");
+    EXPECT_EQ(join.output_schema.get_column(5).name, "d.name");
+}
+
+// No alias on either side: effective names fall back to the real table
+// names, so columns are qualified as "employees.col"/"departments.col".
+TEST_F(PlannerTest, JoinWithNoAliasUsesRealTableNames) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees JOIN departments ON employees.dept_id = departments.id;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Join);
+    auto& join = static_cast<JoinPlanNode&>(*plan);
+
+    ASSERT_EQ(join.output_schema.get_column_count(), 6u);
+    EXPECT_EQ(join.output_schema.get_column(0).name, "employees.id");
+    EXPECT_EQ(join.output_schema.get_column(4).name, "departments.id");
+}
+
+// Self-join: the same real table appears on both sides, distinguished only
+// by their effective (alias) names - two distinctly-qualified copies of
+// employees' own schema must appear in the combined output_schema.
+TEST_F(PlannerTest, SelfJoinBuildsTwoDistinctlyQualifiedCopies) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e1 JOIN employees e2 ON e1.manager_id = e2.id;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Join);
+    auto& join = static_cast<JoinPlanNode&>(*plan);
+
+    ASSERT_EQ(join.output_schema.get_column_count(), 8u);
+    EXPECT_EQ(join.output_schema.get_column(0).name, "e1.id");
+    EXPECT_EQ(join.output_schema.get_column(3).name, "e1.manager_id");
+    EXPECT_EQ(join.output_schema.get_column(4).name, "e2.id");
+    EXPECT_EQ(join.output_schema.get_column(7).name, "e2.manager_id");
+}
+
+// Both sides resolving to the same effective name (no alias on either side
+// of a self-join) must raise PlanError - "duplicate table alias".
+TEST_F(PlannerTest, DuplicateEffectiveAliasThrows) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments e ON e.dept_id = e.id;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// Joining a nonexistent table must raise PlanError.
+TEST_F(PlannerTest, JoinNonexistentTableThrows) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN no_such_table x ON e.dept_id = x.id;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// An ON condition referencing a column that exists in neither joined table
+// must raise PlanError.
+TEST_F(PlannerTest, OnConditionReferencingNonexistentColumnThrows) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.no_such_col = d.id;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// Both joined tables have an "id" column; referencing it unqualified in
+// WHERE is ambiguous and must raise PlanError.
+TEST_F(PlannerTest, AmbiguousUnqualifiedColumnInWhereThrows) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id WHERE id = 1;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// A non-join query with an explicitly table-qualified column reference (in
+// WHERE here; SelectItem/OrderByClause/GroupByItem may also carry a
+// table_name qualifier since Phase 4c-1b, see their docs) must still plan
+// successfully exactly as before JOIN existed - regression check for
+// ExprEvaluator-style fallback behavior (the qualifier is simply ignored
+// since a non-join schema's columns are never dotted).
+TEST_F(PlannerTest, NonJoinQueryWithTableQualifiedColumnStillPlans) {
+    auto stmt = parse_sql("SELECT id FROM users WHERE users.id = 1;");
+    ASSERT_NE(stmt, nullptr);
+
+    std::unique_ptr<PlanNode> plan;
+    EXPECT_NO_THROW(plan = planner_->plan(*stmt));
+    ASSERT_NE(plan, nullptr);
+    ASSERT_EQ(plan->type(), PlanNodeType::Projection);
+    auto& proj = static_cast<ProjectionPlanNode&>(*plan);
+    ASSERT_EQ(proj.output_schema.get_column_count(), 1u);
+    EXPECT_EQ(proj.output_schema.get_column(0).name, "id");
+}
+
+// JOIN combined with WHERE plans successfully, with the Filter wrapping the
+// JoinPlanNode.
+TEST_F(PlannerTest, JoinWithWherePlansSuccessfully) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id WHERE e.name = 'Alice';");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Filter);
+    ASSERT_EQ(plan->children.size(), 1u);
+    EXPECT_EQ(plan->children[0]->type(), PlanNodeType::Join);
+}
+
+// JOIN combined with ORDER BY plans successfully, with Sort wrapping the
+// JoinPlanNode (no Projection for SELECT *). Sorts by dept_id (unique to
+// employees) rather than "name" (ambiguous - exists in both joined tables).
+TEST_F(PlannerTest, JoinWithOrderByPlansSuccessfully) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id ORDER BY dept_id;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Sort);
+    ASSERT_EQ(plan->children.size(), 1u);
+    EXPECT_EQ(plan->children[0]->type(), PlanNodeType::Join);
+}
+
+// JOIN combined with a whole-table aggregate plans successfully.
+TEST_F(PlannerTest, JoinWithWholeTableAggregatePlansSuccessfully) {
+    auto stmt = parse_sql(
+        "SELECT COUNT(*) FROM employees e JOIN departments d ON e.dept_id = d.id;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Aggregate);
+    ASSERT_EQ(plan->children.size(), 1u);
+    EXPECT_EQ(plan->children[0]->type(), PlanNodeType::Join);
+}
+
+// JOIN combined with GROUP BY + HAVING plans successfully - the canonical
+// "count employees per department, filter by HAVING" query from the task
+// description. Groups by dept_id (unique to employees, so unambiguous)
+// rather than "name" (which exists in BOTH joined tables and would be
+// rejected as an ambiguous unqualified reference - see
+// AmbiguousUnqualifiedColumnInWhereThrows above for that same rule applied
+// to WHERE).
+TEST_F(PlannerTest, JoinWithGroupByAndHavingPlansSuccessfully) {
+    auto stmt = parse_sql(
+        "SELECT dept_id, COUNT(*) FROM employees e JOIN departments d ON e.dept_id = d.id "
+        "GROUP BY dept_id HAVING COUNT(*) > 1;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::GroupAggregate);
+    auto& grp = static_cast<GroupAggregatePlanNode&>(*plan);
+    ASSERT_NE(grp.having_predicate, nullptr);
+    ASSERT_EQ(grp.children.size(), 1u);
+    EXPECT_EQ(grp.children[0]->type(), PlanNodeType::Join);
+
+    // The GROUP BY column resolved to its actual (alias-qualified) name.
+    ASSERT_EQ(grp.group_by_columns.size(), 1u);
+    EXPECT_EQ(grp.group_by_columns[0], "e.dept_id");
+}
+
+// A JOIN chain of 2+ JoinClause entries (3+ tables) must raise PlanError -
+// out of scope for Phase 4c-1.
+TEST_F(PlannerTest, ThreeTableJoinChainThrows) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id "
+        "JOIN departments d2 ON d.id = d2.id;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
 }
