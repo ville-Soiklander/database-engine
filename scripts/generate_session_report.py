@@ -59,138 +59,148 @@ if __name__ == "__main__":
 
     rivit = [
         "## Summary",
-        "This session delivered Phase 4b-1 of the 4-phase 'finish the "
-        "program' plan's final phase. Phase 4 was split into 4a "
-        "(aggregate functions, prior session, complete) -> 4b-1 (GROUP "
-        "BY, this session) -> 4b-2 (HAVING, not yet started) -> 4c "
-        "(JOIN, not yet started). SELECT now supports GROUP BY col "
-        "[, col ...], producing one result row per distinct combination "
-        "of grouping column values, with the select list free to "
-        "interleave plain group-by columns and aggregate calls in any "
-        "order (both \"SELECT dept, COUNT(*)\" and \"SELECT COUNT(*), "
-        "dept\" work, preserving whichever order was written).",
+        "This session delivered Phase 4b-2 (HAVING clause), the final "
+        "piece of Phase 4b. Phase 4 is split into 4a (aggregate "
+        "functions, complete) -> 4b-1 (GROUP BY, complete) -> 4b-2 "
+        "(HAVING, this session) -> 4c (JOIN, not yet started, the last "
+        "remaining piece of the whole plan). Both whole-table aggregate "
+        "queries and GROUP BY queries can now filter their result rows/"
+        "groups with HAVING, including the canonical case where the "
+        "aggregate being filtered on is never projected in the SELECT "
+        "list at all (e.g. \"SELECT dept FROM emp GROUP BY dept HAVING "
+        "COUNT(*) > 5\" - COUNT(*) drives the filter but never appears "
+        "in the output).",
         "",
         "## Scope confirmed with the user before implementing",
-        "- Full order-preserving SELECT-list support (column-then-"
-        "aggregate or aggregate-then-column, freely interleaved) - the "
-        "alternative considered was a smaller restriction (group-by "
-        "columns always before aggregates), but the user chose the "
-        "more correct, fully general option once the tradeoff was clear.",
-        "- HAVING will support referencing aggregates (e.g. "
-        "HAVING COUNT(*) > 5) once built - necessary for HAVING to be "
-        "useful at all - but is explicitly deferred to a separate round "
-        "(4b-2), not touched this session at all (no HAVING tokenizer/"
-        "parser/planner/executor code exists yet).",
-        "- Phase 4b split into 4b-1 (GROUP BY only) -> 4b-2 (HAVING), "
-        "mirroring Phase 2's 2a/2b split pattern.",
+        "- HAVING referencing an aggregate NOT in the SELECT list must "
+        "work - this is HAVING's single most common real-world use case "
+        "(\"show me groups with more than N rows\" without wanting to "
+        "display the count itself), so restricting HAVING to only "
+        "already-projected aggregates was rejected as too crippled to "
+        "be useful.",
+        "- HAVING without GROUP BY (treating the whole table as one "
+        "implicit group, e.g. \"SELECT COUNT(*) FROM t HAVING COUNT(*) > "
+        "5\") is supported, not rejected as an edge case - the user chose "
+        "the more complete option once asked.",
         "",
-        "## A larger refactor than first scoped, confirmed before proceeding",
-        "Supporting arbitrary column/aggregate interleaving required "
-        "replacing SelectStatement's Phase 4a fields (columns: plain "
-        "names only, aggregates: aggregate calls only - two separate, "
-        "non-interleaved vectors) with a single order-preserving "
-        "select_items field. This touched the ordinary (non-aggregate) "
-        "SELECT path and the whole-table aggregate path internally (both "
-        "now read from select_items instead) and required updating a few "
-        "pre-existing Phase 4a parser tests that inspected the old fields "
-        "directly - their observable behavior is unchanged, only the "
-        "field they inspect to verify it. This was surfaced and confirmed "
-        "with the user explicitly before implementing, rather than "
-        "either silently doing the smaller workaround or silently taking "
-        "on the larger refactor.",
+        "## Key architectural decision",
+        "Supporting HAVING required a way to evaluate an aggregate "
+        "function call as part of a general boolean expression - "
+        "something the engine had never needed before (aggregates had "
+        "only ever appeared in the top-level SELECT list, a separate "
+        "grammar position). Two designs were considered: (1) introduce a "
+        "new AST node kind that REWRITES each AggregateExpr in the "
+        "HAVING tree into a reference-by-index into a side-computed "
+        "value list, or (2) let ExprEvaluator resolve a SPECIFIC "
+        "AggregateExpr node directly, by POINTER IDENTITY, against a "
+        "small precomputed (node pointer -> Value) side table, with no "
+        "tree rewriting and no new AST node kind at all. Option (2) was "
+        "chosen and confirmed with the user - it is the smaller change: "
+        "ExprEvaluator gained one new optional constructor parameter and "
+        "one new private method; nothing else in the AST or planner's "
+        "node-type system needed to grow.",
         "",
         "## What was built",
-        "- src/parser/ast.hpp - new SelectItemKind/SelectItem (replacing "
-        "the old columns/aggregates fields); SelectStatement gained "
-        "group_by.",
-        "- src/parser/tokenizer.hpp/.cpp - new GROUP keyword (BY already "
-        "existed from ORDER BY).",
-        "- src/parser/parser.hpp/.cpp - parse_select_list() now builds "
-        "one order-preserving list; parse_select() parses GROUP BY via "
-        "the existing plain-identifier-list parser (GROUP BY items are "
-        "never aggregate calls).",
-        "- src/planner/plan_node.hpp - new PlanNodeType::GroupAggregate, "
-        "GroupSelectItem, GroupAggregatePlanNode. Plan shape: Scan -> "
-        "[Filter] -> GroupAggregate -> [Sort] -> [Limit] - unlike the "
-        "whole-table aggregate case, Sort/Limit ARE allowed here, since "
-        "multiple result rows are now meaningfully orderable/limitable.",
-        "- src/planner/planner.hpp/.cpp - plan_select() now dispatches "
-        "3 ways (group_by present -> aggregate-only -> ordinary). New "
-        "plan_select_group_by(): validates every GROUP BY column exists, "
-        "validates every plain select-list column is itself a grouping "
-        "key, validates ORDER BY keys exist in the GROUPED output schema "
-        "specifically (not the original table schema, since grouping "
-        "already collapsed the row shape by the time Sort runs). The "
-        "per-aggregate validation/type-resolution logic is shared (not "
-        "duplicated) between this and the whole-table aggregate path.",
-        "- src/executor/aggregate_executor.hpp/.cpp - extracted the "
-        "per-aggregate accumulation/finalization logic (Count/Sum/Avg/"
-        "Min/Max, DISTINCT dedup, the empty-set identity-vs-throw rule) "
-        "into a new, separately reusable AggregateAccumulator class, so "
-        "the whole-table and grouped paths share it instead of "
-        "duplicating it.",
-        "- src/executor/group_aggregate_executor.hpp/.cpp (new) - groups "
-        "rows via a linear scan comparing each row's grouping-column "
-        "values against groups seen so far (this engine's Value type "
-        "has no hash function - the same tradeoff already accepted for "
-        "DISTINCT-inside-aggregate dedup). One AggregateAccumulator per "
-        "aggregate select-item per group; a plain select-item's value is "
-        "read directly from the group's first-encountered row.",
-        "",
-        "## Design note - why zero input rows means zero output rows here, unlike whole-table aggregates",
-        "A group only exists because at least one row had that "
-        "particular combination of grouping-column values. Zero "
-        "(filtered) input rows means zero groups, which means zero "
-        "output rows - there is no single fallback group to report "
-        "identity/throw values for, unlike a whole-table aggregate query "
-        "(which always produces exactly one row even over zero input "
-        "rows). A useful consequence: AggregateAccumulator's \"Avg/Min/"
-        "Max throw on an empty set\" rule can never actually fire for a "
-        "group - every group that exists has at least one row by "
-        "construction.",
+        "- src/parser/tokenizer.hpp/.cpp - new HAVING keyword.",
+        "- src/parser/ast.hpp - SelectStatement gained having_clause "
+        "(nullable expression tree, which may contain AggregateExpr "
+        "nodes anywhere inside it - not just at the top level the way "
+        "the SELECT list requires).",
+        "- src/parser/parser.hpp/.cpp - extracted the aggregate-call "
+        "grammar (COUNT/SUM/AVG/MIN/MAX(...)) out of parse_select_list() "
+        "into its own parse_aggregate_call() method, now shared by "
+        "parse_select_list() AND parse_term() (the general primary-"
+        "expression parser) - this single change makes aggregate-call "
+        "syntax legal in ANY expression position the parser reaches "
+        "(HAVING, but also WHERE, SET, VALUES), with the Planner "
+        "responsible for rejecting the positions where it is not "
+        "semantically meaningful, exactly like every other syntax-vs-"
+        "semantics split already used throughout this project. "
+        "parse_select() now also parses an optional HAVING clause via a "
+        "single parse_expr() call.",
+        "- src/planner/plan_node.hpp - both AggregatePlanNode and "
+        "GroupAggregatePlanNode gained having_predicate (the cloned "
+        "HAVING tree), having_aggregates (every aggregate it "
+        "references, computed independently of and NOT deduplicated "
+        "against the SELECT list's own aggregates - a deliberate "
+        "simplicity tradeoff), and having_aggregate_nodes (parallel "
+        "vector of pointers into having_predicate's own tree, used for "
+        "the pointer-identity lookup at execution time).",
+        "- src/planner/planner.cpp - new contains_aggregate() (rejects "
+        "any aggregate found in a WHERE clause, across all three SELECT "
+        "planning paths - a WHERE predicate runs per row, before "
+        "aggregation could ever have happened, so an aggregate there is "
+        "never meaningful) and collect_having_aggregates()/plan_having() "
+        "(walks a CLONED HAVING tree, building one AggregateSpec per "
+        "AggregateExpr node found via the same shared spec-building "
+        "helper Phase 4b-1 introduced - not duplicated). HAVING with "
+        "neither GROUP BY nor any SELECT-list aggregate is rejected with "
+        "PlanError. One pre-existing assumption broke and was fixed: "
+        "clone_expr() previously treated ExprKind::Aggregate as "
+        "unreachable (true before HAVING existed, since an aggregate "
+        "could only ever appear at the SELECT list's top level, never "
+        "nested inside another expression needing cloning) - extended to "
+        "clone AggregateExpr nodes properly, a direct, necessary "
+        "consequence of HAVING's design rather than a deviation from it.",
+        "- src/executor/expr_evaluator.hpp/.cpp - new 3-argument "
+        "constructor taking an optional (AggregateExpr*, Value) side "
+        "table and a new evaluate_aggregate() method that resolves an "
+        "AggregateExpr node to its precomputed value by matching the "
+        "EXACT pointer (linear scan - HAVING clauses reference only a "
+        "handful of aggregates, so this is not a performance concern). "
+        "The pre-existing 2-argument constructor is unchanged: "
+        "evaluating an AggregateExpr through it still throws exactly as "
+        "before, preserving every pre-existing test's behavior.",
+        "- src/executor/aggregate_executor.cpp/.hpp - AggregateExecutor "
+        "now builds a SECOND set of accumulators for having_aggregates, "
+        "fed in the SAME pass over the child's rows as the regular ones, "
+        "then evaluates having_predicate against the finalized result "
+        "row - if false, the usual single output row is suppressed "
+        "entirely (zero rows, not a fallback row).",
+        "- src/executor/group_aggregate_executor.cpp/.hpp - "
+        "GroupAggregateExecutor does the same per group: each group gets "
+        "its own having_aggregates accumulators alongside its regular "
+        "ones, and a group whose having_predicate evaluates to false "
+        "contributes no row to the output at all.",
         "",
         "## Agents used",
         "- Header/interface design (orchestrator, not delegated): the "
-        "full select_items/group_by AST redesign, GroupAggregatePlanNode/"
-        "GroupSelectItem, the AggregateAccumulator extraction contract, "
-        "and the full GroupAggregateExecutor header, all frozen before "
-        "delegating implementation.",
-        "- 1 agent: all .cpp implementations across tokenizer/parser/"
-        "planner/two executors, fixing pre-existing Phase 4a code to "
-        "compile against the new AST shape, plus the full test suite.",
+        "full having_clause/having_predicate/having_aggregates/"
+        "having_aggregate_nodes design across ast.hpp, plan_node.hpp, "
+        "the new ExprEvaluator constructor, parser.hpp's "
+        "parse_aggregate_call() extraction, and every affected class's "
+        "doc comments - all frozen before delegating implementation.",
+        "- 1 agent: all .cpp implementations (tokenizer, parser, "
+        "planner, expr_evaluator, both aggregate executors) plus the "
+        "full test suite. The agent's work was interrupted partway "
+        "through by a session usage limit and resumed in a second pass "
+        "to completion - it correctly picked up from the partial state "
+        "left in the working tree rather than redoing finished work.",
         "",
         "## Test results (ctest)",
-        "719/719 tests passed, up from 697/697 before this session:",
-        "- 1 new tokenizer test (GROUP keyword)",
-        "- 4 new parser tests (column-then-aggregate order preserved, "
-        "aggregate-then-column reversed order preserved, multi-column "
-        "GROUP BY, GROUP BY+ORDER BY+LIMIT together)",
-        "- 9 new planner tests (simple group-by shape, order preservation "
-        "through planning - not just parsing, plain-column-not-a-"
-        "grouping-key rejected, SELECT * rejected, nonexistent GROUP BY "
-        "column rejected, SUM-on-VARCHAR rejected via the shared helper, "
-        "ORDER BY on a group column builds Sort, ORDER BY on a column "
-        "outside the output schema rejected, LIMIT builds Limit)",
-        "- 9 new end-to-end executor tests against a multi-department "
-        "table: basic GROUP BY count, reversed column order verified via "
-        "the output schema itself (not just values), SUM/AVG/MIN/MAX per "
-        "group, DISTINCT correctly scoped PER GROUP (not globally "
-        "deduplicated across groups), WHERE-beneath-GROUP-BY, "
-        "multi-column grouping, ORDER BY/LIMIT on grouped results, and "
-        "the critical zero-groups case (WHERE excludes every row -> "
-        "zero rows returned, not one row with a zero count)",
-        "- 697/697 pre-existing tests still pass - a handful needed their "
-        "literal field access updated (old columns/aggregates fields -> "
-        "select_items) to compile against the new AST shape, but verify "
-        "the exact same observable behavior as before",
+        "742/742 tests passed, up from 719/719 before this session "
+        "(23 new): 2 tokenizer, 6 parser, 8 planner, 7 end-to-end "
+        "executor tests, covering: HAVING with/without GROUP BY, an "
+        "aggregate referenced only in HAVING (not in the SELECT list), "
+        "rejection of HAVING with neither GROUP BY nor a SELECT-list "
+        "aggregate, rejection of an aggregate inside a WHERE clause "
+        "across all three SELECT planning paths, grouped HAVING "
+        "filtering groups correctly, whole-table aggregate HAVING "
+        "producing zero rows (not a fallback row) when the condition is "
+        "false, and WHERE+HAVING combined in the same query. All 719 "
+        "pre-existing tests still pass unmodified.",
         "Build: cmake --build build, zero warnings "
         "(-Wall -Wextra -Wpedantic).",
         "Manually smoke-tested via the real minidb.exe REPL against a "
-        "5-row, 2-department table: GROUP BY count per department, "
-        "reversed column order, SUM/AVG per department, WHERE excluding "
-        "everything (correctly 0 rows), and GROUP BY + ORDER BY + LIMIT "
-        "together - every result matched hand-computed expectations "
-        "exactly.",
+        "6-row, 3-department table: grouped HAVING filtering by COUNT(*) "
+        "and by SUM(salary), a HAVING-only aggregate not present in the "
+        "output schema, whole-table HAVING true (1 row) vs. false (0 "
+        "rows, the critical case), and WHERE+HAVING combined - every "
+        "result matched hand-computed expectations exactly. Also "
+        "manually verified both rejection cases (HAVING without GROUP "
+        "BY/aggregate, and an aggregate inside WHERE) produce the "
+        "intended PlanError messages rather than crashing or silently "
+        "misbehaving.",
         "",
         "## Security and validation checks",
         "- No new user-facing input surface beyond the SQL grammar "
@@ -204,16 +214,18 @@ if __name__ == "__main__":
         "v1.15.2 (FetchContent), unchanged from prior sessions.",
         "",
         "## Open tasks / next steps",
-        "- Phase 4b-1 (GROUP BY) complete. Next: Phase 4b-2 (HAVING, "
-        "including aggregate-aware expression parsing so HAVING can "
-        "reference aggregate calls) or Phase 4c (JOIN) - awaiting "
-        "permission to start either.",
-        "- No HAVING support yet at any layer.",
-        "- No JOIN support yet at the parser level.",
+        "- Phase 4b (GROUP BY + HAVING) is now fully complete. Only "
+        "Phase 4c (JOIN: INNER + LEFT OUTER, explicit JOIN...ON, 2+ "
+        "table chains) remains - the last piece of the entire 4-phase "
+        "plan. Once it is done, ask the user if anything else is needed "
+        "before considering the program complete.",
+        "- No JOIN support yet at any layer (tokenizer/parser/planner/"
+        "executor) - table aliases also do not exist yet and will be "
+        "needed to disambiguate columns across joined tables.",
     ]
 
     polku = luo_sessioraportti(
-        "MiniDB - coding session: GROUP BY support (Phase 4b-1)",
+        "MiniDB - coding session: HAVING clause support (Phase 4b-2)",
         rivit,
         project_root / "reports",
     )
