@@ -70,20 +70,63 @@ std::unique_ptr<Expr> clone_expr(const Expr& expr) {
             const auto& un = static_cast<const UnaryExpr&>(expr);
             return std::make_unique<UnaryExpr>(un.op, clone_expr(*un.operand));
         }
-        case ExprKind::Aggregate:
-            // clone_expr() is only ever called on AggregateExpr::argument,
-            // which by construction is never itself an AggregateExpr (the
-            // parser only ever builds an AggregateExpr directly inside
-            // SelectStatement::aggregates, never nested inside another
-            // expression) - this case should be unreachable in practice, but
-            // must exist so this switch stays exhaustive against ExprKind.
-            throw PlanError("an aggregate expression cannot be cloned as a plain expression - this should never happen");
+        case ExprKind::Aggregate: {
+            // Reachable since HAVING's having_clause tree may legitimately
+            // contain an AggregateExpr node anywhere a sub-expression is
+            // expected (e.g. `HAVING COUNT(*) > 5`) - plan_having() (below,
+            // in the SELECT-aggregate-path anonymous namespace) clones the
+            // ENTIRE having_clause tree via this function before walking it
+            // to collect having_aggregates/having_aggregate_nodes, so this
+            // case must produce a real, independently-owned clone rather
+            // than throwing. argument's own clone_expr() call recurses
+            // exactly like Binary/Unary's children do.
+            const auto& agg = static_cast<const AggregateExpr&>(expr);
+            std::unique_ptr<Expr> cloned_argument = agg.is_count_star ? nullptr : clone_expr(*agg.argument);
+            return std::make_unique<AggregateExpr>(agg.func, agg.is_count_star, agg.distinct,
+                                                    std::move(cloned_argument));
+        }
     }
     // Unreachable as long as ExprKind's enumerator list (ast.hpp) stays in
     // sync with the cases above; kept to silence -Wreturn-type and to fail
     // loudly instead of invoking undefined behavior if a new ExprKind is
     // ever added without updating this function.
     throw PlanError("internal error: unknown ExprKind in clone_expr");
+}
+
+/**
+ * @brief Returns true iff @p node's tree contains an AggregateExpr node
+ *        anywhere (including @p node itself).
+ *
+ * Used to reject a WHERE clause that references an aggregate function: a
+ * WHERE predicate runs per-row during the scan, before any aggregation could
+ * have happened, so an aggregate there is never meaningful (unlike HAVING,
+ * which runs after aggregation - see SelectStatement::having_clause's docs).
+ * Declared in this (the first) anonymous namespace, alongside clone_expr(),
+ * rather than the second one further down (where the HAVING-specific
+ * aggregate-spec-building helpers live), since Planner::plan_select() calls
+ * this before any of those helpers are declared in this translation unit.
+ *
+ * @param node The expression tree to search.
+ *
+ * @return true if @p node or any descendant is an AggregateExpr.
+ */
+bool contains_aggregate(const Expr& node) {
+    switch (node.kind()) {
+        case ExprKind::Literal:
+        case ExprKind::ColumnRef:
+            return false;
+        case ExprKind::Binary: {
+            const auto& bin = static_cast<const BinaryExpr&>(node);
+            return contains_aggregate(*bin.left) || contains_aggregate(*bin.right);
+        }
+        case ExprKind::Unary:
+            return contains_aggregate(*static_cast<const UnaryExpr&>(node).operand);
+        case ExprKind::Aggregate:
+            return true;
+    }
+    // Unreachable as long as ExprKind's enumerator list (ast.hpp) stays in
+    // sync with the cases above; kept to silence -Wreturn-type.
+    throw PlanError("internal error: unknown ExprKind in contains_aggregate");
 }
 
 }  // namespace
@@ -197,6 +240,14 @@ std::unique_ptr<PlanNode> Planner::plan_select(const SelectStatement& stmt) {
         return plan_select_aggregate(stmt);
     }
 
+    // Neither GROUP BY nor any aggregate in the SELECT list - the ordinary,
+    // non-aggregate, non-grouped path. HAVING has no defined meaning here
+    // (see SelectStatement::having_clause's docs), so reject it up front,
+    // before building any of the plan tree below.
+    if (stmt.having_clause) {
+        throw PlanError("HAVING requires GROUP BY or an aggregate function in the SELECT list");
+    }
+
     TableInfo* table_info = resolve_table(stmt.table);
     const Schema& full_schema = table_info->schema;
 
@@ -211,8 +262,14 @@ std::unique_ptr<PlanNode> Planner::plan_select(const SelectStatement& stmt) {
     //    separately enforced beyond what the executor would need; the AST
     //    does not give us a structured column list to walk for WHERE, so we
     //    rely on the executor to resolve ColumnRefExpr names at run time, as
-    //    documented by plan_node.hpp/ast.hpp's resolution model.
+    //    documented by plan_node.hpp/ast.hpp's resolution model. An aggregate
+    //    function call inside WHERE, however, IS rejected here - a WHERE
+    //    predicate runs per-row during the scan, before any aggregation
+    //    could have happened, so an aggregate there is never meaningful.
     if (stmt.where_clause) {
+        if (contains_aggregate(*stmt.where_clause)) {
+            throw PlanError("aggregate functions are not allowed in WHERE");
+        }
         Schema schema_copy = node->output_schema;
         auto filter = std::make_unique<FilterPlanNode>(std::move(schema_copy), clone_expr(*stmt.where_clause));
         filter->children.push_back(std::move(node));
@@ -493,6 +550,115 @@ AggregateSpecAndColumn build_aggregate_spec(const AggregateExpr& expr, const Sch
     return AggregateSpecAndColumn{std::move(spec), std::move(output_column)};
 }
 
+/**
+ * @brief Bundles the three HAVING-related fields AggregatePlanNode/
+ *        GroupAggregatePlanNode both carry - the return type of
+ *        collect_having_aggregates() below.
+ */
+struct HavingPlan {
+    std::unique_ptr<Expr> having_predicate;
+    std::vector<AggregateSpec> having_aggregates;
+    std::vector<const AggregateExpr*> having_aggregate_nodes;
+};
+
+/**
+ * @brief Recursively walks @p node (a node INSIDE the tree owned by
+ *        @p having_plan->having_predicate) collecting one AggregateSpec
+ *        per AggregateExpr encountered, in encounter order.
+ *
+ * WHY a separate walk from build_aggregate_spec() rather than extending it:
+ * build_aggregate_spec() converts exactly one already-located AggregateExpr
+ * into a spec; this function's job is locating every AggregateExpr inside an
+ * arbitrary boolean expression tree (HAVING may nest one beneath AND/OR/NOT,
+ * e.g. `HAVING COUNT(*) > 5 AND dept = 'eng'`), then delegating the actual
+ * spec construction to build_aggregate_spec() so the column-resolution/
+ * SUM-AVG-numeric-gate/display_name logic is never duplicated.
+ *
+ * A ColumnRefExpr or LiteralExpr leaf needs no recursion (neither can contain
+ * a nested AggregateExpr) - HAVING's plain ColumnRefExpr references (e.g.
+ * `HAVING dept = 'eng'`) are intentionally left unresolved here; they are
+ * resolved later, at execution time, against the group's representative row
+ * (see SelectStatement::having_clause's and plan_select_group_by()'s docs).
+ *
+ * @param node The expression node to walk - the first call passes the root
+ *        of the cloned having_predicate tree; recursive calls pass its
+ *        descendants.
+ * @param schema The table's full schema, forwarded to build_aggregate_spec()
+ *        for resolving any AggregateExpr's argument found.
+ * @param table_name Name of the table @p schema belongs to, forwarded to
+ *        build_aggregate_spec() for error messages.
+ * @param having_aggregates Appended to, in encounter order, with one
+ *        AggregateSpec per AggregateExpr node found.
+ * @param having_aggregate_nodes Appended to in lockstep with @p
+ *        having_aggregates - having_aggregate_nodes[i] is the pointer to the
+ *        AggregateExpr node (within the CLONED tree, not the original AST)
+ *        that produced having_aggregates[i].
+ *
+ * @throws PlanError if any AggregateExpr's argument references a column that
+ *         does not exist in @p schema, or if SUM/AVG is applied to a
+ *         non-numeric column (via build_aggregate_spec()).
+ */
+void collect_having_aggregates(const Expr& node, const Schema& schema, const std::string& table_name,
+                                std::vector<AggregateSpec>& having_aggregates,
+                                std::vector<const AggregateExpr*>& having_aggregate_nodes) {
+    switch (node.kind()) {
+        case ExprKind::Literal:
+        case ExprKind::ColumnRef:
+            // Neither can contain a nested AggregateExpr - nothing to do.
+            return;
+        case ExprKind::Binary: {
+            const auto& bin = static_cast<const BinaryExpr&>(node);
+            collect_having_aggregates(*bin.left, schema, table_name, having_aggregates, having_aggregate_nodes);
+            collect_having_aggregates(*bin.right, schema, table_name, having_aggregates, having_aggregate_nodes);
+            return;
+        }
+        case ExprKind::Unary: {
+            const auto& un = static_cast<const UnaryExpr&>(node);
+            collect_having_aggregates(*un.operand, schema, table_name, having_aggregates, having_aggregate_nodes);
+            return;
+        }
+        case ExprKind::Aggregate: {
+            const auto& agg_expr = static_cast<const AggregateExpr&>(node);
+            AggregateSpecAndColumn built = build_aggregate_spec(agg_expr, schema, table_name);
+            having_aggregates.push_back(std::move(built.spec));
+            having_aggregate_nodes.push_back(&agg_expr);
+            return;
+        }
+    }
+    // Unreachable as long as ExprKind's enumerator list (ast.hpp) stays in
+    // sync with the cases above; kept to silence -Wreturn-type.
+    throw PlanError("internal error: unknown ExprKind in collect_having_aggregates");
+}
+
+/**
+ * @brief Clones @p having_clause and collects every AggregateExpr node it
+ *        contains into a HavingPlan, ready to be assigned onto an
+ *        AggregatePlanNode/GroupAggregatePlanNode's three HAVING fields.
+ *
+ * @param having_clause The (un-cloned, AST-owned) HAVING expression to plan.
+ * @param schema The table's full schema, for resolving each AggregateExpr's
+ *        argument.
+ * @param table_name Name of the table @p schema belongs to, for error
+ *        messages.
+ *
+ * @return A HavingPlan whose having_predicate is an independent clone of
+ *         @p having_clause, and whose having_aggregates/having_aggregate_nodes
+ *         describe every AggregateExpr found inside that SAME clone (not the
+ *         original @p having_clause) - the pointers in having_aggregate_nodes
+ *         are only valid for as long as having_predicate itself is owned.
+ *
+ * @throws PlanError if any AggregateExpr's argument references a column that
+ *         does not exist in @p schema, or if SUM/AVG is applied to a
+ *         non-numeric column.
+ */
+HavingPlan plan_having(const Expr& having_clause, const Schema& schema, const std::string& table_name) {
+    HavingPlan result;
+    result.having_predicate = clone_expr(having_clause);
+    collect_having_aggregates(*result.having_predicate, schema, table_name, result.having_aggregates,
+                               result.having_aggregate_nodes);
+    return result;
+}
+
 }  // namespace
 
 std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& stmt) {
@@ -514,8 +680,13 @@ std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& 
     std::unique_ptr<PlanNode> node = std::make_unique<SeqScanPlanNode>(full_schema, stmt.table);
 
     // 2. Filter, if a WHERE clause is present - aggregates are computed over
-    //    already-filtered rows, never the other way around.
+    //    already-filtered rows, never the other way around. An aggregate
+    //    function call inside WHERE is rejected (see plan_select()'s
+    //    matching comment for why).
     if (stmt.where_clause) {
+        if (contains_aggregate(*stmt.where_clause)) {
+            throw PlanError("aggregate functions are not allowed in WHERE");
+        }
         Schema schema_copy = node->output_schema;
         auto filter = std::make_unique<FilterPlanNode>(std::move(schema_copy), clone_expr(*stmt.where_clause));
         filter->children.push_back(std::move(node));
@@ -546,6 +717,19 @@ std::unique_ptr<PlanNode> Planner::plan_select_aggregate(const SelectStatement& 
     Schema output_schema(std::move(output_columns));
 
     auto agg_node = std::make_unique<AggregatePlanNode>(std::move(output_schema), std::move(specs));
+
+    // HAVING, if present: clone the clause, collect every AggregateExpr it
+    // references (independently of, and not deduplicated against, `specs`
+    // above - see AggregatePlanNode's "HAVING" docs for why), and assign all
+    // three fields directly (they default to null/empty for a HAVING-less
+    // query).
+    if (stmt.having_clause) {
+        HavingPlan having = plan_having(*stmt.having_clause, full_schema, stmt.table);
+        agg_node->having_predicate = std::move(having.having_predicate);
+        agg_node->having_aggregates = std::move(having.having_aggregates);
+        agg_node->having_aggregate_nodes = std::move(having.having_aggregate_nodes);
+    }
+
     agg_node->children.push_back(std::move(node));
     return agg_node;
 }
@@ -572,8 +756,13 @@ std::unique_ptr<PlanNode> Planner::plan_select_group_by(const SelectStatement& s
     std::unique_ptr<PlanNode> node = std::make_unique<SeqScanPlanNode>(full_schema, stmt.table);
 
     // 2. Filter, if a WHERE clause is present - grouping/aggregation both
-    //    happen over already-filtered rows, never the other way around.
+    //    happen over already-filtered rows, never the other way around. An
+    //    aggregate function call inside WHERE is rejected (see
+    //    plan_select()'s matching comment for why).
     if (stmt.where_clause) {
+        if (contains_aggregate(*stmt.where_clause)) {
+            throw PlanError("aggregate functions are not allowed in WHERE");
+        }
         Schema schema_copy = node->output_schema;
         auto filter = std::make_unique<FilterPlanNode>(std::move(schema_copy), clone_expr(*stmt.where_clause));
         filter->children.push_back(std::move(node));
@@ -632,6 +821,20 @@ std::unique_ptr<PlanNode> Planner::plan_select_group_by(const SelectStatement& s
 
     auto group_node =
         std::make_unique<GroupAggregatePlanNode>(output_schema, stmt.group_by, std::move(group_items));
+
+    // HAVING, if present: same approach as plan_select_aggregate() (see its
+    // matching comment) - a plain ColumnRefExpr inside having_clause is
+    // intentionally left unresolved here (not required to be a GROUP BY
+    // key); it is resolved later, at execution time, against each group's
+    // representative row - see plan_select_group_by()'s own docs in
+    // planner.hpp.
+    if (stmt.having_clause) {
+        HavingPlan having = plan_having(*stmt.having_clause, full_schema, stmt.table);
+        group_node->having_predicate = std::move(having.having_predicate);
+        group_node->having_aggregates = std::move(having.having_aggregates);
+        group_node->having_aggregate_nodes = std::move(having.having_aggregate_nodes);
+    }
+
     group_node->children.push_back(std::move(node));
     node = std::move(group_node);
 

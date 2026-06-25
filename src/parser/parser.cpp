@@ -181,6 +181,14 @@ std::unique_ptr<SelectStatement> Parser::parse_select() {
         stmt->group_by = parse_column_name_list();
     }
 
+    // HAVING is parsed via the general expression entry point (parse_expr()),
+    // not a dedicated list parser, since it is a single boolean expression,
+    // not a comma-separated list. parse_term() (reached through parse_expr's
+    // descent) now recognizes aggregate-call syntax in any expression
+    // position, so `HAVING COUNT(*) > 5` is already handled with no special
+    // casing here - see parse_term()'s docs.
+    stmt->having_clause = try_consume(TokenType::HAVING) ? parse_expr() : nullptr;
+
     if (try_consume(TokenType::ORDER)) {
         consume(TokenType::BY);
         stmt->order_by = parse_order_by_list();
@@ -208,48 +216,24 @@ void Parser::parse_select_list(std::vector<SelectItem>& out_items) {
     // aggregate call can freely interleave in the resulting list exactly as
     // they appeared in the SQL source.
     while (true) {
-        AggregateFunc func;
-        bool is_aggregate_call = true;
-
+        bool is_aggregate_call;
         switch (peek_type()) {
-            case TokenType::COUNT_KW: func = AggregateFunc::Count; break;
-            case TokenType::SUM_KW:   func = AggregateFunc::Sum;   break;
-            case TokenType::AVG_KW:   func = AggregateFunc::Avg;   break;
-            case TokenType::MIN_KW:   func = AggregateFunc::Min;   break;
-            case TokenType::MAX_KW:   func = AggregateFunc::Max;   break;
+            case TokenType::COUNT_KW:
+            case TokenType::SUM_KW:
+            case TokenType::AVG_KW:
+            case TokenType::MIN_KW:
+            case TokenType::MAX_KW:
+                is_aggregate_call = true;
+                break;
             default:
                 is_aggregate_call = false;
-                // Dummy initialization to silence "maybe uninitialized"
-                // warnings on toolchains that cannot prove the switch above
-                // is exhaustive against is_aggregate_call's false branch.
-                func = AggregateFunc::Count;
                 break;
         }
 
         if (is_aggregate_call) {
-            consume_any();  // the COUNT_KW/SUM_KW/AVG_KW/MIN_KW/MAX_KW token
-            consume(TokenType::LPAREN);
-
             SelectItem item;
             item.item_kind = SelectItemKind::Aggregate;
-
-            if (peek_type() == TokenType::STAR) {
-                // STAR is only legal directly after COUNT - SUM(*)/AVG(*)/
-                // MIN(*)/MAX(*) are not valid SQL.
-                if (func != AggregateFunc::Count) {
-                    throw_error("* is only valid as an argument to COUNT");
-                }
-                consume_any();
-                consume(TokenType::RPAREN);
-                item.aggregate = std::make_unique<AggregateExpr>(
-                    AggregateFunc::Count, /*count_star=*/true, /*dist=*/false, nullptr);
-            } else {
-                bool dist = try_consume(TokenType::DISTINCT);
-                std::unique_ptr<Expr> arg = parse_expr();
-                consume(TokenType::RPAREN);
-                item.aggregate = std::make_unique<AggregateExpr>(
-                    func, /*count_star=*/false, dist, std::move(arg));
-            }
+            item.aggregate = parse_aggregate_call();
             out_items.push_back(std::move(item));
         } else {
             // Plain projection item: a bare column name, exactly like
@@ -264,6 +248,44 @@ void Parser::parse_select_list(std::vector<SelectItem>& out_items) {
             break;
         }
     }
+}
+
+std::unique_ptr<AggregateExpr> Parser::parse_aggregate_call() {
+    // Caller has already peeked and confirmed the current token is one of
+    // these five - consume_any() here, not consume(), since there is no
+    // single expected TokenType to assert against.
+    AggregateFunc func;
+    switch (peek_type()) {
+        case TokenType::COUNT_KW: func = AggregateFunc::Count; break;
+        case TokenType::SUM_KW:   func = AggregateFunc::Sum;   break;
+        case TokenType::AVG_KW:   func = AggregateFunc::Avg;   break;
+        case TokenType::MIN_KW:   func = AggregateFunc::Min;   break;
+        case TokenType::MAX_KW:   func = AggregateFunc::Max;   break;
+        default:
+            // Unreachable given the documented precondition, but kept so
+            // this switch stays exhaustive against every TokenType case
+            // label listed above without falling through to undefined
+            // `func`.
+            throw_error("expected an aggregate function keyword (COUNT, SUM, AVG, MIN, or MAX)");
+    }
+    consume_any();  // the COUNT_KW/SUM_KW/AVG_KW/MIN_KW/MAX_KW token
+    consume(TokenType::LPAREN);
+
+    if (peek_type() == TokenType::STAR) {
+        // STAR is only legal directly after COUNT - SUM(*)/AVG(*)/MIN(*)/
+        // MAX(*) are not valid SQL.
+        if (func != AggregateFunc::Count) {
+            throw_error("* is only valid as an argument to COUNT");
+        }
+        consume_any();
+        consume(TokenType::RPAREN);
+        return std::make_unique<AggregateExpr>(AggregateFunc::Count, /*count_star=*/true, /*dist=*/false, nullptr);
+    }
+
+    bool dist = try_consume(TokenType::DISTINCT);
+    std::unique_ptr<Expr> arg = parse_expr();
+    consume(TokenType::RPAREN);
+    return std::make_unique<AggregateExpr>(func, /*count_star=*/false, dist, std::move(arg));
 }
 
 std::unique_ptr<InsertStatement> Parser::parse_insert() {
@@ -793,7 +815,25 @@ std::unique_ptr<Expr> Parser::parse_term() {
         return std::make_unique<ColumnRefExpr>(std::string(), name);
     }
 
-    throw_error("expected an expression (literal, column reference, or parenthesised sub-expression)");
+    // An aggregate function call is syntactically legal in ANY expression
+    // position this parser reaches - not just the top-level SELECT list
+    // (parse_select_list()) - so that e.g. `HAVING COUNT(*) > 5` parses via
+    // this same general expression descent. Whether an aggregate appearing
+    // somewhere other than the SELECT list or HAVING is actually meaningful
+    // is left for the Planner/Executor to reject - see this method's own
+    // docs in parser.hpp.
+    switch (peek_type()) {
+        case TokenType::COUNT_KW:
+        case TokenType::SUM_KW:
+        case TokenType::AVG_KW:
+        case TokenType::MIN_KW:
+        case TokenType::MAX_KW:
+            return parse_aggregate_call();
+        default:
+            break;
+    }
+
+    throw_error("expected an expression (literal, column reference, aggregate function call, or parenthesised sub-expression)");
 }
 
 }  // namespace minidb

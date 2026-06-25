@@ -71,7 +71,12 @@ int compare_values(const Value& a, const Value& b) {
     return (da < db) ? -1 : (da > db ? 1 : 0);
 }
 
-ExprEvaluator::ExprEvaluator(const Tuple* tuple, const Schema* schema) : tuple_(tuple), schema_(schema) {}
+ExprEvaluator::ExprEvaluator(const Tuple* tuple, const Schema* schema)
+    : tuple_(tuple), schema_(schema), aggregate_values_(nullptr) {}
+
+ExprEvaluator::ExprEvaluator(const Tuple* tuple, const Schema* schema,
+                              const std::vector<std::pair<const AggregateExpr*, Value>>* aggregate_values)
+    : tuple_(tuple), schema_(schema), aggregate_values_(aggregate_values) {}
 
 Value ExprEvaluator::evaluate(const Expr& expr) const {
     switch (expr.kind()) {
@@ -84,13 +89,10 @@ Value ExprEvaluator::evaluate(const Expr& expr) const {
         case ExprKind::Unary:
             return evaluate_unary(static_cast<const UnaryExpr&>(expr));
         case ExprKind::Aggregate:
-            // An AggregateExpr's own `argument` sub-expression IS evaluated
-            // normally via this same evaluate() call - but the AggregateExpr
-            // node itself must never reach here. Only AggregateExecutor ever
-            // inspects an AggregateExpr directly; reaching this case would
-            // mean one ended up somewhere other than
-            // SelectStatement::aggregates, which should never happen.
-            throw ExecutionError("an aggregate function call cannot be evaluated as a plain expression");
+            // Only reachable (without throwing) when this evaluator was
+            // constructed with a non-null aggregate_values_ side table -
+            // see evaluate_aggregate()'s own docs for the resolution rule.
+            return evaluate_aggregate(static_cast<const AggregateExpr&>(expr));
     }
     // Unreachable: ExprKind is a closed enum and every value is handled above.
     // Kept only to satisfy compilers that warn on a switch with no default.
@@ -158,6 +160,33 @@ Value ExprEvaluator::evaluate_unary(const UnaryExpr& expr) const {
             return Value(!operand.get_boolean());
     }
     throw ExecutionError("unknown unary operator");
+}
+
+Value ExprEvaluator::evaluate_aggregate(const AggregateExpr& expr) const {
+    if (aggregate_values_ == nullptr) {
+        // Constructed via the 2-argument constructor (or the 3-argument one
+        // with an explicit nullptr) - preserves every pre-existing Phase
+        // 4a/4b-1 test's expectation that evaluating an AggregateExpr always
+        // throws outside of AggregateExecutor/GroupAggregateExecutor's own
+        // internal bookkeeping.
+        throw ExecutionError("an aggregate function call cannot be evaluated as a plain expression");
+    }
+
+    // Linear scan for the entry whose node pointer matches &expr exactly -
+    // this engine's small per-query aggregate counts make a linear scan
+    // perfectly adequate, mirroring the same tradeoff already accepted by
+    // AggregateAccumulator's DISTINCT dedup and GroupAggregateExecutor's
+    // group lookup.
+    for (const auto& pair : *aggregate_values_) {
+        if (pair.first == &expr) {
+            return pair.second;
+        }
+    }
+
+    // Defensive: should never happen if the Planner built having_aggregates/
+    // having_aggregate_nodes correctly (see AggregatePlanNode/
+    // GroupAggregatePlanNode's "HAVING" docs).
+    throw ExecutionError("no precomputed value found for this aggregate expression");
 }
 
 }  // namespace minidb

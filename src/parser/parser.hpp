@@ -291,18 +291,27 @@ private:
      * clause, optional GROUP BY clause (GROUP BY consumed directly here,
      * via a plain comma-separated identifier list - reuses
      * parse_column_name_list(), since GROUP BY items are always plain
-     * column names, never aggregate calls), optional ORDER BY clause, and
-     * optional LIMIT / OFFSET clause.
+     * column names, never aggregate calls), optional HAVING clause
+     * (consumed directly here as HAVING followed by a single parse_expr()
+     * call - reuses the general expression parser, NOT
+     * parse_column_name_list()/parse_select_list(), since a HAVING
+     * expression is a full boolean expression, not a list. Because
+     * parse_term() now recognizes aggregate-call syntax in any expression
+     * position - see its own docs - this single parse_expr() call is
+     * already sufficient to parse e.g. `HAVING COUNT(*) > 5` with no
+     * special-casing here), optional ORDER BY clause, and optional LIMIT /
+     * OFFSET clause.
      *
-     * Whether the resulting combination of select_items/group_by/order_by/
-     * limit/offset is actually semantically valid (e.g. mixing a plain
-     * column with an aggregate when group_by is empty, or a GROUP BY
-     * column item that isn't itself a grouping key) is NOT checked here -
-     * that is Planner::plan_select()'s job (a semantic check, not a
-     * syntax one), so this method can parse e.g. `SELECT dept, COUNT(*)
-     * FROM t ORDER BY dept` without complaint even though the Planner will
-     * later reject it (no GROUP BY present, so the plain `dept` column is
-     * invalid alongside the aggregate).
+     * Whether the resulting combination of select_items/group_by/
+     * having_clause/order_by/limit/offset is actually semantically valid
+     * (e.g. mixing a plain column with an aggregate when group_by is
+     * empty, a GROUP BY column item that isn't itself a grouping key, or a
+     * HAVING clause on a query with neither GROUP BY nor any aggregate in
+     * select_items) is NOT checked here - that is Planner::plan_select()'s
+     * job (a semantic check, not a syntax one), so this method can parse
+     * e.g. `SELECT dept, COUNT(*) FROM t ORDER BY dept` or `SELECT name
+     * FROM t HAVING age > 5` without complaint even though the Planner
+     * will later reject both.
      *
      * @return Heap-allocated SelectStatement node.
      *
@@ -323,10 +332,12 @@ private:
      *    plain identifier list, but this method cannot simply call that
      *    one, since it must also recognize aggregate-call syntax
      *    interleaved at any position in the list).
-     *  - An aggregate function call - COUNT_KW/SUM_KW/AVG_KW/MIN_KW/
-     *    MAX_KW followed by LPAREN, then either STAR (only legal directly
-     *    after COUNT_KW) or an optional DISTINCT keyword followed by
-     *    parse_expr(), then RPAREN - appended to @p out_items as a
+     *  - An aggregate function call, recognized by peeking for one of
+     *    COUNT_KW/SUM_KW/AVG_KW/MIN_KW/MAX_KW and, if found, delegating
+     *    the actual call syntax to parse_aggregate_call() (shared with
+     *    parse_term(), which recognizes the exact same call syntax in any
+     *    general expression position, e.g. inside a HAVING clause) -
+     *    appended to @p out_items as a
      *    `SelectItem{SelectItemKind::Aggregate, "", aggregate_expr}`.
      *
      * @param out_items Appended to, in order, for each item parsed. Must
@@ -336,6 +347,29 @@ private:
      *         as an aggregate argument for anything other than COUNT_KW.
      */
     void parse_select_list(std::vector<SelectItem>& out_items);
+
+    /**
+     * @brief Parses one aggregate function call, assuming the current
+     *        token is already known to be COUNT_KW/SUM_KW/AVG_KW/MIN_KW/
+     *        or MAX_KW (callers - parse_select_list() and parse_term() -
+     *        must peek and check this first; this method does not peek).
+     *
+     * Grammar: (COUNT_KW|SUM_KW|AVG_KW|MIN_KW|MAX_KW) LPAREN
+     * (STAR | [DISTINCT] parse_expr()) RPAREN. STAR is only legal directly
+     * after COUNT_KW (producing `is_count_star = true`, `argument =
+     * nullptr`); every other function requires a single argument
+     * expression. Extracted as its own method (rather than living solely
+     * inside parse_select_list(), as it did before HAVING needed the same
+     * syntax in a general expression position) so parse_select_list() and
+     * parse_term() share exactly one implementation of this grammar.
+     *
+     * @return Heap-allocated AggregateExpr node.
+     *
+     * @throws ParseError if LPAREN is missing, if STAR is used with any
+     *         function other than COUNT_KW, if the argument expression or
+     *         RPAREN is missing.
+     */
+    std::unique_ptr<AggregateExpr> parse_aggregate_call();
 
     /**
      * @brief Parses an INSERT statement starting after the INSERT keyword.
@@ -682,8 +716,8 @@ private:
     std::unique_ptr<Expr> parse_comparison();
 
     /**
-     * @brief Parses a primary (leaf) expression: literals, column refs, or
-     *        a parenthesised sub-expression.
+     * @brief Parses a primary (leaf) expression: literals, column refs,
+     *        an aggregate function call, or a parenthesised sub-expression.
      *
      * Handles:
      * - '(' expr ')' — grouped sub-expression
@@ -692,6 +726,25 @@ private:
      * - NULL_KW — SQL NULL literal
      * - '-' integer_literal / '-' float_literal — unary minus (negative literal)
      * - IDENTIFIER ['.' IDENTIFIER] — column reference with optional table prefix
+     * - COUNT_KW/SUM_KW/AVG_KW/MIN_KW/MAX_KW — an aggregate function call,
+     *   delegated to parse_aggregate_call() (shared with
+     *   parse_select_list(), which recognizes the identical call syntax at
+     *   the top-level SELECT-list position). This makes an aggregate call
+     *   syntactically legal in ANY expression position this parser reaches
+     *   - not just HAVING (the motivating case: `HAVING COUNT(*) > 5`
+     *   requires it), but also e.g. WHERE, an UPDATE SET value, or an
+     *   INSERT VALUES entry. Whether an aggregate appearing in one of
+     *   those OTHER positions is actually meaningful is NOT checked by the
+     *   Parser at all (this method has no notion of which clause is
+     *   currently being parsed) - Planner::plan_select() raises PlanError
+     *   if `where_clause` contains any AggregateExpr (a WHERE predicate
+     *   runs per-row, before any aggregation could have happened), and the
+     *   executor pipeline for SET/VALUES has no path that would ever
+     *   resolve one either (ExprEvaluator::evaluate() throws on
+     *   ExprKind::Aggregate unless constructed with the HAVING-specific
+     *   3-argument constructor - see its docs), so an aggregate written in
+     *   one of those positions still reliably fails, just one stage later
+     *   than a dedicated syntax check would catch it.
      *
      * WHY fold unary minus into LiteralExpr here rather than using UnaryExpr:
      * the executor only needs to evaluate the value, not reconstruct the sign.
@@ -700,7 +753,8 @@ private:
      *
      * @return Heap-allocated Expr node.
      *
-     * @throws ParseError if none of the above patterns match the current token.
+     * @throws ParseError if none of the above patterns match the current
+     *         token, or if parse_aggregate_call() throws.
      */
     std::unique_ptr<Expr> parse_term();
 };

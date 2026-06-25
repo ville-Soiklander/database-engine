@@ -62,6 +62,60 @@ bool already_seen_or_insert(std::vector<Value>& seen, const Value& candidate) {
     return false;
 }
 
+/**
+ * @brief Derives the output TypeId for one having_aggregates entry, since -
+ *        unlike a regular AggregateSpec in plan_->aggregates - it has no
+ *        corresponding column in plan_->output_schema to read the type back
+ *        from.
+ *
+ * Replicates EXACTLY the same per-function rule Planner's build_aggregate_spec()
+ * (planner.cpp, anonymous namespace) used when it first decided this type for
+ * the regular aggregates: Count always produces BIGINT; Sum produces BIGINT
+ * if its argument is a bare ColumnRefExpr resolving to an INTEGER/BIGINT
+ * column, DOUBLE otherwise; Avg always produces DOUBLE; Min/Max preserve the
+ * argument's own resolved column type (DOUBLE as a harmless fallback if the
+ * argument is not a bare ColumnRefExpr, mirroring the Planner's own
+ * fallback for that same shape).
+ *
+ * @param spec The having-clause aggregate spec to derive an output type for.
+ * @param child_schema The schema of the rows fed into this spec's
+ *        accumulator, for resolving spec.argument's column type if it is a
+ *        bare ColumnRefExpr.
+ *
+ * @return The TypeId this spec's AggregateAccumulator must finalize() to.
+ */
+TypeId resolve_having_output_type(const AggregateSpec& spec, const Schema& child_schema) {
+    const Column* resolved_column = nullptr;
+    if (!spec.is_count_star && spec.argument->kind() == ExprKind::ColumnRef) {
+        const auto& col_ref = static_cast<const ColumnRefExpr&>(*spec.argument);
+        for (uint32_t i = 0; i < child_schema.get_column_count(); ++i) {
+            if (child_schema.get_column(i).name == col_ref.column_name) {
+                resolved_column = &child_schema.get_column(i);
+                break;
+            }
+        }
+    }
+
+    switch (spec.func) {
+        case AggregateFunc::Count:
+            return TypeId::BIGINT;
+        case AggregateFunc::Sum: {
+            const bool is_integral = resolved_column != nullptr &&
+                                      (resolved_column->type == TypeId::INTEGER ||
+                                       resolved_column->type == TypeId::BIGINT);
+            return is_integral ? TypeId::BIGINT : TypeId::DOUBLE;
+        }
+        case AggregateFunc::Avg:
+            return TypeId::DOUBLE;
+        case AggregateFunc::Min:
+        case AggregateFunc::Max:
+            return resolved_column != nullptr ? resolved_column->type : TypeId::DOUBLE;
+    }
+    // Unreachable as long as AggregateFunc's enumerator list (ast.hpp) stays
+    // in sync with the cases above; kept to silence -Wreturn-type.
+    throw ExecutionError("internal error: unknown AggregateFunc in resolve_having_output_type");
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -177,6 +231,7 @@ void AggregateExecutor::init() {
     child_->init();
 
     const std::vector<AggregateSpec>& specs = plan_->aggregates;
+    const Schema& child_schema = child_->output_schema();
 
     // One AggregateAccumulator per spec, reading each one's output type
     // from plan_->output_schema at the matching index - never re-derived.
@@ -187,10 +242,27 @@ void AggregateExecutor::init() {
         accumulators.push_back(std::make_unique<AggregateAccumulator>(&specs[i], output_type));
     }
 
-    const Schema& child_schema = child_->output_schema();
+    // HAVING's own, independent set of accumulators - one per
+    // plan_->having_aggregates entry, fed from the SAME child rows in the
+    // SAME pass below (see AggregatePlanNode's "HAVING" docs: not
+    // deduplicated against `specs` above, even if the same aggregate
+    // appears in both). Each one's output type has no corresponding
+    // output_schema column to read back, so it is re-derived here via
+    // resolve_having_output_type(), replicating the Planner's own rule.
+    const std::vector<AggregateSpec>& having_specs = plan_->having_aggregates;
+    std::vector<std::unique_ptr<AggregateAccumulator>> having_accumulators;
+    having_accumulators.reserve(having_specs.size());
+    for (const AggregateSpec& having_spec : having_specs) {
+        const TypeId output_type = resolve_having_output_type(having_spec, child_schema);
+        having_accumulators.push_back(std::make_unique<AggregateAccumulator>(&having_spec, output_type));
+    }
+
     Tuple row;
     while (child_->next(&row)) {
         for (auto& acc : accumulators) {
+            acc->consume(row, child_schema);
+        }
+        for (auto& acc : having_accumulators) {
             acc->consume(row, child_schema);
         }
     }
@@ -207,6 +279,25 @@ void AggregateExecutor::init() {
 
     result_ = Tuple(results, &plan_->output_schema);
     has_emitted_ = false;
+
+    // HAVING: finalize its own accumulators, pair each with the matching
+    // AggregateExpr node pointer, and evaluate plan_->having_predicate
+    // against the (already built) result row. A false result skips the row
+    // entirely - has_emitted_ is set true immediately so the first next()
+    // call returns false right away, producing zero rows instead of one.
+    if (plan_->having_predicate != nullptr) {
+        std::vector<std::pair<const AggregateExpr*, Value>> aggregate_values;
+        aggregate_values.reserve(having_accumulators.size());
+        for (size_t i = 0; i < having_accumulators.size(); ++i) {
+            aggregate_values.emplace_back(plan_->having_aggregate_nodes[i], having_accumulators[i]->finalize());
+        }
+
+        ExprEvaluator having_eval(&result_, &plan_->output_schema, &aggregate_values);
+        Value having_result = having_eval.evaluate(*plan_->having_predicate);
+        if (having_result.get_type_id() != TypeId::BOOLEAN || !having_result.get_boolean()) {
+            has_emitted_ = true;
+        }
+    }
 }
 
 bool AggregateExecutor::next(Tuple* tuple) {

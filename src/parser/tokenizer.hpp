@@ -88,6 +88,7 @@ enum class TokenType {
     ORDER,    ///< ORDER
     BY,       ///< BY
     GROUP,    ///< GROUP (GROUP BY)
+    HAVING,   ///< HAVING
     ASC,      ///< ASC
     DESC,     ///< DESC
     LIMIT,    ///< LIMIT

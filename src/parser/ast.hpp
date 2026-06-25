@@ -702,6 +702,38 @@ struct SelectStatement : Stmt {
      */
     std::vector<std::string> group_by;
 
+    /**
+     * @brief HAVING clause filter expression, or nullptr if absent.
+     *
+     * Unlike where_clause, this expression tree MAY contain AggregateExpr
+     * nodes anywhere a sub-expression is expected (e.g. `HAVING COUNT(*) >
+     * 5`) - Parser::parse_term() recognizes aggregate-call syntax in any
+     * expression position, not just the top-level select list (see
+     * parse_select_list() vs. parse_term()'s docs), specifically so this
+     * field can hold them. An aggregate referenced here does NOT need to
+     * already appear in select_items - `SELECT dept FROM t GROUP BY dept
+     * HAVING COUNT(*) > 5` is valid even though COUNT(*) is never
+     * projected - see Planner::plan_select_group_by()/
+     * plan_select_aggregate()'s docs for how each aggregate referenced
+     * here is computed and matched back to this same expression tree at
+     * execution time (by node pointer identity, via
+     * ExprEvaluator's optional aggregate-value side table).
+     *
+     * Only valid (Planner-checked, not Parser-checked) when this is a
+     * whole-table aggregate or grouped aggregate query (select_items
+     * contains at least one Aggregate item, or group_by is non-empty) -
+     * Planner::plan_select() raises PlanError for a non-null having_clause
+     * on the ordinary (ungrouped, non-aggregate) SELECT path, since
+     * HAVING has no defined meaning there.
+     *
+     * For a whole-table aggregate query specifically (group_by empty),
+     * a having_clause that evaluates to false makes the query produce
+     * ZERO result rows instead of its usual exactly-one - see
+     * AggregatePlanNode's updated docs for this exception to its
+     * normally-always-one-row behavior.
+     */
+    std::unique_ptr<Expr> having_clause;
+
     /** @brief Name of the table to read from. */
     std::string table;
 

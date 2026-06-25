@@ -608,6 +608,129 @@ TEST_F(PlannerTest, GroupByWithLimitBuildsLimitNode) {
 }
 
 // ===========================================================================
+// SELECT HAVING planning
+// ===========================================================================
+
+// Grouped aggregate + HAVING referencing an aggregate IN the select list:
+// having_predicate/having_aggregates/having_aggregate_nodes must all be
+// populated on the resulting GroupAggregatePlanNode.
+TEST_F(PlannerTest, GroupByHavingReferencingSelectedAggregateBuildsHavingFields) {
+    auto stmt = parse_sql("SELECT name, COUNT(*) FROM users GROUP BY name HAVING COUNT(*) > 2;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::GroupAggregate);
+    auto& grp = static_cast<GroupAggregatePlanNode&>(*plan);
+
+    ASSERT_NE(grp.having_predicate, nullptr);
+    ASSERT_EQ(grp.having_aggregates.size(), 1u);
+    ASSERT_EQ(grp.having_aggregate_nodes.size(), 1u);
+    EXPECT_EQ(grp.having_aggregates[0].func, AggregateFunc::Count);
+    EXPECT_TRUE(grp.having_aggregates[0].is_count_star);
+
+    // having_aggregate_nodes[0] must point INTO the cloned having_predicate
+    // tree, not the original AST - it should be the AggregateExpr inside
+    // the `COUNT(*) > 2` BinaryExpr.
+    ASSERT_EQ(grp.having_predicate->kind(), ExprKind::Binary);
+    auto& having_bin = static_cast<BinaryExpr&>(*grp.having_predicate);
+    EXPECT_EQ(grp.having_aggregate_nodes[0], having_bin.left.get());
+}
+
+// The critical case: HAVING references an aggregate NOT in the select list
+// at all (COUNT(*) is never projected, only dept is) - having_aggregates
+// must still be populated so the executor can compute it.
+TEST_F(PlannerTest, GroupByHavingReferencingAggregateNotInSelectListStillWorks) {
+    auto stmt = parse_sql("SELECT name FROM users GROUP BY name HAVING COUNT(*) > 2;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::GroupAggregate);
+    auto& grp = static_cast<GroupAggregatePlanNode&>(*plan);
+
+    // select_items contains only the plain "name" column - no aggregate.
+    ASSERT_EQ(grp.select_items.size(), 1u);
+    EXPECT_FALSE(grp.select_items[0].is_aggregate);
+    ASSERT_EQ(grp.output_schema.get_column_count(), 1u);
+
+    // Yet having_aggregates/having_aggregate_nodes are populated, proving
+    // COUNT(*) is still computed even though it is never projected.
+    ASSERT_NE(grp.having_predicate, nullptr);
+    ASSERT_EQ(grp.having_aggregates.size(), 1u);
+    EXPECT_EQ(grp.having_aggregates[0].func, AggregateFunc::Count);
+    EXPECT_TRUE(grp.having_aggregates[0].is_count_star);
+}
+
+// Whole-table aggregate + HAVING: AggregatePlanNode gains the same three
+// fields, populated the same way.
+TEST_F(PlannerTest, WholeTableAggregateHavingBuildsHavingFields) {
+    auto stmt = parse_sql("SELECT COUNT(*) FROM users HAVING COUNT(*) > 100;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Aggregate);
+    auto& agg = static_cast<AggregatePlanNode&>(*plan);
+
+    ASSERT_NE(agg.having_predicate, nullptr);
+    ASSERT_EQ(agg.having_aggregates.size(), 1u);
+    ASSERT_EQ(agg.having_aggregate_nodes.size(), 1u);
+    EXPECT_EQ(agg.having_aggregates[0].func, AggregateFunc::Count);
+    EXPECT_TRUE(agg.having_aggregates[0].is_count_star);
+}
+
+// Whole-table aggregate + HAVING referencing an aggregate not in the select
+// list - same "critical case" as the grouped test above, but for the
+// ungrouped path.
+TEST_F(PlannerTest, WholeTableAggregateHavingReferencingAggregateNotInSelectList) {
+    auto stmt = parse_sql("SELECT SUM(age) FROM users HAVING COUNT(*) > 1;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Aggregate);
+    auto& agg = static_cast<AggregatePlanNode&>(*plan);
+
+    ASSERT_EQ(agg.aggregates.size(), 1u);
+    EXPECT_EQ(agg.aggregates[0].func, AggregateFunc::Sum);
+
+    ASSERT_EQ(agg.having_aggregates.size(), 1u);
+    EXPECT_EQ(agg.having_aggregates[0].func, AggregateFunc::Count);
+    EXPECT_TRUE(agg.having_aggregates[0].is_count_star);
+}
+
+// HAVING with neither GROUP BY nor any aggregate in the SELECT list must
+// raise PlanError - HAVING has no defined meaning on the ordinary,
+// non-aggregate, non-grouped SELECT path.
+TEST_F(PlannerTest, HavingWithoutGroupByOrAggregateThrows) {
+    auto stmt = parse_sql("SELECT name FROM users HAVING age > 5;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// A WHERE clause containing an aggregate function must raise PlanError - a
+// WHERE predicate runs per-row, before any aggregation could have happened.
+// Reachable via the ordinary SELECT path (no GROUP BY, no aggregate in the
+// select list) since aggregates are syntactically legal in any expression
+// position per parse_term()'s docs.
+TEST_F(PlannerTest, WhereClauseContainingAggregateThrows) {
+    auto stmt = parse_sql("SELECT name FROM users WHERE COUNT(*) > 5;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// Same check, but reachable via the whole-table aggregate path.
+TEST_F(PlannerTest, WhereClauseContainingAggregateThrowsOnAggregatePath) {
+    auto stmt = parse_sql("SELECT COUNT(*) FROM users WHERE SUM(age) > 5;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// Same check, but reachable via the grouped aggregate path.
+TEST_F(PlannerTest, WhereClauseContainingAggregateThrowsOnGroupByPath) {
+    auto stmt = parse_sql("SELECT name, COUNT(*) FROM users WHERE SUM(age) > 5 GROUP BY name;");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+}
+
+// ===========================================================================
 // INSERT planning
 // ===========================================================================
 

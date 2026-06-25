@@ -44,7 +44,79 @@ struct Group {
      * cannot be resized/default-inserted into.
      */
     std::vector<std::unique_ptr<AggregateAccumulator>> accumulators;
+
+    /**
+     * @brief One AggregateAccumulator per plan_->having_aggregates entry,
+     *        fed only this group's rows - mirrors `accumulators` above but
+     *        for the HAVING clause's own aggregate references, which are
+     *        independent of (and not deduplicated against) this group's
+     *        regular select_items accumulators (see GroupAggregatePlanNode's
+     *        "HAVING" docs). Empty iff plan_->having_predicate is nullptr.
+     */
+    std::vector<std::unique_ptr<AggregateAccumulator>> having_accumulators;
 };
+
+/**
+ * @brief Derives the output TypeId for one having_aggregates entry, since -
+ *        unlike a regular AggregateSpec in plan_->select_items - it has no
+ *        corresponding column in plan_->output_schema to read the type back
+ *        from.
+ *
+ * Duplicated from the equivalent free function in aggregate_executor.cpp
+ * (rather than shared) because both live in anonymous namespaces in
+ * separate translation units, and aggregate_executor.hpp/
+ * group_aggregate_executor.hpp are both frozen with no reserved slot for a
+ * new shared declaration - mirrors the project's existing precedent for this
+ * exact situation (see check_column_exists_or_throw's WHY comment in
+ * planner.cpp, which duplicates Planner::check_column_exists() for the same
+ * "free function can't call a private member elsewhere" reason).
+ *
+ * Replicates EXACTLY the same per-function rule Planner's build_aggregate_spec()
+ * (planner.cpp) used when it first decided this type for the regular
+ * aggregates: Count always produces BIGINT; Sum produces BIGINT if its
+ * argument is a bare ColumnRefExpr resolving to an INTEGER/BIGINT column,
+ * DOUBLE otherwise; Avg always produces DOUBLE; Min/Max preserve the
+ * argument's own resolved column type (DOUBLE as a harmless fallback if the
+ * argument is not a bare ColumnRefExpr).
+ *
+ * @param spec The having-clause aggregate spec to derive an output type for.
+ * @param child_schema The schema of the rows fed into this spec's
+ *        accumulator, for resolving spec.argument's column type if it is a
+ *        bare ColumnRefExpr.
+ *
+ * @return The TypeId this spec's AggregateAccumulator must finalize() to.
+ */
+TypeId resolve_having_output_type(const AggregateSpec& spec, const Schema& child_schema) {
+    const Column* resolved_column = nullptr;
+    if (!spec.is_count_star && spec.argument->kind() == ExprKind::ColumnRef) {
+        const auto& col_ref = static_cast<const ColumnRefExpr&>(*spec.argument);
+        for (uint32_t i = 0; i < child_schema.get_column_count(); ++i) {
+            if (child_schema.get_column(i).name == col_ref.column_name) {
+                resolved_column = &child_schema.get_column(i);
+                break;
+            }
+        }
+    }
+
+    switch (spec.func) {
+        case AggregateFunc::Count:
+            return TypeId::BIGINT;
+        case AggregateFunc::Sum: {
+            const bool is_integral = resolved_column != nullptr &&
+                                      (resolved_column->type == TypeId::INTEGER ||
+                                       resolved_column->type == TypeId::BIGINT);
+            return is_integral ? TypeId::BIGINT : TypeId::DOUBLE;
+        }
+        case AggregateFunc::Avg:
+            return TypeId::DOUBLE;
+        case AggregateFunc::Min:
+        case AggregateFunc::Max:
+            return resolved_column != nullptr ? resolved_column->type : TypeId::DOUBLE;
+    }
+    // Unreachable as long as AggregateFunc's enumerator list (ast.hpp) stays
+    // in sync with the cases above; kept to silence -Wreturn-type.
+    throw ExecutionError("internal error: unknown AggregateFunc in resolve_having_output_type");
+}
 
 }  // namespace
 
@@ -133,19 +205,38 @@ void GroupAggregateExecutor::init() {
                 }
             }
 
+            // HAVING's own accumulators for this group, one per
+            // plan_->having_aggregates entry - built alongside the regular
+            // ones above so both sets are fed from the same per-row loop
+            // below, without a second pass over the child. Each one's
+            // output type has no output_schema column to read back, so it
+            // is re-derived via resolve_having_output_type().
+            new_group.having_accumulators.reserve(plan_->having_aggregates.size());
+            for (const AggregateSpec& having_spec : plan_->having_aggregates) {
+                const TypeId output_type = resolve_having_output_type(having_spec, child_schema);
+                new_group.having_accumulators.push_back(
+                    std::make_unique<AggregateAccumulator>(&having_spec, output_type));
+            }
+
             match = &new_group;
         }
 
         // Feed this row into every accumulator of the matching (or
         // just-created) group - the group's first row must also be
         // accumulated, not skipped, so this runs unconditionally for both
-        // the "found" and "newly created" cases above.
+        // the "found" and "newly created" cases above. HAVING's
+        // accumulators are fed in the SAME loop, from the same rows, right
+        // alongside the regular select_items accumulators.
         for (auto& acc : match->accumulators) {
+            acc->consume(row, child_schema);
+        }
+        for (auto& acc : match->having_accumulators) {
             acc->consume(row, child_schema);
         }
     }
 
-    // Build one result Tuple per group, in encounter order.
+    // Build one result Tuple per group, in encounter order - skipping (not
+    // appending) any group whose having_predicate evaluates to false.
     result_rows_.reserve(groups.size());
     for (Group& g : groups) {
         std::vector<Value> values;
@@ -180,7 +271,34 @@ void GroupAggregateExecutor::init() {
             }
         }
 
-        result_rows_.emplace_back(values, &plan_->output_schema);
+        Tuple result_row(values, &plan_->output_schema);
+
+        // HAVING: finalize this group's having_accumulators, pair each with
+        // the matching AggregateExpr node pointer, and evaluate
+        // plan_->having_predicate against the group's REPRESENTATIVE row
+        // (not the projected result_row) - per GroupAggregatePlanNode's
+        // docs, a plain ColumnRefExpr inside HAVING is NOT required to be a
+        // grouping key, so it must be resolved against the full original
+        // row (still available via g.representative_row/child_schema),
+        // exactly like a WHERE clause would, rather than the narrower,
+        // already-projected output_schema. A false result means this group
+        // contributes NO row to result_rows_ at all - it is simply skipped,
+        // not appended.
+        if (plan_->having_predicate != nullptr) {
+            std::vector<std::pair<const AggregateExpr*, Value>> aggregate_values;
+            aggregate_values.reserve(g.having_accumulators.size());
+            for (size_t i = 0; i < g.having_accumulators.size(); ++i) {
+                aggregate_values.emplace_back(plan_->having_aggregate_nodes[i], g.having_accumulators[i]->finalize());
+            }
+
+            ExprEvaluator having_eval(&g.representative_row, &child_schema, &aggregate_values);
+            Value having_result = having_eval.evaluate(*plan_->having_predicate);
+            if (having_result.get_type_id() != TypeId::BOOLEAN || !having_result.get_boolean()) {
+                continue;
+            }
+        }
+
+        result_rows_.push_back(std::move(result_row));
     }
 
     cursor_ = 0;

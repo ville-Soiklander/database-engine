@@ -76,14 +76,18 @@ private:
      *     `stmt.select_items` entry is `SelectItemKind::Aggregate`,
      *     dispatches to plan_select_aggregate().
      *  3. Otherwise (the ordinary, non-aggregate, non-grouped path - by far
-     *     the common case), emits, innermost to outermost: a
-     *     SeqScanPlanNode over @p stmt's table, then (if present) a
-     *     FilterPlanNode for the WHERE clause, then (if present) a
-     *     SortPlanNode for ORDER BY, then (unless @p stmt is `SELECT *`) a
-     *     ProjectionPlanNode for the explicit column list (every
-     *     `select_items` entry here is guaranteed `SelectItemKind::Column`
-     *     - see case 2's condition - so the column names are extracted
-     *     directly), then (if present) a LimitPlanNode for LIMIT/OFFSET.
+     *     the common case): if `stmt.having_clause` is non-null, raises
+     *     PlanError immediately (HAVING has no defined meaning without
+     *     GROUP BY or an aggregate in the SELECT list - see
+     *     SelectStatement::having_clause's docs). Otherwise emits,
+     *     innermost to outermost: a SeqScanPlanNode over @p stmt's table,
+     *     then (if present) a FilterPlanNode for the WHERE clause, then
+     *     (if present) a SortPlanNode for ORDER BY, then (unless @p stmt
+     *     is `SELECT *`) a ProjectionPlanNode for the explicit column list
+     *     (every `select_items` entry here is guaranteed
+     *     `SelectItemKind::Column` - see case 2's condition - so the
+     *     column names are extracted directly), then (if present) a
+     *     LimitPlanNode for LIMIT/OFFSET.
      *
      * @param stmt The SELECT statement to plan.
      *
@@ -91,10 +95,10 @@ private:
      *
      * @throws PlanError if @p stmt's table does not exist, or if any
      *         referenced column (in the column list, WHERE clause, ORDER
-     *         BY clause, an aggregate's argument, or GROUP BY) does not
-     *         exist in the table's schema, or any of the restrictions
-     *         plan_select_aggregate()/plan_select_group_by() document are
-     *         violated.
+     *         BY clause, an aggregate's argument, GROUP BY, or HAVING)
+     *         does not exist in the table's schema, or any of the
+     *         restrictions plan_select_aggregate()/plan_select_group_by()
+     *         document are violated.
      */
     std::unique_ptr<PlanNode> plan_select(const SelectStatement& stmt);
 
@@ -122,6 +126,16 @@ private:
      * aggregate call as written (e.g. `"COUNT(*)"`, `"AVG(salary)"`,
      * `"COUNT(DISTINCT dept)"`).
      *
+     * If `stmt.having_clause` is non-null, clones it into the resulting
+     * `AggregatePlanNode::having_predicate` (via `clone_expr()`), then
+     * walks the CLONED tree collecting every `AggregateExpr` node it
+     * contains (via the same per-item spec-building logic as above, reused
+     * - not duplicated) into `having_aggregates`/`having_aggregate_nodes`
+     * (parallel vectors, same index meaning the same aggregate - see
+     * `AggregatePlanNode`'s "HAVING" docs for exactly how these are
+     * consumed at execution time). An aggregate referenced only in HAVING
+     * does NOT need to also appear in `stmt.select_items`.
+     *
      * @param stmt The SELECT statement to plan. Every `stmt.select_items`
      *        entry must be `SelectItemKind::Aggregate` and `stmt.group_by`
      *        must be empty (callers - i.e. plan_select() - must check
@@ -131,15 +145,16 @@ private:
      *         AggregatePlanNode.
      *
      * @throws PlanError if @p stmt's table does not exist; if any
-     *         aggregate's argument references a column that does not
-     *         exist in the table's schema; if SUM or AVG is applied to a
-     *         non-numeric column (anything other than TypeId::INTEGER/
-     *         BIGINT/FLOAT/DOUBLE); if `stmt.select_star` is true or any
-     *         `stmt.select_items` entry is `SelectItemKind::Column` (a
-     *         plain column cannot appear alongside an aggregate without
-     *         GROUP BY); or if `stmt.order_by` is non-empty or
-     *         `stmt.limit`/`stmt.offset` is not -1 (meaningless without
-     *         GROUP BY, since the result is always exactly one row).
+     *         aggregate's argument (in `select_items` OR `having_clause`)
+     *         references a column that does not exist in the table's
+     *         schema; if SUM or AVG is applied to a non-numeric column
+     *         (anything other than TypeId::INTEGER/BIGINT/FLOAT/DOUBLE);
+     *         if `stmt.select_star` is true or any `stmt.select_items`
+     *         entry is `SelectItemKind::Column` (a plain column cannot
+     *         appear alongside an aggregate without GROUP BY); or if
+     *         `stmt.order_by` is non-empty or `stmt.limit`/`stmt.offset`
+     *         is not -1 (meaningless without GROUP BY, since the result
+     *         is at most one row).
      */
     std::unique_ptr<PlanNode> plan_select_aggregate(const SelectStatement& stmt);
 
@@ -169,6 +184,20 @@ private:
      *    display_name logic - shared, not duplicated, between the two
      *    methods). `GroupSelectItem::is_aggregate = true`.
      *
+     * If `stmt.having_clause` is non-null, populates
+     * `GroupAggregatePlanNode::having_predicate`/`having_aggregates`/
+     * `having_aggregate_nodes` exactly the same way
+     * plan_select_aggregate() does (see its docs) - an aggregate
+     * referenced only in HAVING does not need to also appear in
+     * `stmt.select_items`, and a plain `ColumnRefExpr` referenced in
+     * HAVING (e.g. `HAVING dept = 'eng'`) is resolved against the GROUPED
+     * output's representative row at execution time, not validated ahead
+     * of time the way a `SelectItemKind::Column` select-list item is (it
+     * is NOT required to be one of `stmt.group_by` - HAVING may reference
+     * any column the underlying scan produces, since it runs against
+     * each group's representative row, which still has every original
+     * column available).
+     *
      * @param stmt The SELECT statement to plan. `stmt.group_by` must be
      *        non-empty (callers - i.e. plan_select() - must check this
      *        first).
@@ -181,9 +210,10 @@ private:
      *         `stmt.select_star` is true; if any name in `stmt.group_by`
      *         does not exist as a column in the table's schema; if any
      *         `SelectItemKind::Column` item's name is not itself one of
-     *         `stmt.group_by`; if any aggregate's argument references a
-     *         column that does not exist in the table's schema; if SUM or
-     *         AVG is applied to a non-numeric column; or if any ORDER BY
+     *         `stmt.group_by`; if any aggregate's argument (in
+     *         `select_items` OR `having_clause`) references a column that
+     *         does not exist in the table's schema; if SUM or AVG is
+     *         applied to a non-numeric column; or if any ORDER BY
      *         key does not exist in the resulting output_schema (a sort
      *         key must be one of the SELECT-list's own output columns -
      *         unlike the ordinary, non-aggregate SELECT path, which can

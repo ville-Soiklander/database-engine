@@ -81,6 +81,12 @@
  * aggregate case, for the same reason: each aggregate node's output_schema
  * already matches the SELECT list exactly.
  *
+ * A `HAVING` clause never adds a separate plan node to either tree above -
+ * it is evaluated INSIDE `AggregatePlanNode`/`GroupAggregatePlanNode`
+ * itself (see each one's own "HAVING" docs section), since HAVING's
+ * filtering decision can only be made once that node's aggregates have
+ * already been computed for the row/group in question.
+ *
  * WHY Sort comes before Projection: `ORDER BY` may reference a column
  * that is not present in the `SELECT` list (e.g.
  * `SELECT name FROM t ORDER BY age`). If Projection ran first, the column
@@ -354,7 +360,9 @@ struct AggregateSpec {
 
 /**
  * @brief Computes one or more aggregate functions over ALL rows produced
- *        by its single child, collapsing them into exactly one output row.
+ *        by its single child, collapsing them into exactly one output row -
+ *        or, if `having_predicate` is present and evaluates to false, into
+ *        ZERO output rows.
  *
  * Always has exactly one child (children[0]), whose rows have already
  * passed through any WHERE-clause FilterPlanNode beneath this node -
@@ -362,29 +370,54 @@ struct AggregateSpec {
  * around. output_schema has exactly one column per entry in `aggregates`,
  * in order, each named via that entry's display_name.
  *
- * WHY this always produces exactly one row: there is no GROUP BY clause in
+ * WHY this normally produces exactly one row: there is no GROUP BY clause in
  * the query that reaches this node - the whole (filtered) child result set
  * is always treated as a single group. A query WITH a GROUP BY clause is
  * instead handled entirely by GroupAggregatePlanNode (see its own docs) -
  * a separate node type, not a generalization of this one, since the two
- * cases differ fundamentally in row count (always exactly 1 here, vs 0-or-
- * more there) and in what a plain SELECT-list column even means (forbidden
- * here, allowed there only for a column that is itself a grouping key).
+ * cases differ fundamentally in row count (0-or-1 here, vs 0-or-more there)
+ * and in what a plain SELECT-list column even means (forbidden here,
+ * allowed there only for a column that is itself a grouping key).
  *
  * WHY Planner never places a SortPlanNode/ProjectionPlanNode/
- * LimitPlanNode around this node: with exactly one output row, ORDER BY/
+ * LimitPlanNode around this node: with at most one output row, ORDER BY/
  * LIMIT/OFFSET would be meaningless, and a SELECT-list that reached this
  * node is, by construction, already exactly the aggregate list (no
  * separate projection step is needed) - see SelectStatement::select_items'
  * docs for the PlanError Planner::plan_select_aggregate() raises if a
  * query tries to combine any of these with a whole-table aggregate query.
+ *
+ * ## HAVING (having_predicate non-null)
+ *
+ * `having_predicate` may reference aggregates that do NOT appear in
+ * `aggregates` at all (e.g. `SELECT 1 FROM t HAVING COUNT(*) > 5` never
+ * projects COUNT(*) but still needs its value to evaluate HAVING) - every
+ * AggregateExpr node `having_predicate`'s tree contains is captured in
+ * `having_aggregates`/`having_aggregate_nodes` (computed independently of,
+ * and not deduplicated against, `aggregates` - a deliberate simplicity
+ * tradeoff; the same logical aggregate may be computed twice if it
+ * appears in both places). AggregateExecutor finalizes every entry in
+ * `having_aggregates`, pairs each with the matching pointer in
+ * `having_aggregate_nodes` into the side table `ExprEvaluator`'s
+ * aggregate-value constructor parameter expects, and evaluates
+ * `having_predicate` against that - emitting the result row only if it
+ * evaluates to true.
  */
 struct AggregatePlanNode : PlanNode {
     /** @brief The aggregate functions to compute, in SELECT-list order. */
     std::vector<AggregateSpec> aggregates;
 
+    /** @brief HAVING clause expression, or nullptr if absent. May contain AggregateExpr nodes - see class docs' "HAVING" section. */
+    std::unique_ptr<Expr> having_predicate;
+
+    /** @brief Every aggregate having_predicate's tree references, in encounter order. Empty iff having_predicate is nullptr. Not deduplicated against `aggregates`. */
+    std::vector<AggregateSpec> having_aggregates;
+
+    /** @brief having_aggregates[i] is the finalized value of the AggregateExpr node at having_aggregate_nodes[i], a pointer INTO having_predicate's own owned tree. Same length as having_aggregates. */
+    std::vector<const AggregateExpr*> having_aggregate_nodes;
+
     /**
-     * @brief Constructs an AggregatePlanNode.
+     * @brief Constructs an AggregatePlanNode with no HAVING clause.
      *
      * @param schema The output schema: one column per entry in @p aggs,
      *        in order, named via each entry's display_name.
@@ -465,6 +498,19 @@ struct GroupSelectItem {
  * aggregate" docs). No ProjectionPlanNode is ever needed, for the same
  * reason as AggregatePlanNode: output_schema already matches the SELECT
  * list exactly.
+ *
+ * ## HAVING (having_predicate non-null)
+ *
+ * Filters OUT entire groups, evaluated once per group AFTER that group's
+ * select_items have already been finalized - mirrors AggregatePlanNode's
+ * "HAVING" docs exactly (same having_aggregates/having_aggregate_nodes
+ * shape, same node-pointer-identity resolution via ExprEvaluator, same
+ * "not deduplicated against select_items's aggregates" tradeoff), just
+ * applied per-group instead of once for the whole table. A group whose
+ * having_predicate evaluates to false contributes NO row to the output -
+ * this is a further, independent way a GroupAggregatePlanNode can have
+ * fewer output rows than it has groups (on top of the zero-groups-means-
+ * zero-rows case the class docs already describe).
  */
 struct GroupAggregatePlanNode : PlanNode {
     /** @brief GROUP BY column names, in SQL source order (as written, not necessarily in select_items' order). */
@@ -473,8 +519,17 @@ struct GroupAggregatePlanNode : PlanNode {
     /** @brief The output items, in SELECT-list order - may freely interleave plain columns and aggregate calls. */
     std::vector<GroupSelectItem> select_items;
 
+    /** @brief HAVING clause expression, or nullptr if absent. May contain AggregateExpr nodes - see class docs' "HAVING" section. */
+    std::unique_ptr<Expr> having_predicate;
+
+    /** @brief Every aggregate having_predicate's tree references, in encounter order. Empty iff having_predicate is nullptr. Not deduplicated against `select_items`. */
+    std::vector<AggregateSpec> having_aggregates;
+
+    /** @brief having_aggregates[i] is the finalized (per-group) value of the AggregateExpr node at having_aggregate_nodes[i], a pointer INTO having_predicate's own owned tree. Same length as having_aggregates. */
+    std::vector<const AggregateExpr*> having_aggregate_nodes;
+
     /**
-     * @brief Constructs a GroupAggregatePlanNode.
+     * @brief Constructs a GroupAggregatePlanNode with no HAVING clause.
      *
      * @param schema The output schema: one column per entry in @p items,
      *        in order, named per GroupSelectItem's docs.

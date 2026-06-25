@@ -130,7 +130,8 @@ private:
 /**
  * @brief Executes an AggregatePlanNode: computes COUNT/SUM/AVG/MIN/MAX over
  *        every row produced by its single child, collapsing them into
- *        exactly one output row.
+ *        exactly one output row - or, if plan_->having_predicate is
+ *        present and evaluates to false, zero output rows.
  *
  * Always has exactly one child executor (mirroring AggregatePlanNode always
  * having exactly one child in children[0]). Like SortExecutor, this is not
@@ -143,6 +144,21 @@ private:
  * this executor relies on, rather than re-implementing them), feeds every
  * child row to every accumulator via consume(), then calls finalize() on
  * each to build the single result row.
+ *
+ * ## HAVING (plan_->having_predicate non-null)
+ *
+ * Builds a SECOND, independent set of AggregateAccumulators - one per
+ * entry in plan_->having_aggregates (not deduplicated against
+ * plan_->aggregates, even if the same aggregate appears in both - see
+ * AggregatePlanNode's "HAVING" docs) - fed from the SAME child rows in the
+ * SAME pass. After finalizing both sets, pairs each having_aggregates[i]'s
+ * finalized Value with the pointer at plan_->having_aggregate_nodes[i]
+ * into a `vector<pair<const AggregateExpr*, Value>>`, constructs an
+ * ExprEvaluator over the (single) result row using the 3-argument
+ * constructor with that side table, and evaluates plan_->having_predicate.
+ * If it evaluates to false, has_emitted_ is set true immediately (so
+ * next() returns false right away, producing zero rows) instead of ever
+ * exposing result_.
  */
 class AggregateExecutor : public Executor {
 public:
@@ -160,19 +176,26 @@ public:
     AggregateExecutor(ExecutorContext* ctx, const AggregatePlanNode* plan, std::unique_ptr<Executor> child);
 
     /**
-     * @brief Exhausts the child and computes every AggregateSpec's final value.
+     * @brief Exhausts the child, computes every AggregateSpec's final
+     *        value, and applies HAVING if present.
      *
-     * Builds one AggregateAccumulator per entry in plan_->aggregates
-     * (reading each one's output type from plan_->output_schema at the
-     * matching index - never re-derived). Calls child_->init(), then
-     * repeatedly calls child_->next(), calling every accumulator's
-     * consume() on each row. Once the child is exhausted, calls every
-     * accumulator's finalize() (in plan_->aggregates order), builds the
-     * single result Tuple, and sets has_emitted_ = false so the first
-     * next() call returns it.
+     * Builds one AggregateAccumulator per entry in plan_->aggregates, plus
+     * (if plan_->having_predicate is non-null) one more per entry in
+     * plan_->having_aggregates (reading each one's output type from
+     * plan_->output_schema/the spec's own resolved type respectively -
+     * never re-derived). Calls child_->init(), then repeatedly calls
+     * child_->next(), calling every accumulator's (both sets') consume()
+     * on each row. Once the child is exhausted, calls every accumulator's
+     * finalize(), builds the single result Tuple from plan_->aggregates'
+     * accumulators, and - if plan_->having_predicate is non-null -
+     * evaluates it per this class's "HAVING" docs, setting has_emitted_ =
+     * true immediately (skipping the result row) if it evaluates to
+     * false. Otherwise sets has_emitted_ = false so the first next() call
+     * returns the result row.
      *
      * @throws ExecutionError if any accumulator's consume() or finalize()
-     *         throws (see AggregateAccumulator's docs).
+     *         throws (see AggregateAccumulator's docs), or if evaluating
+     *         plan_->having_predicate throws.
      */
     void init() override;
 

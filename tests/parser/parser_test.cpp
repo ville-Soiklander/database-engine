@@ -413,6 +413,90 @@ TEST(ParserSelectGroupBy, GroupByWithOrderByAndLimitParseTogether) {
     EXPECT_EQ(sel.limit, 5);
 }
 
+// ===========================================================================
+// SELECT HAVING
+// ===========================================================================
+
+TEST(ParserSelectHaving, SimpleAggregateComparison) {
+    auto stmt = parse_sql("SELECT dept, COUNT(*) FROM t GROUP BY dept HAVING COUNT(*) > 5;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+
+    ASSERT_NE(sel.having_clause, nullptr);
+    ASSERT_EQ(sel.having_clause->kind(), ExprKind::Binary);
+    auto& having_bin = static_cast<BinaryExpr&>(*sel.having_clause);
+    EXPECT_EQ(having_bin.op, BinaryOp::Gt);
+
+    ASSERT_EQ(having_bin.left->kind(), ExprKind::Aggregate);
+    auto& having_agg = static_cast<AggregateExpr&>(*having_bin.left);
+    EXPECT_EQ(having_agg.func, AggregateFunc::Count);
+    EXPECT_TRUE(having_agg.is_count_star);
+
+    ASSERT_EQ(having_bin.right->kind(), ExprKind::Literal);
+}
+
+TEST(ParserSelectHaving, WholeTableAggregateHaving) {
+    // HAVING is also syntactically legal without GROUP BY - the Parser does
+    // not check whether this combination is semantically meaningful.
+    auto stmt = parse_sql("SELECT COUNT(*) FROM t HAVING COUNT(*) > 100;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+
+    EXPECT_TRUE(sel.group_by.empty());
+    ASSERT_NE(sel.having_clause, nullptr);
+    EXPECT_EQ(sel.having_clause->kind(), ExprKind::Binary);
+}
+
+TEST(ParserSelectHaving, HavingReferencesAggregateNotInSelectList) {
+    // SELECT dept ... HAVING COUNT(*) > 2 - COUNT(*) never appears in
+    // select_items at all, only inside having_clause. The Parser does not
+    // care; this is purely a syntax-level test.
+    auto stmt = parse_sql("SELECT dept FROM t GROUP BY dept HAVING COUNT(*) > 2;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+
+    ASSERT_EQ(sel.select_items.size(), 1u);
+    EXPECT_EQ(sel.select_items[0].item_kind, SelectItemKind::Column);
+    EXPECT_EQ(sel.select_items[0].column_name, "dept");
+
+    ASSERT_NE(sel.having_clause, nullptr);
+    auto& having_bin = static_cast<BinaryExpr&>(*sel.having_clause);
+    ASSERT_EQ(having_bin.left->kind(), ExprKind::Aggregate);
+}
+
+TEST(ParserSelectHaving, PlainComparisonNoAggregateStillParses) {
+    // The parser does not validate semantics - a HAVING clause with no
+    // aggregate function at all still parses successfully.
+    auto stmt = parse_sql("SELECT dept FROM t GROUP BY dept HAVING dept = 'eng';");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+
+    ASSERT_NE(sel.having_clause, nullptr);
+    auto& having_bin = static_cast<BinaryExpr&>(*sel.having_clause);
+    EXPECT_EQ(having_bin.op, BinaryOp::Eq);
+    EXPECT_EQ(having_bin.left->kind(), ExprKind::ColumnRef);
+    EXPECT_EQ(having_bin.right->kind(), ExprKind::Literal);
+}
+
+TEST(ParserSelectHaving, HavingWithGroupByAndOrderByAndLimitParseTogether) {
+    auto stmt =
+        parse_sql("SELECT dept, COUNT(*) FROM t GROUP BY dept HAVING COUNT(*) > 1 ORDER BY dept LIMIT 5;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+
+    ASSERT_EQ(sel.group_by.size(), 1u);
+    ASSERT_NE(sel.having_clause, nullptr);
+    ASSERT_EQ(sel.order_by.size(), 1u);
+    EXPECT_EQ(sel.limit, 5);
+}
+
+TEST(ParserSelectHaving, NoHavingClauseIsNullptr) {
+    auto stmt = parse_sql("SELECT dept, COUNT(*) FROM t GROUP BY dept;");
+    ASSERT_NE(stmt, nullptr);
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    EXPECT_EQ(sel.having_clause, nullptr);
+}
+
 TEST(ParserSelectAggregateError, StarOnlyValidAfterCount) {
     expect_parse_error("SELECT SUM(*) FROM t;");
 }

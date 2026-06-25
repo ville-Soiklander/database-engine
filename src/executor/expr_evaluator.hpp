@@ -1,4 +1,6 @@
 #pragma once
+#include <utility>
+#include <vector>
 #include "catalog/catalog.hpp"
 #include "parser/ast.hpp"
 #include "storage/tuple.hpp"
@@ -50,7 +52,8 @@ int compare_values(const Value& a, const Value& b);
 class ExprEvaluator {
 public:
     /**
-     * @brief Binds this evaluator to one row.
+     * @brief Binds this evaluator to one row, with no aggregate-value
+     *        side table (the default, ordinary case).
      *
      * @param tuple  The current row, or nullptr if no row context exists
      *        (e.g. evaluating a constant expression with no column
@@ -62,34 +65,64 @@ public:
     ExprEvaluator(const Tuple* tuple, const Schema* schema);
 
     /**
+     * @brief Binds this evaluator to one row, ALSO supplying a side table
+     *        of precomputed aggregate values - for evaluating a HAVING
+     *        clause, whose expression tree may contain AggregateExpr
+     *        nodes (see SelectStatement::having_clause's docs for why).
+     *
+     * @param tuple  Same as the other constructor - typically a group's
+     *        representative row (for resolving any plain ColumnRefExpr
+     *        nodes HAVING also references, e.g. a GROUP BY column).
+     * @param schema Same as the other constructor.
+     * @param aggregate_values Pairs of (AggregateExpr node pointer, its
+     *        precomputed Value for the current row/group) - AggregateExecutor/
+     *        GroupAggregateExecutor build this once per row/group, by
+     *        finalizing each AggregateSpec in AggregatePlanNode::
+     *        having_aggregates/GroupAggregatePlanNode::having_aggregates
+     *        and pairing each result with the matching pointer in that
+     *        same node's having_aggregate_nodes (same index in both
+     *        vectors). Not owned; must outlive this evaluator. May be
+     *        nullptr (equivalent to the other constructor) if this
+     *        evaluator will never be asked to evaluate an AggregateExpr.
+     */
+    ExprEvaluator(const Tuple* tuple, const Schema* schema,
+                  const std::vector<std::pair<const AggregateExpr*, Value>>* aggregate_values);
+
+    /**
      * @brief Evaluates @p expr against the bound row and returns its value.
      *
      * @param expr The expression to evaluate (Literal, ColumnRef, Binary,
-     *        or Unary — see ast.hpp's ExprKind).
+     *        Unary, or - only if this evaluator was constructed with a
+     *        non-null aggregate_values side table - Aggregate; see
+     *        ast.hpp's ExprKind).
      *
      * @return The resulting Value. For a BinaryExpr using a comparison
      *         operator (Eq/Neq/Lt/Gt/Leq/Geq) or a UnaryExpr (Not), this
      *         is always a boolean Value. For And/Or, both operands must
-     *         themselves evaluate to boolean Values.
+     *         themselves evaluate to boolean Values. For an AggregateExpr
+     *         (only reachable with a non-null aggregate_values side
+     *         table), the precomputed Value paired with that exact node
+     *         pointer.
      *
      * @throws ExecutionError if expr is a ColumnRefExpr and this
      *         evaluator has no row context (tuple/schema are nullptr),
      *         if a referenced column name does not exist in the bound
      *         Schema, if a comparison's operands are not comparable (see
      *         compare_values), if And/Or/Not is applied to a non-boolean
-     *         operand, or if expr is an AggregateExpr - aggregate function
-     *         calls are never evaluated through this generic dispatcher;
-     *         only AggregateExecutor ever inspects an AggregateExpr
-     *         (specifically its `argument` sub-expression, which IS a
-     *         normal evaluate() call), so reaching this case here would
-     *         mean an AggregateExpr ended up somewhere other than
-     *         SelectStatement::aggregates, which should never happen.
+     *         operand, or if expr is an AggregateExpr and EITHER this
+     *         evaluator has no aggregate_values side table (constructed
+     *         via the other constructor, or this one with nullptr) OR
+     *         the side table has no entry whose pointer matches @p expr
+     *         exactly (would mean the caller's having_aggregate_nodes
+     *         bookkeeping is inconsistent with the tree being evaluated -
+     *         should never happen if the Planner built both correctly).
      */
     Value evaluate(const Expr& expr) const;
 
 private:
     const Tuple* tuple_;
     const Schema* schema_;
+    const std::vector<std::pair<const AggregateExpr*, Value>>* aggregate_values_;
 
     /** @brief Resolves a ColumnRefExpr to its Value in the bound row. */
     Value evaluate_column_ref(const ColumnRefExpr& expr) const;
@@ -99,6 +132,9 @@ private:
 
     /** @brief Evaluates a UnaryExpr (currently only NOT). */
     Value evaluate_unary(const UnaryExpr& expr) const;
+
+    /** @brief Resolves an AggregateExpr to its precomputed Value via aggregate_values_ (by node pointer identity). */
+    Value evaluate_aggregate(const AggregateExpr& expr) const;
 };
 
 }  // namespace minidb

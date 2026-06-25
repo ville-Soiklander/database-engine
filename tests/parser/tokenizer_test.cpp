@@ -89,6 +89,20 @@ TEST(TokenizerKeywords, GroupBy) {
     EXPECT_EQ(t[1].type, TokenType::BY);
 }
 
+TEST(TokenizerKeywords, Having) {
+    auto t = tok("HAVING");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::HAVING);
+    EXPECT_EQ(t[0].value, "HAVING");
+}
+
+TEST(TokenizerKeywords, HavingIsCaseInsensitive) {
+    auto t = tok("having");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::HAVING);
+    EXPECT_EQ(t[0].value, "HAVING");
+}
+
 TEST(TokenizerKeywords, DropIndex) {
     auto t = tok("DROP INDEX");
     ASSERT_EQ(t.size(), 2u);

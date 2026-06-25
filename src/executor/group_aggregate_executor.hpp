@@ -52,6 +52,20 @@ namespace minidb {
  * empty" case can never actually fire here - every group that exists has
  * at least one row by construction, so every accumulator created for that
  * group has consume() called on it at least once.
+ *
+ * ## HAVING (plan_->having_predicate non-null)
+ *
+ * Mirrors AggregateExecutor's "HAVING" docs exactly, just applied per
+ * group instead of once for the whole child: each group also gets one
+ * AggregateAccumulator per entry in plan_->having_aggregates (fed only
+ * that group's rows, alongside the group's regular select_items
+ * accumulators, in the same per-row loop), and after finalizing a group's
+ * row, the (AggregateExpr*, Value) side table built from
+ * having_aggregates/having_aggregate_nodes is used to evaluate
+ * plan_->having_predicate against that group's representative row (via
+ * the 3-argument ExprEvaluator constructor). A group whose
+ * having_predicate evaluates to false contributes NO row to result_rows_
+ * at all - it is simply skipped, not appended.
  */
 class GroupAggregateExecutor : public Executor {
 public:
@@ -71,18 +85,23 @@ public:
 
     /**
      * @brief Exhausts the child, partitions its rows into groups, and
-     *        computes every group's output row.
+     *        computes every group's output row (applying HAVING if
+     *        present).
      *
-     * Runs the grouping algorithm described in the class docs, then - for
+     * Runs the grouping algorithm described in the class docs (now also
+     * feeding every having_aggregates accumulator alongside each group's
+     * regular ones, if plan_->having_predicate is non-null), then - for
      * each group, in encounter order - finalizes every aggregate
      * accumulator and reads every plain-column item from the group's
-     * representative row, builds that group's result Tuple, and appends
-     * it to result_rows_. Sets cursor_ = 0 so the first next() call
-     * returns result_rows_[0] (if any groups exist at all).
+     * representative row, builds that group's result Tuple, and - per
+     * this class's "HAVING" docs - either appends it to result_rows_ or
+     * skips it entirely. Sets cursor_ = 0 so the first next() call
+     * returns result_rows_[0] (if any rows survived at all).
      *
-     * @throws ExecutionError if evaluating any group_by_columns entry or
-     *         any AggregateSpec's argument against any row throws (e.g. a
-     *         referenced column does not exist in the child's schema).
+     * @throws ExecutionError if evaluating any group_by_columns entry,
+     *         any AggregateSpec's argument, or plan_->having_predicate
+     *         against any row throws (e.g. a referenced column does not
+     *         exist in the child's schema).
      */
     void init() override;
 

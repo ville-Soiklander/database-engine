@@ -64,6 +64,7 @@ static const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
     {"ORDER",      TokenType::ORDER},
     {"BY",         TokenType::BY},
     {"GROUP",      TokenType::GROUP},
+    {"HAVING",     TokenType::HAVING},
     {"ASC",        TokenType::ASC},
     {"DESC",       TokenType::DESC},
     {"LIMIT",      TokenType::LIMIT},

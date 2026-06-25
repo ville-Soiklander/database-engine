@@ -986,6 +986,110 @@ TEST_F(QueryExecutorTest, AggregateNextAfterExhaustionKeepsReturningFalse) {
 }
 
 // ===========================================================================
+// AggregateExecutor HAVING
+//
+// Fixture rows unchanged: ages {30, 25, 35} -> COUNT(*) = 3.
+// ===========================================================================
+
+namespace {
+
+/** @brief Builds `COUNT(*) op literal` as a BinaryExpr whose left side is an AggregateExpr. */
+std::unique_ptr<BinaryExpr> make_having_count_star_cmp(BinaryOp op, int64_t literal) {
+    auto count_star = std::make_unique<AggregateExpr>(AggregateFunc::Count, /*count_star=*/true,
+                                                        /*dist=*/false, nullptr);
+    return std::make_unique<BinaryExpr>(std::move(count_star), op,
+                                         std::make_unique<LiteralExpr>(Value(literal, TypeId::BIGINT)));
+}
+
+}  // namespace
+
+TEST_F(QueryExecutorTest, WholeTableHavingTrueProducesOneRow) {
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_count_star_spec());
+    Schema out_schema(std::vector<Column>{Column("COUNT(*)", TypeId::BIGINT, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    // HAVING COUNT(*) > 1 - true, since there are 3 rows.
+    auto having_bin = make_having_count_star_cmp(BinaryOp::Gt, 1);
+    agg_plan.having_predicate = std::move(having_bin);
+    AggregateSpec having_spec = make_count_star_spec();
+    agg_plan.having_aggregates.push_back(std::move(having_spec));
+    agg_plan.having_aggregate_nodes.push_back(
+        static_cast<const AggregateExpr*>(static_cast<BinaryExpr*>(agg_plan.having_predicate.get())->left.get()));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&exec.output_schema(), 0).get_bigint(), 3);
+}
+
+TEST_F(QueryExecutorTest, WholeTableHavingFalseProducesZeroRows) {
+    // This is the key semantic: HAVING false on a whole-table aggregate
+    // query yields ZERO rows, not a row with some fallback value.
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_count_star_spec());
+    Schema out_schema(std::vector<Column>{Column("COUNT(*)", TypeId::BIGINT, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    // HAVING COUNT(*) > 100 - false, since there are only 3 rows.
+    auto having_bin = make_having_count_star_cmp(BinaryOp::Gt, 100);
+    agg_plan.having_predicate = std::move(having_bin);
+    AggregateSpec having_spec = make_count_star_spec();
+    agg_plan.having_aggregates.push_back(std::move(having_spec));
+    agg_plan.having_aggregate_nodes.push_back(
+        static_cast<const AggregateExpr*>(static_cast<BinaryExpr*>(agg_plan.having_predicate.get())->left.get()));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    EXPECT_EQ(rows.size(), 0u);
+
+    Tuple t;
+    EXPECT_FALSE(exec.next(&t));
+}
+
+TEST_F(QueryExecutorTest, HavingReferencingAggregateNotInSelectListStillFilters) {
+    // SELECT SUM(age) ... HAVING COUNT(*) > 100 - COUNT(*) is never
+    // projected (output_schema has only SUM(age)), but having_aggregates
+    // must still be computed and used to filter. Since COUNT(*) (3) is not
+    // > 100, this must produce zero rows.
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_col_spec(AggregateFunc::Sum, "age"));
+    Schema out_schema(std::vector<Column>{Column("SUM(age)", TypeId::BIGINT, true, false)});
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    auto having_bin = make_having_count_star_cmp(BinaryOp::Gt, 100);
+    agg_plan.having_predicate = std::move(having_bin);
+    AggregateSpec having_spec = make_count_star_spec();
+    agg_plan.having_aggregates.push_back(std::move(having_spec));
+    agg_plan.having_aggregate_nodes.push_back(
+        static_cast<const AggregateExpr*>(static_cast<BinaryExpr*>(agg_plan.having_predicate.get())->left.get()));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    EXPECT_EQ(rows.size(), 0u);
+
+    // Verify the output schema/column set has exactly one column
+    // (SUM(age)) - COUNT(*) is never exposed in the output.
+    EXPECT_EQ(exec.output_schema().get_column_count(), 1u);
+    EXPECT_EQ(exec.output_schema().get_column(0).name, "SUM(age)");
+}
+
+// ===========================================================================
 // GroupAggregateExecutor
 //
 // A separate "emp" table (dept, region, salary, role) is built per-test via
@@ -1337,4 +1441,154 @@ TEST_F(GroupAggregateExecutorTest, GroupByNextAfterExhaustionKeepsReturningFalse
     EXPECT_TRUE(exec.next(&t));
     EXPECT_FALSE(exec.next(&t));
     EXPECT_FALSE(exec.next(&t));
+}
+
+// ===========================================================================
+// GroupAggregateExecutor HAVING
+//
+// Reuses the same "emp" fixture: dept={Engineering: 2 rows (salaries 1000,
+// 2000), Sales: 2 rows (salaries 1500, 1500)}.
+// ===========================================================================
+
+namespace {
+
+/** @brief Builds `COUNT(*) op literal` as a BinaryExpr<AggregateExpr, LiteralExpr> for a GroupAggregatePlanNode's having_predicate. */
+std::unique_ptr<BinaryExpr> make_group_having_count_star_cmp(BinaryOp op, int64_t literal) {
+    auto count_star = std::make_unique<AggregateExpr>(AggregateFunc::Count, /*count_star=*/true,
+                                                        /*dist=*/false, nullptr);
+    return std::make_unique<BinaryExpr>(std::move(count_star), op,
+                                         std::make_unique<LiteralExpr>(Value(literal, TypeId::BIGINT)));
+}
+
+}  // namespace
+
+TEST_F(GroupAggregateExecutorTest, HavingFiltersOutGroupsNotMeetingCondition) {
+    // HAVING COUNT(*) > 2 - neither Engineering (2 rows) nor Sales (2 rows)
+    // satisfies this, so all groups must be filtered out.
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("dept"));
+    items.push_back(make_group_count_star_item());
+    Schema out_schema(std::vector<Column>{
+        Column("dept", /*length=*/20, true, false),
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    group_plan.having_predicate = make_group_having_count_star_cmp(BinaryOp::Gt, 2);
+    group_plan.having_aggregates.push_back(make_count_star_spec());
+    group_plan.having_aggregate_nodes.push_back(static_cast<const AggregateExpr*>(
+        static_cast<BinaryExpr*>(group_plan.having_predicate.get())->left.get()));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    EXPECT_EQ(rows.size(), 0u);
+}
+
+TEST_F(GroupAggregateExecutorTest, HavingKeepsOnlyGroupsMeetingCondition) {
+    // Add a third Engineering row so Engineering has 3 rows, Sales still 2.
+    // HAVING COUNT(*) > 2 must keep only Engineering.
+    TableHeap heap(bpm_.get(), emp_info_->first_page_id);
+    insert_emp_row(heap, "Engineering", "South", 3000, "Eng");
+
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("dept"));
+    items.push_back(make_group_count_star_item());
+    Schema out_schema(std::vector<Column>{
+        Column("dept", /*length=*/20, true, false),
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    group_plan.having_predicate = make_group_having_count_star_cmp(BinaryOp::Gt, 2);
+    group_plan.having_aggregates.push_back(make_count_star_spec());
+    group_plan.having_aggregate_nodes.push_back(static_cast<const AggregateExpr*>(
+        static_cast<BinaryExpr*>(group_plan.having_predicate.get())->left.get()));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&out_schema, 0).get_varchar(), "Engineering");
+    EXPECT_EQ(rows[0].get_value(&out_schema, 1).get_bigint(), 3);
+}
+
+TEST_F(GroupAggregateExecutorTest, HavingReferencingAggregateNotInSelectListStillFiltersAndIsNotExposed) {
+    // SELECT dept ... GROUP BY dept HAVING COUNT(*) > 2 - COUNT(*) is never
+    // projected (output_schema has only "dept"), but having_aggregates must
+    // still be computed and used to filter groups. Add a third Engineering
+    // row so only Engineering (3 rows) survives; Sales (2 rows) does not.
+    TableHeap heap(bpm_.get(), emp_info_->first_page_id);
+    insert_emp_row(heap, "Engineering", "South", 3000, "Eng");
+
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("dept"));
+    Schema out_schema(std::vector<Column>{
+        Column("dept", /*length=*/20, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    group_plan.having_predicate = make_group_having_count_star_cmp(BinaryOp::Gt, 2);
+    group_plan.having_aggregates.push_back(make_count_star_spec());
+    group_plan.having_aggregate_nodes.push_back(static_cast<const AggregateExpr*>(
+        static_cast<BinaryExpr*>(group_plan.having_predicate.get())->left.get()));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&out_schema, 0).get_varchar(), "Engineering");
+
+    // COUNT(*) must NOT be exposed anywhere in the output schema/row -
+    // output_schema has exactly one column ("dept").
+    EXPECT_EQ(exec.output_schema().get_column_count(), 1u);
+    EXPECT_EQ(exec.output_schema().get_column(0).name, "dept");
+}
+
+TEST_F(GroupAggregateExecutorTest, HavingCombinedWithWhereFilterAppliesBothStages) {
+    // WHERE salary > 1000 excludes the Engineering/1000/Eng row (leaving
+    // Engineering with 1 row, the Mgr/2000 one) and keeps both Sales rows
+    // (2 rows, both salary 1500). HAVING COUNT(*) > 1 then filters out
+    // Engineering (post-WHERE count 1) but keeps Sales (post-WHERE count 2)
+    // - proving WHERE (pre-grouping) and HAVING (post-grouping) both take
+    // effect, in the right order.
+    SeqScanPlanNode scan_plan(*emp_schema_, "emp");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    FilterPlanNode filter_plan(*emp_schema_, make_cmp("salary", BinaryOp::Gt, Value(int32_t{1000})));
+    auto filter = std::make_unique<FilterExecutor>(ctx_.get(), &filter_plan, std::move(scan));
+
+    std::vector<GroupSelectItem> items;
+    items.push_back(make_group_column_item("dept"));
+    items.push_back(make_group_count_star_item());
+    Schema out_schema(std::vector<Column>{
+        Column("dept", /*length=*/20, true, false),
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+    });
+    GroupAggregatePlanNode group_plan(out_schema, {"dept"}, std::move(items));
+
+    group_plan.having_predicate = make_group_having_count_star_cmp(BinaryOp::Gt, 1);
+    group_plan.having_aggregates.push_back(make_count_star_spec());
+    group_plan.having_aggregate_nodes.push_back(static_cast<const AggregateExpr*>(
+        static_cast<BinaryExpr*>(group_plan.having_predicate.get())->left.get()));
+
+    GroupAggregateExecutor exec(ctx_.get(), &group_plan, std::move(filter));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get_value(&out_schema, 0).get_varchar(), "Sales");
+    EXPECT_EQ(rows[0].get_value(&out_schema, 1).get_bigint(), 2);
 }
