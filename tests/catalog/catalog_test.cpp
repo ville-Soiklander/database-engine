@@ -92,7 +92,8 @@ protected:
      * @brief Builds a small multi-column schema used by several tests:
      *        INTEGER (4 bytes) + VARCHAR(50) (50 bytes) + BIGINT (8 bytes).
      *
-     * @return A Schema whose tuple_size() is 4 + 50 + 8 = 62 bytes.
+     * @return A Schema whose tuple_size() is 4 + 50 + 8 = 62 bytes of column
+     *         data, plus a 1-byte leading NULL bitmap (ceil(3/8) = 1) = 63.
      */
     static Schema make_sample_schema() {
         std::vector<Column> columns;
@@ -232,12 +233,13 @@ TEST_F(CatalogTest, FixedLengthThrowsOnInvalidType) {
 TEST_F(CatalogTest, SchemaTupleSizeAndColumnOffsets) {
     Schema schema = make_sample_schema();
 
-    // INTEGER (4) + VARCHAR(50) (50) + BIGINT (8) = 62.
-    EXPECT_EQ(schema.tuple_size(), 62u);
+    // INTEGER (4) + VARCHAR(50) (50) + BIGINT (8) = 62, plus a 1-byte leading
+    // NULL bitmap (ceil(3/8) = 1) = 63.
+    EXPECT_EQ(schema.tuple_size(), 63u);
 
-    EXPECT_EQ(schema.column_offset(0), 0u);    // id starts at 0
-    EXPECT_EQ(schema.column_offset(1), 4u);    // name starts after id (4 bytes)
-    EXPECT_EQ(schema.column_offset(2), 54u);   // created_at starts after id+name (4+50)
+    EXPECT_EQ(schema.column_offset(0), 1u);    // id starts after the 1-byte null bitmap
+    EXPECT_EQ(schema.column_offset(1), 5u);    // name starts after bitmap+id (1+4 bytes)
+    EXPECT_EQ(schema.column_offset(2), 55u);   // created_at starts after bitmap+id+name (1+4+50)
 
     // The last column's offset + its size equals the total tuple size.
     EXPECT_EQ(schema.column_offset(2) + schema.get_column(2).fixed_length(), schema.tuple_size());
@@ -280,7 +282,9 @@ TEST_F(CatalogTest, CreateTableSuccessReturnsPopulatedTableInfo) {
     ASSERT_NE(info, nullptr);
     EXPECT_EQ(info->name, "users");
     EXPECT_EQ(info->schema.get_column_count(), 3u);
-    EXPECT_EQ(info->schema.tuple_size(), 62u);
+    // Same 3-column schema as SchemaTupleSizeAndColumnOffsets: 62 bytes of
+    // column data + 1-byte leading NULL bitmap = 63.
+    EXPECT_EQ(info->schema.tuple_size(), 63u);
     // page_id 0 is reserved for the DiskManager's meta page, so any page
     // returned by new_page() (via allocate_page()) is >= 1.
     EXPECT_NE(info->first_page_id, INVALID_PAGE_ID);

@@ -263,35 +263,77 @@ struct Schema {
     explicit Schema(std::vector<Column> columns);
 
     /**
+     * @brief Returns the number of bytes reserved at the very start of
+     *        every tuple of this schema for a per-column NULL bitmap.
+     *
+     * One bit per column, in declaration order (bit `i % 8` of byte
+     * `i / 8` corresponds to `columns[i]`) - set iff that column's
+     * `Value::is_null()` was true when the `Tuple` was constructed (see
+     * `Tuple::Tuple(std::vector<Value>, const Schema*)`'s docs). Both
+     * `tuple_size()` and `column_offset()` already include this many
+     * bytes as a fixed prefix before any column's own data - this method
+     * exists separately so `Tuple`'s implementation can locate the
+     * bitmap itself (always at byte offset `0`, `null_bitmap_bytes()`
+     * bytes long) without duplicating the `(column_count + 7) / 8`
+     * arithmetic.
+     *
+     * WHY a separate bitmap rather than a sentinel value within each
+     * column's own fixed-width slot: every type's value space is fully
+     * used already (e.g. every 32-bit pattern is a meaningful INTEGER
+     * value) - there is no spare bit pattern to repurpose as "this is
+     * NULL" without ambiguity for at least one type. A bitmap is the
+     * standard, type-agnostic solution, and the only one that does not
+     * require auditing every `TypeId`'s value space individually.
+     *
+     * WHY this lives on `Schema` (computed from `columns.size()` alone)
+     * rather than being a fixed per-`Tuple` constant: the bitmap's size
+     * depends only on the column COUNT, identically for every `Tuple`
+     * built from a given `Schema` - exactly like `tuple_size()` and
+     * `column_offset()` themselves.
+     *
+     * @return `(columns.size() + 7) / 8` - `0` for an empty `columns`
+     *         vector (matching `tuple_size()`'s existing `0`-for-empty
+     *         behavior).
+     */
+    uint32_t null_bitmap_bytes() const;
+
+    /**
      * @brief Returns the total size in bytes of one tuple (row) under
-     *        this schema.
+     *        this schema, including the leading NULL bitmap.
      *
-     * Computed as the sum of `fixed_length()` over all columns in
-     * `columns`. The future Table Heap module uses this value to
-     * determine how many bytes to reserve for one row on a page.
+     * Computed as `null_bitmap_bytes()` plus the sum of `fixed_length()`
+     * over all columns in `columns`. The Table Heap module uses this
+     * value to determine how many bytes to reserve for one row on a page.
      *
-     * @return The sum of all columns' `fixed_length()` values. `0` if
-     *         `columns` is empty.
+     * @return `null_bitmap_bytes()` plus the sum of all columns'
+     *         `fixed_length()` values. `0` if `columns` is empty (an
+     *         empty schema needs a zero-byte bitmap too).
      */
     uint32_t tuple_size() const;
 
     /**
-     * @brief Returns the byte offset of column `col_idx` within a tuple.
+     * @brief Returns the byte offset of column `col_idx`'s OWN DATA
+     *        within a tuple (i.e. after the leading NULL bitmap - see
+     *        `null_bitmap_bytes()`).
      *
-     * The offset is the sum of `fixed_length()` over all columns *before*
-     * `col_idx` (i.e. `columns[0]` through `columns[col_idx - 1]`), so
-     * `column_offset(0) == 0` and, for the last column,
-     * `column_offset(columns.size() - 1) + get_column(columns.size() -
-     * 1).fixed_length() == tuple_size()`.
+     * The offset is `null_bitmap_bytes()` plus the sum of `fixed_length()`
+     * over all columns *before* `col_idx` (i.e. `columns[0]` through
+     * `columns[col_idx - 1]`), so `column_offset(0) == null_bitmap_bytes()`
+     * and, for the last column, `column_offset(columns.size() - 1) +
+     * get_column(columns.size() - 1).fixed_length() == tuple_size()`.
      *
-     * Used by the future Table Heap module to locate column `col_idx`'s
-     * bytes within a serialized tuple, given the tuple's start address.
+     * Used by the Table Heap module to locate column `col_idx`'s data
+     * bytes within a serialized tuple, given the tuple's start address -
+     * whether those bytes are MEANINGFUL for a given tuple (as opposed to
+     * stale/zeroed, because that column was NULL) is determined
+     * separately, via the bitmap at byte offset `0` - see
+     * `null_bitmap_bytes()`'s docs and `Tuple::get_value()`'s.
      *
      * @param col_idx Zero-based index of the column, in
      *        `[0, columns.size())`.
      *
-     * @return The byte offset of column `col_idx` from the start of a
-     *         tuple.
+     * @return The byte offset of column `col_idx`'s data from the start
+     *         of a tuple (already accounting for the leading bitmap).
      *
      * @throws std::out_of_range if `col_idx >= columns.size()`.
      */

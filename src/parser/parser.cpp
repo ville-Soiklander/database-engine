@@ -171,11 +171,11 @@ std::unique_ptr<SelectStatement> Parser::parse_select() {
     stmt->table = consume_identifier();
     stmt->table_alias = parse_optional_table_alias();
 
-    // Zero or more JOIN clauses, in source order. JOIN/INNER are the only
-    // two TokenTypes that can start one - any other token here ends the
-    // FROM/JOIN chain (WHERE, GROUP, ORDER, HAVING, LIMIT, SEMICOLON,
-    // EOF_TOKEN, ...).
-    while (peek_type() == TokenType::JOIN || peek_type() == TokenType::INNER) {
+    // Zero or more JOIN clauses, in source order. JOIN/INNER/LEFT are the
+    // only TokenTypes that can start one (LEFT for LEFT [OUTER] JOIN,
+    // Phase 4c-2a+) - any other token here ends the FROM/JOIN chain (WHERE,
+    // GROUP, ORDER, HAVING, LIMIT, SEMICOLON, EOF_TOKEN, ...).
+    while (peek_type() == TokenType::JOIN || peek_type() == TokenType::INNER || peek_type() == TokenType::LEFT) {
         stmt->joins.push_back(parse_join_clause());
     }
 
@@ -243,14 +243,22 @@ std::string Parser::parse_optional_table_alias() {
 }
 
 JoinClause Parser::parse_join_clause() {
-    // Caller has already peeked and confirmed the current token is JOIN or
-    // INNER - consume the optional INNER first (a no-op if not present),
-    // then the mandatory JOIN.
-    try_consume(TokenType::INNER);
-    consume(TokenType::JOIN);
-
+    // Caller has already peeked and confirmed the current token is JOIN,
+    // INNER, or LEFT. LEFT [OUTER] JOIN takes its own branch (OUTER is
+    // always optional after LEFT, mirroring how INNER is always optional
+    // before a bare JOIN); otherwise consume the optional INNER (a no-op if
+    // not present) followed by the mandatory JOIN, exactly as before.
     JoinClause clause;
-    clause.kind = JoinKind::Inner;
+    if (try_consume(TokenType::LEFT)) {
+        clause.kind = JoinKind::LeftOuter;
+        try_consume(TokenType::OUTER);
+        consume(TokenType::JOIN);
+    } else {
+        try_consume(TokenType::INNER);
+        consume(TokenType::JOIN);
+        clause.kind = JoinKind::Inner;
+    }
+
     clause.table_name = consume_identifier();
     clause.table_alias = parse_optional_table_alias();
 

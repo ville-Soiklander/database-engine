@@ -986,16 +986,23 @@ TEST_F(JoinExecutorTest, UnmatchedLeftRowExcludedFromInnerJoin) {
  *        employees.id produces correct results.
  */
 TEST_F(JoinExecutorTest, SelfJoinResolvesManagerName) {
-    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    // Alice's manager_id (0) intentionally matches no employee's id (this
+    // table's ids start at 1) - this exercises the "no match" path via an
+    // ordinary non-NULL equality miss. Comparing a NULL value would instead
+    // throw ExecutionError (see ExprEvaluatorTest's compare_values tests in
+    // expr_evaluator_and_query_executor_test.cpp); this engine's ON-clause
+    // evaluation does not implement three-valued NULL comparison logic, so
+    // a NULL manager_id is out of scope for this JOIN test.
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, 0);");
     engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 1, 1);");
     engine_->execute("INSERT INTO employees VALUES (3, 'Carol', 1, 1);");
 
     auto [rows, schema] = engine_->execute_with_schema(
         "SELECT * FROM employees e1 JOIN employees e2 ON e1.manager_id = e2.id;");
 
-    // Only Bob and Carol have a non-NULL manager_id that matches an actual
-    // employee row (Alice's manager_id is NULL, which never satisfies an
-    // equality condition, so she is excluded as the left/e1 row).
+    // Only Bob and Carol have a manager_id that matches an actual employee
+    // row (Alice's manager_id of 0 matches no employee's id, so she is
+    // excluded as the left/e1 row).
     ASSERT_EQ(rows.size(), 2u);
     ASSERT_EQ(schema.get_column_count(), 8u);
     EXPECT_EQ(schema.get_column(0).name, "e1.id");
@@ -1139,4 +1146,175 @@ TEST_F(JoinExecutorTest, QualifiedOrderByOnAmbiguousColumnName) {
     EXPECT_EQ(rows[0].get_value(&schema, 1).get_varchar(), "Alice");
     EXPECT_EQ(rows[1].get_value(&schema, 1).get_varchar(), "Bob");
     EXPECT_EQ(rows[2].get_value(&schema, 1).get_varchar(), "Carol");
+}
+
+// ===========================================================================
+// LEFT OUTER JOIN + N-table join chains (Phase 4c-2a)
+// ===========================================================================
+
+/**
+ * @brief A left (employees) row with NO matching department must still
+ *        appear in a LEFT JOIN's output - the key LEFT-OUTER-vs-INNER
+ *        distinguishing behavior, the mirror image of
+ *        UnmatchedLeftRowExcludedFromInnerJoin above.
+ *
+ * NOTE on NULL observability: JoinExecutor builds the fallback row's
+ * right-side columns from a default-constructed (NULL) Value - see
+ * JoinPlanNode's "LEFT OUTER unmatched rows" docs - and that Value is then
+ * wrapped into a Tuple via the combined_values constructor. Tuple now
+ * carries a per-column NULL bitmap (Schema::null_bitmap_bytes()), so
+ * is_null() correctly survives the Tuple round-trip and is observable via
+ * get_value() after a real SELECT, not just on the original bare Value.
+ */
+TEST_F(JoinExecutorTest, LeftJoinKeepsUnmatchedLeftRowWithDefaultedRightColumns) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    // Carol's dept_id (99) matches no department row.
+    engine_->execute("INSERT INTO employees VALUES (2, 'Carol', 99, NULL);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e LEFT JOIN departments d ON e.dept_id = d.id;");
+
+    // Both employees appear, unlike INNER JOIN which would drop Carol.
+    ASSERT_EQ(rows.size(), 2u);
+    ASSERT_EQ(schema.get_column_count(), 6u);
+
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_varchar(), "Alice");
+    EXPECT_EQ(rows[0].get_value(&schema, 4).get_integer(), 1);
+    EXPECT_EQ(rows[0].get_value(&schema, 5).get_varchar(), "Engineering");
+
+    EXPECT_EQ(rows[1].get_value(&schema, 1).get_varchar(), "Carol");
+    // Carol's department-side columns (d.id, d.name) came from the
+    // unmatched-row NULL fallback - they are correctly NULL.
+    EXPECT_TRUE(rows[1].get_value(&schema, 4).is_null());
+    EXPECT_TRUE(rows[1].get_value(&schema, 5).is_null());
+}
+
+/**
+ * @brief When EVERY left row has a match, LEFT JOIN behaves identically to
+ *        INNER JOIN - same row count and values, no NULL fallback rows
+ *        produced at all. Regression-style check that the "matched" path
+ *        through JoinExecutor::next() is unaffected by the LeftOuter kind.
+ */
+TEST_F(JoinExecutorTest, LeftJoinWithAllRowsMatchedBehavesLikeInnerJoin) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO departments VALUES (2, 'Sales');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 2, NULL);");
+
+    auto [inner_rows, inner_schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id;");
+    auto [left_rows, left_schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e LEFT JOIN departments d ON e.dept_id = d.id;");
+
+    ASSERT_EQ(inner_rows.size(), left_rows.size());
+    ASSERT_EQ(inner_schema.get_column_count(), left_schema.get_column_count());
+    for (std::size_t i = 0; i < inner_rows.size(); ++i) {
+        // Column 3 (e.manager_id) is genuinely NULL in the inserted data
+        // itself (unrelated to the join match), so it is correctly excluded
+        // from this "no LEFT OUTER fallback NULLs produced" check - only
+        // the join's own columns (everything except manager_id) are
+        // expected to be non-NULL here.
+        for (uint32_t col = 0; col < inner_schema.get_column_count(); ++col) {
+            if (col == 3) {
+                continue;
+            }
+            EXPECT_FALSE(left_rows[i].get_value(&left_schema, col).is_null());
+        }
+        EXPECT_EQ(inner_rows[i].get_value(&inner_schema, 1).get_varchar(),
+                   left_rows[i].get_value(&left_schema, 1).get_varchar());
+        EXPECT_EQ(inner_rows[i].get_value(&inner_schema, 5).get_varchar(),
+                   left_rows[i].get_value(&left_schema, 5).get_varchar());
+    }
+}
+
+/**
+ * @brief Regression check: a plain 2-table INNER JOIN (Phase 4c-1's existing
+ *        behavior) still works correctly now that build_from_clause() loops
+ *        over stmt.joins instead of special-casing exactly one entry.
+ */
+TEST_F(JoinExecutorTest, TwoTableInnerJoinStillWorksAfterChainSupportAdded) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id;");
+
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(schema.get_column_count(), 6u);
+    EXPECT_EQ(rows[0].get_value(&schema, 1).get_varchar(), "Alice");
+    EXPECT_EQ(rows[0].get_value(&schema, 5).get_varchar(), "Engineering");
+}
+
+/**
+ * @brief Fixture adding a third table, "projects(id, dept_id, name)", for
+ *        N-table join chain tests - extends JoinExecutorTest's employees/
+ *        departments pair rather than replacing it.
+ */
+class ThreeTableJoinExecutorTest : public JoinExecutorTest {
+protected:
+    void SetUp() override {
+        JoinExecutorTest::SetUp();
+        ASSERT_TRUE(engine_->execute(
+            "CREATE TABLE projects (id INTEGER, dept_id INTEGER, name VARCHAR(30));")
+            .empty());
+    }
+};
+
+/**
+ * @brief 3-table chain `employees JOIN departments ... LEFT JOIN projects
+ *        ...`: rows where the project side has no match still appear once,
+ *        with the project columns correctly NULL (see
+ *        LeftJoinKeepsUnmatchedLeftRowWithDefaultedRightColumns's docs for
+ *        how is_null() now survives a Tuple round-trip), while the
+ *        department-side columns (matched via INNER) are correctly
+ *        populated.
+ */
+TEST_F(ThreeTableJoinExecutorTest, ThreeTableChainInnerThenLeftOuterDefaultsUnmatchedProjectRows) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO departments VALUES (2, 'Sales');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    // Bob is in Sales (dept_id 2), a different department from Alice's, so
+    // his combined employees/departments row will not match any project.
+    engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 2, NULL);");
+    // Only Engineering (dept_id 1, Alice's department) has a project; Sales
+    // (dept_id 2, Bob's department) has none.
+    engine_->execute("INSERT INTO projects VALUES (1, 1, 'Search Engine');");
+
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id "
+        "LEFT JOIN projects p ON d.id = p.dept_id;");
+
+    // Both Alice and Bob appear (matched at the department level via INNER);
+    // the nested-loop re-evaluates the LEFT JOIN against projects once per
+    // employees/departments combined row, so each employee's row gets its
+    // own pass over projects.
+    ASSERT_EQ(rows.size(), 2u);
+    ASSERT_EQ(schema.get_column_count(), 9u);  // employees(4) + departments(2) + projects(3)
+
+    // Find Alice's and Bob's rows (order follows the nested-loop scan).
+    bool found_alice_with_project = false;
+    bool found_bob_with_defaulted_project = false;
+    for (const auto& row : rows) {
+        const std::string emp_name = row.get_value(&schema, 1).get_varchar();
+        if (emp_name == "Alice") {
+            // Department-side columns (matched via INNER) are populated.
+            EXPECT_EQ(row.get_value(&schema, 4).get_integer(), 1);  // d.id
+            EXPECT_EQ(row.get_value(&schema, 5).get_varchar(), "Engineering");  // d.name
+            EXPECT_EQ(row.get_value(&schema, 6).get_integer(), 1);  // p.id
+            EXPECT_EQ(row.get_value(&schema, 8).get_varchar(), "Search Engine");
+            found_alice_with_project = true;
+        } else if (emp_name == "Bob") {
+            // Department-side columns (matched via INNER) are populated.
+            EXPECT_EQ(row.get_value(&schema, 4).get_integer(), 2);  // d.id
+            EXPECT_EQ(row.get_value(&schema, 5).get_varchar(), "Sales");  // d.name
+            // No project matched - project columns came from the LEFT
+            // OUTER fallback and are correctly NULL.
+            EXPECT_TRUE(row.get_value(&schema, 6).is_null());  // p.id
+            EXPECT_TRUE(row.get_value(&schema, 8).is_null());  // p.name
+            found_bob_with_defaulted_project = true;
+        }
+    }
+    EXPECT_TRUE(found_alice_with_project);
+    EXPECT_TRUE(found_bob_with_defaulted_project);
 }

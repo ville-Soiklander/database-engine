@@ -61,6 +61,8 @@ static const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
     {"ON",         TokenType::ON},
     {"JOIN",       TokenType::JOIN},
     {"INNER",      TokenType::INNER},
+    {"LEFT",       TokenType::LEFT},
+    {"OUTER",      TokenType::OUTER},
     {"AS",         TokenType::AS},
 
     // Clause keywords

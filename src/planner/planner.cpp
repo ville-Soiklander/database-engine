@@ -381,67 +381,83 @@ std::unique_ptr<PlanNode> Planner::build_from_clause(const SelectStatement& stmt
         return std::make_unique<SeqScanPlanNode>(table_info->schema, stmt.table);
     }
 
-    // Phase 4c-1 is capped at exactly 2 tables: stmt.table plus at most one
-    // JoinClause. A chain of 2+ JoinClause entries (3+ tables total) is
-    // Phase 4c-2's job.
-    if (stmt.joins.size() > 1) {
-        throw PlanError("JOIN chains of more than 2 tables are not yet supported");
-    }
+    // Phase 4c-2a+: any number of JoinClause entries (a left-deep chain of
+    // arbitrary length) is supported - the Phase 4c-1 cap of exactly one
+    // JoinClause has been lifted.
 
     // 1. Compute every table's effective name (table_alias if non-empty,
     //    else the real table name) and reject duplicates up front, before
     //    any Catalog lookup or Schema construction happens.
-    const std::string from_effective_name = stmt.table_alias.empty() ? stmt.table : stmt.table_alias;
-    const JoinClause& join = stmt.joins[0];
-    const std::string join_effective_name = join.table_alias.empty() ? join.table_name : join.table_alias;
-
-    if (from_effective_name == join_effective_name) {
-        throw PlanError("duplicate table alias '" + from_effective_name + "'");
+    std::vector<std::string> effective_names;
+    effective_names.reserve(stmt.joins.size() + 1);
+    effective_names.push_back(stmt.table_alias.empty() ? stmt.table : stmt.table_alias);
+    for (const JoinClause& join : stmt.joins) {
+        effective_names.push_back(join.table_alias.empty() ? join.table_name : join.table_alias);
+    }
+    for (std::size_t i = 0; i < effective_names.size(); ++i) {
+        for (std::size_t j = i + 1; j < effective_names.size(); ++j) {
+            if (effective_names[i] == effective_names[j]) {
+                throw PlanError("duplicate table alias '" + effective_names[i] + "'");
+            }
+        }
     }
 
-    // 2. Resolve each table's Catalog schema and build its alias-qualified
+    // 2. Resolve stmt.table's Catalog schema and build its alias-qualified
     //    leaf scan - see build_alias_qualified_schema()'s docs for the
-    //    renaming rule this applies.
+    //    renaming rule this applies. This becomes the running left-deep
+    //    chain's initial subtree, before any JoinPlanNode is built.
     TableInfo* from_table_info = resolve_table(stmt.table);
-    TableInfo* join_table_info = resolve_table(join.table_name);
+    Schema from_scan_schema = build_alias_qualified_schema(*from_table_info, effective_names[0]);
+    std::unique_ptr<PlanNode> chain = std::make_unique<SeqScanPlanNode>(std::move(from_scan_schema), stmt.table);
 
-    Schema from_scan_schema = build_alias_qualified_schema(*from_table_info, from_effective_name);
-    Schema join_scan_schema = build_alias_qualified_schema(*join_table_info, join_effective_name);
+    // 3. Fold in one JoinPlanNode per stmt.joins entry, left-deep: the
+    //    running `chain` so far becomes children[0], and this entry's own
+    //    alias-qualified scan becomes children[1] - see build_from_clause()'s
+    //    docs (planner.hpp) for the exact shape this builds.
+    for (std::size_t idx = 0; idx < stmt.joins.size(); ++idx) {
+        const JoinClause& join = stmt.joins[idx];
+        const std::string& join_effective_name = effective_names[idx + 1];
 
-    auto left_scan = std::make_unique<SeqScanPlanNode>(std::move(from_scan_schema), stmt.table);
-    auto right_scan = std::make_unique<SeqScanPlanNode>(std::move(join_scan_schema), join.table_name);
+        TableInfo* join_table_info = resolve_table(join.table_name);
+        Schema join_scan_schema = build_alias_qualified_schema(*join_table_info, join_effective_name);
+        auto right_scan = std::make_unique<SeqScanPlanNode>(std::move(join_scan_schema), join.table_name);
 
-    // 3. Concatenate both scans' columns, in order, into the JoinPlanNode's
-    //    own output_schema - JoinPlanNode itself never renames anything,
-    //    only concatenates already-alias-qualified schemas (see its docs).
-    std::vector<Column> combined_columns;
-    combined_columns.reserve(left_scan->output_schema.columns.size() + right_scan->output_schema.columns.size());
-    for (const Column& column : left_scan->output_schema.columns) {
-        combined_columns.push_back(column);
+        // Concatenate the running chain's columns, in order, followed by
+        // this step's right scan's columns, into the new JoinPlanNode's own
+        // output_schema - JoinPlanNode itself never renames anything, only
+        // concatenates already-alias-qualified schemas (see its docs).
+        std::vector<Column> combined_columns;
+        combined_columns.reserve(chain->output_schema.columns.size() + right_scan->output_schema.columns.size());
+        for (const Column& column : chain->output_schema.columns) {
+            combined_columns.push_back(column);
+        }
+        for (const Column& column : right_scan->output_schema.columns) {
+            combined_columns.push_back(column);
+        }
+        Schema join_output_schema(std::move(combined_columns));
+
+        auto join_node = std::make_unique<JoinPlanNode>(std::move(join_output_schema), join.kind,
+                                                         clone_expr(*join.on_condition));
+        join_node->children.push_back(std::move(chain));
+        join_node->children.push_back(std::move(right_scan));
+
+        // Validate every column reference inside the (cloned) ON condition
+        // against THIS JoinPlanNode's own already-built output_schema - an
+        // ON condition may reference any table joined up to and including
+        // this step, but not a table introduced by a later JoinClause (it
+        // does not exist yet at this point in the chain). The lambda
+        // forwards each (table_name, column_name) pair found to
+        // check_column_resolves_or_throw() - see validate_columns_in_expr()'s
+        // own docs for why this indirection is needed.
+        const JoinPlanNode& join_node_ref = *join_node;
+        validate_columns_in_expr(*join_node->on_condition, [this, &join_node_ref](const std::string& t, const std::string& c) {
+            check_column_resolves_or_throw(join_node_ref, t, c);
+        });
+
+        chain = std::move(join_node);
     }
-    for (const Column& column : right_scan->output_schema.columns) {
-        combined_columns.push_back(column);
-    }
-    Schema join_output_schema(std::move(combined_columns));
 
-    auto join_node = std::make_unique<JoinPlanNode>(std::move(join_output_schema), join.kind,
-                                                     clone_expr(*join.on_condition));
-    join_node->children.push_back(std::move(left_scan));
-    join_node->children.push_back(std::move(right_scan));
-
-    // Validate every column reference inside the (cloned) ON condition
-    // against THIS JoinPlanNode's own already-built output_schema - an ON
-    // condition may reference any table joined up to and including this
-    // step (both stmt.table and join.table_name, in this single-JOIN-clause
-    // phase). The lambda forwards each (table_name, column_name) pair found
-    // to check_column_resolves_or_throw() - see validate_columns_in_expr()'s
-    // own docs for why this indirection is needed.
-    const JoinPlanNode& join_node_ref = *join_node;
-    validate_columns_in_expr(*join_node->on_condition, [this, &join_node_ref](const std::string& t, const std::string& c) {
-        check_column_resolves_or_throw(join_node_ref, t, c);
-    });
-
-    return join_node;
+    return chain;
 }
 
 // ===========================================================================

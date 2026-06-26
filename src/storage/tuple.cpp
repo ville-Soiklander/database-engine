@@ -35,7 +35,23 @@ Tuple::Tuple(std::vector<Value> values, const Schema* schema) {
 
     // Allocate the tuple buffer and zero-initialise it so that NULL values
     // (whose serialize_to() is a no-op) leave clean zero bytes in the slot.
+    // tuple_size() already includes the leading null_bitmap_bytes() prefix,
+    // so this allocation has room for both the bitmap and every column's data.
     data_.resize(schema->tuple_size(), '\0');
+
+    // Mark every NULL column's bit in the leading bitmap BEFORE serializing
+    // any column data. WHY a separate pass rather than folding this into the
+    // loop below: it keeps the "is this column NULL" decision and the
+    // "write this column's bytes" decision independent, mirroring how
+    // get_value() later checks the bitmap bit first, without ever looking at
+    // the (possibly meaningless, for a NULL column) data bytes. data_ is
+    // already zero-initialized above, so "not null" is simply the default
+    // (bit left at 0) - only NULL columns need an explicit bit set here.
+    for (uint32_t i = 0; i < schema->get_column_count(); ++i) {
+        if (values[i].is_null()) {
+            data_[i / 8] |= static_cast<char>(1u << (i % 8));
+        }
+    }
 
     // Serialize each column value into its fixed-width slot.
     for (uint32_t i = 0; i < schema->get_column_count(); ++i) {
@@ -53,6 +69,15 @@ Value Tuple::get_value(const Schema* schema, uint32_t col_idx) const {
     // get_column() throws std::out_of_range when col_idx is out of bounds,
     // satisfying the documented contract without a separate check here.
     const Column& col = schema->get_column(col_idx);
+
+    // Check the leading NULL bitmap FIRST. If this column's bit is set, its
+    // data bytes were never written by a meaningful serialize_to() call (a
+    // NULL Value's serialize_to() is a no-op) - so we must not attempt to
+    // deserialize them, and instead return a fresh NULL Value directly.
+    if (data_[col_idx / 8] & static_cast<char>(1u << (col_idx % 8))) {
+        return Value();
+    }
+
     return Value::deserialize_from(
         data_.data() + schema->column_offset(col_idx),
         col.type,

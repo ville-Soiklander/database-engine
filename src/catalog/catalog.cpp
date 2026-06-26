@@ -324,11 +324,18 @@ Schema::Schema(std::vector<Column> columns) : columns(std::move(columns)) {
     // is stored in a TableInfo.
 }
 
+uint32_t Schema::null_bitmap_bytes() const {
+    // One bit per column, rounded up to the nearest whole byte. Returns 0
+    // for an empty columns vector (ceil(0/8) == 0), matching tuple_size()'s
+    // existing 0-for-empty behavior.
+    return (static_cast<uint32_t>(columns.size()) + 7) / 8;
+}
+
 uint32_t Schema::tuple_size() const {
-    // Sum of every column's fixed_length(). Returns 0 for an empty
-    // columns vector, which is the natural result of summing over zero
-    // elements.
-    uint32_t total = 0;
+    // Start with the leading NULL bitmap's byte size, then add every
+    // column's fixed_length(). Returns 0 for an empty columns vector
+    // (null_bitmap_bytes() is also 0 in that case).
+    uint32_t total = null_bitmap_bytes();
     for (const Column& column : columns) {
         total += column.fixed_length();
     }
@@ -344,9 +351,10 @@ uint32_t Schema::column_offset(uint32_t col_idx) const {
         throw std::out_of_range("Schema::column_offset: col_idx out of range");
     }
 
-    // The offset of column col_idx is the sum of fixed_length() over all
-    // columns strictly before it - columns[0] starts at offset 0.
-    uint32_t offset = 0;
+    // Column data starts after the leading NULL bitmap; the offset of
+    // column col_idx is the bitmap size plus the sum of fixed_length() over
+    // all columns strictly before it.
+    uint32_t offset = null_bitmap_bytes();
     for (uint32_t i = 0; i < col_idx; ++i) {
         offset += columns[i].fixed_length();
     }

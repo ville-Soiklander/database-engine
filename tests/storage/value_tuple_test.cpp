@@ -272,7 +272,8 @@ TEST(TupleBasic, SingleBoolColumn) {
     Schema schema({Column("flag", TypeId::BOOLEAN, /*nullable=*/false,
                            /*primary_key=*/false)});
     Tuple t({Value(true)}, &schema);
-    EXPECT_EQ(t.get_length(), 1u);
+    // 1-byte leading NULL bitmap (ceil(1/8) = 1) + 1-byte BOOLEAN = 2.
+    EXPECT_EQ(t.get_length(), 2u);
     Value v = t.get_value(&schema, 0);
     EXPECT_FALSE(v.is_null());
     EXPECT_EQ(v.get_boolean(), true);
@@ -281,7 +282,8 @@ TEST(TupleBasic, SingleBoolColumn) {
 TEST(TupleBasic, SingleIntColumn) {
     Schema schema({Column("id", TypeId::INTEGER, false, true)});
     Tuple t({Value(int32_t{42})}, &schema);
-    EXPECT_EQ(t.get_length(), 4u);
+    // 1-byte leading NULL bitmap (ceil(1/8) = 1) + 4-byte INTEGER = 5.
+    EXPECT_EQ(t.get_length(), 5u);
     Value v = t.get_value(&schema, 0);
     EXPECT_EQ(v.get_integer(), 42);
 }
@@ -368,21 +370,19 @@ TEST(TupleSerialization, MultiColumnGetValue) {
 // ===========================================================================
 
 TEST(TupleMixed, NullValueInTuple) {
-    // A NULL value serializes as zero bytes; those zero bytes deserialize
-    // back as 0 / false / empty — the null flag is not persisted in the
-    // fixed-layout format (NULL semantics are handled at a higher layer).
-    // Here we verify that serialize_to does not crash for a null Value and
-    // that the slot bytes remain zero-initialised.
+    // The leading per-column NULL bitmap (see Schema::null_bitmap_bytes()
+    // and Tuple::Tuple(vector<Value>, Schema*)) correctly preserves NULL
+    // across a Tuple round-trip: get_value() checks the bitmap bit before
+    // ever attempting to deserialize the (in this case meaningless, never
+    // written) data bytes, so a NULL Value comes back out as NULL.
     Schema schema({Column("val", TypeId::INTEGER, true, false)});
 
-    // NULL Value: is_null() == true, serialize_to is a no-op.
+    // NULL Value: is_null() == true, serialize_to is a no-op, but the
+    // constructor sets this column's bit in the leading bitmap.
     Tuple t({Value()}, &schema);
 
-    // The raw byte slot should be all zeros.
-    ASSERT_NE(t.get_data(), nullptr);
-    int32_t raw = 0;
-    std::memcpy(&raw, t.get_data(), sizeof(int32_t));
-    EXPECT_EQ(raw, 0);
+    Value v = t.get_value(&schema, 0);
+    EXPECT_TRUE(v.is_null());
 }
 
 TEST(TupleMixed, VarcharPaddingInTuple) {
@@ -392,8 +392,9 @@ TEST(TupleMixed, VarcharPaddingInTuple) {
 
     Tuple t({Value(std::string{"hello"})}, &schema);
 
-    // get_length() should equal schema tuple_size (20 bytes for VARCHAR(20)).
-    EXPECT_EQ(t.get_length(), 20u);
+    // get_length() should equal schema tuple_size: 1-byte leading NULL
+    // bitmap (ceil(1/8) = 1) + 20 bytes for VARCHAR(20) = 21.
+    EXPECT_EQ(t.get_length(), 21u);
 
     Value v = t.get_value(&schema, 0);
     EXPECT_EQ(v.get_varchar(), "hello");

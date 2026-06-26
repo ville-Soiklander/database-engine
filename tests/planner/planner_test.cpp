@@ -1257,12 +1257,79 @@ TEST_F(PlannerTest, JoinWithGroupByAndHavingPlansSuccessfully) {
     EXPECT_EQ(grp.group_by_columns[0], "e.dept_id");
 }
 
-// A JOIN chain of 2+ JoinClause entries (3+ tables) must raise PlanError -
-// out of scope for Phase 4c-1.
-TEST_F(PlannerTest, ThreeTableJoinChainThrows) {
+// Phase 4c-2a: a JOIN chain of 2+ JoinClause entries (3+ tables) now builds
+// successfully - the previous Phase 4c-1 cap of exactly one JoinClause has
+// been lifted. The resulting tree is left-deep: the outermost JoinPlanNode's
+// children[0] is itself a JoinPlanNode (the first two tables), children[1]
+// is the third table's scan.
+TEST_F(PlannerTest, ThreeTableJoinChainBuildsLeftDeep) {
     auto stmt = parse_sql(
         "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id "
         "JOIN departments d2 ON d.id = d2.id;");
     ASSERT_NE(stmt, nullptr);
-    EXPECT_THROW(planner_->plan(*stmt), PlanError);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Join);
+    auto& outer_join = static_cast<JoinPlanNode&>(*plan);
+    EXPECT_EQ(outer_join.kind, JoinKind::Inner);
+
+    ASSERT_EQ(outer_join.children.size(), 2u);
+    EXPECT_EQ(outer_join.children[0]->type(), PlanNodeType::Join);
+    EXPECT_EQ(outer_join.children[1]->type(), PlanNodeType::SeqScan);
+
+    auto& inner_join = static_cast<JoinPlanNode&>(*outer_join.children[0]);
+    EXPECT_EQ(inner_join.kind, JoinKind::Inner);
+    ASSERT_EQ(inner_join.children.size(), 2u);
+    EXPECT_EQ(inner_join.children[0]->type(), PlanNodeType::SeqScan);
+    EXPECT_EQ(inner_join.children[1]->type(), PlanNodeType::SeqScan);
+
+    // Combined schema: employees(4) + departments(2) + departments(2) = 8.
+    ASSERT_EQ(outer_join.output_schema.get_column_count(), 8u);
+    EXPECT_EQ(outer_join.output_schema.get_column(0).name, "e.id");
+    EXPECT_EQ(outer_join.output_schema.get_column(4).name, "d.id");
+    EXPECT_EQ(outer_join.output_schema.get_column(6).name, "d2.id");
+}
+
+// A 2-table LEFT JOIN builds a single JoinPlanNode with kind == LeftOuter.
+TEST_F(PlannerTest, TwoTableLeftJoinBuildsLeftOuterKind) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e LEFT JOIN departments d ON e.dept_id = d.id;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Join);
+    auto& join = static_cast<JoinPlanNode&>(*plan);
+    EXPECT_EQ(join.kind, JoinKind::LeftOuter);
+    ASSERT_EQ(join.output_schema.get_column_count(), 6u);
+}
+
+// LEFT OUTER JOIN (with explicit OUTER keyword) builds identically to a bare
+// LEFT JOIN.
+TEST_F(PlannerTest, TwoTableLeftOuterJoinBuildsLeftOuterKind) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e LEFT OUTER JOIN departments d ON e.dept_id = d.id;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Join);
+    auto& join = static_cast<JoinPlanNode&>(*plan);
+    EXPECT_EQ(join.kind, JoinKind::LeftOuter);
+}
+
+// A 3-table chain may freely mix Inner and LeftOuter - each JoinPlanNode's
+// kind matches its own source JoinClause's kind, independent of the others.
+TEST_F(PlannerTest, ThreeTableChainMixesInnerAndLeftOuterKinds) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id "
+        "LEFT JOIN departments d2 ON d.id = d2.id;");
+    ASSERT_NE(stmt, nullptr);
+
+    auto plan = planner_->plan(*stmt);
+    ASSERT_EQ(plan->type(), PlanNodeType::Join);
+    auto& outer_join = static_cast<JoinPlanNode&>(*plan);
+    EXPECT_EQ(outer_join.kind, JoinKind::LeftOuter);
+
+    ASSERT_EQ(outer_join.children.size(), 2u);
+    auto& inner_join = static_cast<JoinPlanNode&>(*outer_join.children[0]);
+    EXPECT_EQ(inner_join.kind, JoinKind::Inner);
 }

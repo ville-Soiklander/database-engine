@@ -59,9 +59,16 @@ public:
      * @brief Constructs a Tuple by serializing a list of Values according to
      *        the given Schema.
      *
-     * Iterates over @p values in declaration order and calls
-     * Value::serialize_to() for each column, writing consecutive bytes into
-     * an internal buffer of schema->tuple_size() bytes.
+     * Allocates a zero-initialized buffer of schema->tuple_size() bytes
+     * (which already includes schema->null_bitmap_bytes() leading bytes -
+     * see its docs), then for every column whose Value::is_null() is true,
+     * sets that column's bit in the leading bitmap; then iterates over
+     * @p values in declaration order and calls Value::serialize_to() for
+     * each column, writing into its slot at schema->column_offset(i)
+     * (which already accounts for the bitmap prefix). A NULL value's
+     * serialize_to() is a no-op (leaves its slot's already-zeroed bytes
+     * untouched) - this is fine, since get_value() checks the bitmap
+     * FIRST and never reads a NULL column's data bytes at all.
      *
      * @param values  One Value per column, in column declaration order.
      *                values.size() must equal schema->get_column_count().
@@ -82,8 +89,16 @@ public:
     /**
      * @brief Deserializes and returns the value of column @p col_idx.
      *
-     * Reads bytes from data_[schema->column_offset(col_idx)] using
-     * Value::deserialize_from() with the column's TypeId and length.
+     * First checks column @p col_idx's bit in the leading NULL bitmap
+     * (byte `col_idx / 8`, bit `col_idx % 8`, within the first
+     * schema->null_bitmap_bytes() bytes of data_ - see its docs). If set,
+     * returns a default-constructed Value() (is_null() == true) WITHOUT
+     * reading or interpreting data_[schema->column_offset(col_idx)] at
+     * all - those bytes are not meaningful for a NULL column (a NULL
+     * value's serialize_to() never wrote anything there). Otherwise reads
+     * bytes from data_[schema->column_offset(col_idx)] using
+     * Value::deserialize_from() with the column's TypeId and length, same
+     * as before this bitmap existed.
      *
      * @param schema   The Schema used to compute column offset and type.
      *                 Must not be nullptr and must describe the same layout
@@ -91,7 +106,8 @@ public:
      * @param col_idx  Zero-based column index.  Must be less than
      *                 schema->get_column_count().
      *
-     * @return A Value containing the deserialized column data.
+     * @return A Value containing the deserialized column data, or a NULL
+     *         Value (is_null() == true) if that column's bitmap bit is set.
      *
      * @throws std::out_of_range if col_idx >= schema->get_column_count().
      */

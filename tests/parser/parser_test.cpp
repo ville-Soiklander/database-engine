@@ -623,6 +623,64 @@ TEST(ParserJoin, JoinComposesWithGroupByAndHaving) {
 }
 
 // ===========================================================================
+// LEFT OUTER JOIN + N-table join chains (Phase 4c-2a)
+// ===========================================================================
+
+TEST(ParserJoin, LeftJoinParsesAsLeftOuterKind) {
+    auto stmt = parse_sql("SELECT * FROM employees e LEFT JOIN departments d ON e.dept_id = d.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.joins.size(), 1u);
+    EXPECT_EQ(sel.joins[0].kind, JoinKind::LeftOuter);
+    EXPECT_EQ(sel.joins[0].table_name, "departments");
+}
+
+TEST(ParserJoin, LeftOuterJoinParsesAsLeftOuterKind) {
+    auto stmt = parse_sql("SELECT * FROM employees e LEFT OUTER JOIN departments d ON e.dept_id = d.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.joins.size(), 1u);
+    EXPECT_EQ(sel.joins[0].kind, JoinKind::LeftOuter);
+}
+
+// Regression check: bare JOIN and INNER JOIN still parse to Inner now that
+// LEFT is also recognized by parse_select()'s JOIN-loop condition.
+TEST(ParserJoin, BareJoinAndInnerJoinStillParseAsInnerKind) {
+    auto stmt1 = parse_sql("SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id;");
+    auto& sel1 = static_cast<SelectStatement&>(*stmt1);
+    ASSERT_EQ(sel1.joins.size(), 1u);
+    EXPECT_EQ(sel1.joins[0].kind, JoinKind::Inner);
+
+    auto stmt2 = parse_sql("SELECT * FROM employees e INNER JOIN departments d ON e.dept_id = d.id;");
+    auto& sel2 = static_cast<SelectStatement&>(*stmt2);
+    ASSERT_EQ(sel2.joins.size(), 1u);
+    EXPECT_EQ(sel2.joins[0].kind, JoinKind::Inner);
+}
+
+// A 3-clause chain parses into `joins` with the correct kinds, in order.
+TEST(ParserJoin, ThreeClauseChainParsesWithCorrectKindsInOrder) {
+    auto stmt = parse_sql(
+        "SELECT * FROM employees e JOIN departments d ON e.dept_id = d.id "
+        "LEFT JOIN departments d2 ON d.id = d2.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.joins.size(), 2u);
+    EXPECT_EQ(sel.joins[0].kind, JoinKind::Inner);
+    EXPECT_EQ(sel.joins[0].table_alias, "d");
+    EXPECT_EQ(sel.joins[1].kind, JoinKind::LeftOuter);
+    EXPECT_EQ(sel.joins[1].table_alias, "d2");
+}
+
+TEST(ParserJoin, MissingOnAfterLeftJoinThrows) {
+    expect_parse_error("SELECT * FROM employees e LEFT JOIN departments d;");
+}
+
+TEST(ParserJoin, LeftJoinAliasParsesCorrectly) {
+    auto stmt = parse_sql("SELECT * FROM employees e LEFT JOIN departments AS d ON e.dept_id = d.id;");
+    auto& sel = static_cast<SelectStatement&>(*stmt);
+    ASSERT_EQ(sel.joins.size(), 1u);
+    EXPECT_EQ(sel.joins[0].table_alias, "d");
+    EXPECT_EQ(sel.joins[0].kind, JoinKind::LeftOuter);
+}
+
+// ===========================================================================
 // Table-qualified SELECT-list / GROUP BY / ORDER BY items (Phase 4c-1b)
 // ===========================================================================
 

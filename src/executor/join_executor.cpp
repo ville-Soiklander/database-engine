@@ -20,13 +20,14 @@ void JoinExecutor::init() {
 bool JoinExecutor::next(Tuple* tuple) {
     // Nested-loop algorithm (see this class's docs in join_executor.hpp):
     // for the current left row, pull right rows one at a time; once right_
-    // is exhausted, restart it via init() and pull the next left row.
+    // is exhausted, emit a LEFT OUTER fallback row if nothing matched, then
+    // restart right_ via init() and pull the next left row.
     while (has_current_left_) {
+        const Schema& left_schema = left_->output_schema();
+        const Schema& right_schema = right_->output_schema();
+
         Tuple right_tuple;
         while (right_->next(&right_tuple)) {
-            const Schema& left_schema = left_->output_schema();
-            const Schema& right_schema = right_->output_schema();
-
             // Build the combined row's values by concatenating the left
             // row's columns followed by the right row's, exactly mirroring
             // plan_->output_schema's own column order (see JoinPlanNode's
@@ -52,17 +53,45 @@ bool JoinExecutor::next(Tuple* tuple) {
             // assuming it, mirroring SeqScanExecutor::next()'s own
             // defensive check for a WHERE predicate.
             if (result.get_type_id() == TypeId::BOOLEAN && result.get_boolean()) {
+                current_left_matched_ = true;
                 *tuple = combined;
                 return true;
             }
         }
 
-        // right_ is exhausted for the current left row - restart it from
-        // the beginning and pull the next left row. See this class's docs
-        // in join_executor.hpp for why calling right_->init() again here is
-        // safe despite Executor's general "init() exactly once" contract.
+        // right_ is exhausted for the current left row. If this is a LEFT
+        // OUTER join and nothing ever matched this left row, emit exactly
+        // one fallback row - the left row's real values followed by a
+        // default-constructed (transient NULL) Value for every right-side
+        // column - before moving on (see JoinPlanNode's "LEFT OUTER
+        // unmatched rows" docs). The has_current_left_/right_->init() reset
+        // below ensures this fallback is produced only once per unmatched
+        // left row: by the time next() is called again, right_ has been
+        // restarted and the left row has already advanced.
+        const bool emit_fallback = plan_->kind == JoinKind::LeftOuter && !current_left_matched_;
+        if (emit_fallback) {
+            std::vector<Value> combined_values;
+            combined_values.reserve(left_schema.get_column_count() + right_schema.get_column_count());
+            for (uint32_t i = 0; i < left_schema.get_column_count(); ++i) {
+                combined_values.push_back(current_left_.get_value(&left_schema, i));
+            }
+            for (uint32_t i = 0; i < right_schema.get_column_count(); ++i) {
+                combined_values.push_back(Value());
+            }
+            *tuple = Tuple(combined_values, &plan_->output_schema);
+        }
+
+        // Restart right_ from the beginning and pull the next left row. See
+        // this class's docs in join_executor.hpp for why calling
+        // right_->init() again here is safe despite Executor's general
+        // "init() exactly once" contract.
         right_->init();
+        current_left_matched_ = false;
         has_current_left_ = left_->next(&current_left_);
+
+        if (emit_fallback) {
+            return true;
+        }
     }
     return false;
 }

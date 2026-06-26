@@ -340,23 +340,27 @@ struct IndexScanPlanNode : PlanNode {
  *
  * If a left row matches zero right rows under `on_condition`, JoinExecutor
  * still emits exactly one combined row for it - children[0]'s real
- * values, followed by a default-constructed (transient, untyped SQL
- * NULL - see storage/value.hpp's `Value()`) `Value` for EVERY column
- * children[1] would have contributed. This is safe without any new
- * storage-level NULL support because these rows are never written to
- * disk through a TableHeap - they exist only transiently in memory,
- * exactly like every other computed/joined/aggregated row this engine
- * produces. `Value()`'s NULL is always `TypeId::INVALID` regardless of
- * the "missing" column's real declared type (this engine's `Value` has
- * no constructor for a NULL of a SPECIFIC type, despite value.hpp's
- * class-level doc comment describing that as a theoretical future
- * possibility) - this is harmless here because nothing downstream ever
- * inspects a NULL Value's type tag: display always prints "NULL"
- * regardless of type, and every typed accessor (`get_integer()` etc.)
- * already throws on `is_null()` before ever looking at the type. Whether
- * such a NULL can be MEANINGFULLY COMPARED in a WHERE/ON/HAVING/ORDER BY
- * further up the tree is Phase 4c-2b's concern (three-valued logic), not
- * this phase's - see ExprEvaluator::compare_values()/evaluate_binary()'s
+ * values, followed by a default-constructed SQL NULL `Value()` for EVERY
+ * column children[1] would have contributed. This relies on `Schema`'s
+ * per-tuple NULL bitmap (see `Schema::null_bitmap_bytes()`'s docs in
+ * catalog.hpp) to actually survive being packed into the combined
+ * `Tuple` JoinExecutor builds and read back out again - a NULL `Value`
+ * does NOT survive an ordinary `Tuple` round-trip without that bitmap
+ * (discovered while implementing this phase: even a purely in-memory,
+ * never-persisted `Tuple` reconstructs every column via the SAME
+ * `Value::serialize_to()`/`deserialize_from()` pair `TableHeap` uses for
+ * real disk rows, so "never written to disk" alone does not preserve
+ * `is_null()` - only the bitmap does). `Value()`'s NULL is always
+ * `TypeId::INVALID` regardless of the "missing" column's real declared
+ * type (this engine's `Value` has no constructor for a NULL of a
+ * SPECIFIC type, despite value.hpp's class-level doc comment describing
+ * that as a theoretical future possibility) - this is harmless because
+ * nothing ever inspects a NULL Value's type tag: display always prints
+ * "NULL" regardless of type, and every typed accessor (`get_integer()`
+ * etc.) already throws on `is_null()` before ever looking at the type.
+ * Whether such a NULL can be MEANINGFULLY COMPARED in a WHERE/ON/HAVING/
+ * ORDER BY further up the tree is Phase 4c-2b's concern (three-valued
+ * logic), not this phase's - see ExprEvaluator::compare_values()/evaluate_binary()'s
  * docs once that phase lands.
  *
  * ## Column aliasing

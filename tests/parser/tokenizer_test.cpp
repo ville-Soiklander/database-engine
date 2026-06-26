@@ -131,6 +131,42 @@ TEST(TokenizerKeywords, InnerJoin) {
     EXPECT_EQ(t[1].type, TokenType::JOIN);
 }
 
+TEST(TokenizerKeywords, Left) {
+    auto t = tok("LEFT");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::LEFT);
+    EXPECT_EQ(t[0].value, "LEFT");
+}
+
+TEST(TokenizerKeywords, LeftIsCaseInsensitive) {
+    auto t = tok("left");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::LEFT);
+    EXPECT_EQ(t[0].value, "LEFT");
+}
+
+TEST(TokenizerKeywords, Outer) {
+    auto t = tok("OUTER");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::OUTER);
+    EXPECT_EQ(t[0].value, "OUTER");
+}
+
+TEST(TokenizerKeywords, OuterIsCaseInsensitive) {
+    auto t = tok("outer");
+    ASSERT_EQ(t.size(), 1u);
+    EXPECT_EQ(t[0].type, TokenType::OUTER);
+    EXPECT_EQ(t[0].value, "OUTER");
+}
+
+TEST(TokenizerKeywords, LeftOuterJoin) {
+    auto t = tok("LEFT OUTER JOIN");
+    ASSERT_EQ(t.size(), 3u);
+    EXPECT_EQ(t[0].type, TokenType::LEFT);
+    EXPECT_EQ(t[1].type, TokenType::OUTER);
+    EXPECT_EQ(t[2].type, TokenType::JOIN);
+}
+
 TEST(TokenizerKeywords, As) {
     auto t = tok("AS");
     ASSERT_EQ(t.size(), 1u);
