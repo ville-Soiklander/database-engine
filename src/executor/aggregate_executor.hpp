@@ -25,26 +25,38 @@ namespace minidb {
  * ## Per-function accumulation rule
  *
  * For the bound AggregateSpec, independently of any other accumulator:
+ *  - **NULL inputs are skipped first, before any of the per-function
+ *    rules below apply** (Phase 4c-2b): unless `spec->is_count_star`,
+ *    consume() evaluates `spec->argument` and - if the result is_null()
+ *    (a real, observable NULL as of the storage layer's NULL bitmap, not
+ *    merely a transient sentinel - see Schema::null_bitmap_bytes()'s
+ *    docs in catalog.hpp) - returns immediately without updating ANY
+ *    running state, for every function (Count/Sum/Avg/Min/Max alike).
+ *    This matches the SQL standard: every aggregate function except
+ *    COUNT(*) ignores NULL inputs. COUNT(*) never evaluates `argument`
+ *    at all (is_count_star short-circuits before this check), so it is
+ *    unaffected and keeps counting every row regardless of any NULL
+ *    column.
  *  - Count: increments a running count for every row consume() is called
  *    with (if is_count_star) or for every row whose `argument` evaluates
- *    without error (otherwise) - this engine has no NULL representation
- *    for stored data (see Value::is_null()'s docs: it is a transient,
- *    never-persisted sentinel), so every evaluated argument always
- *    counts. If `distinct`, only the first occurrence of each distinct
- *    evaluated Value counts (compared via compare_values(), tracked in a
+ *    to a non-null Value (otherwise - see the NULL-skip rule above). If
+ *    `distinct`, only the first occurrence of each distinct evaluated
+ *    Value counts (compared via compare_values(), tracked in a
  *    linear-scan seen-list).
- *  - Sum: evaluates `argument` for every row, widens it to a running
- *    accumulator (int64_t if the output type is BIGINT, double if
- *    DOUBLE - decided by the constructor's output_type parameter, never
- *    re-derived here), honoring `distinct` exactly like Count.
- *  - Avg: evaluates `argument` for every row, accumulates BOTH a running
- *    double sum and a running count (honoring `distinct`), and divides at
- *    finalize() time.
- *  - Min/Max: evaluates `argument` for every row, tracks the
- *    smallest/largest Value seen so far via compare_values() (DISTINCT has
- *    no effect on Min/Max - a duplicate value cannot change which value is
- *    smallest/largest, so consume() does not bother deduplicating for
- *    these two even if `distinct` happens to be true).
+ *  - Sum: evaluates `argument` for every row (skipping NULLs per above),
+ *    widens it to a running accumulator (int64_t if the output type is
+ *    BIGINT, double if DOUBLE - decided by the constructor's output_type
+ *    parameter, never re-derived here), honoring `distinct` exactly like
+ *    Count.
+ *  - Avg: evaluates `argument` for every row (skipping NULLs per above),
+ *    accumulates BOTH a running double sum and a running count (honoring
+ *    `distinct`), and divides at finalize() time.
+ *  - Min/Max: evaluates `argument` for every row (skipping NULLs per
+ *    above), tracks the smallest/largest Value seen so far via
+ *    compare_values() (DISTINCT has no effect on Min/Max - a duplicate
+ *    value cannot change which value is smallest/largest, so consume()
+ *    does not bother deduplicating for these two even if `distinct`
+ *    happens to be true).
  *
  * ## Empty result set (consume() was never called, or every call was a
  * DISTINCT-skipped duplicate)
@@ -52,8 +64,10 @@ namespace minidb {
  * Count and Sum have a well-defined identity element and finalize() emits
  * it (0, typed per output_type): see AggregatePlanNode's docs - this is a
  * deliberate engine-specific convention chosen in place of standard SQL's
- * "return NULL", since this engine has no NULL representation for stored
- * data. Avg, Min, and Max have no such identity element and instead
+ * "return NULL", predating this engine's NULL bitmap (Phase 4c-2b) and
+ * left unchanged now that one exists, for backward compatibility with
+ * every existing Phase 4a/4b-1/4b-2 query. Avg, Min, and Max have no such
+ * identity element and instead
  * finalize() throws ExecutionError - fabricating a value (e.g. 0) would
  * silently look like a real result rather than communicating "there was
  * nothing to aggregate".
