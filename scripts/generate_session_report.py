@@ -59,186 +59,166 @@ if __name__ == "__main__":
 
     rivit = [
         "## Summary",
-        "This session delivered Phase 4c-1, the first half of Phase 4c -"
-        "the LAST piece of the entire 4-phase 'finish the program' plan. "
-        "Phase 4c is split into 4c-1 (this session: table aliases + "
-        "exactly 2-table INNER JOIN) and 4c-2 (future: LEFT OUTER JOIN, "
-        "3+ table chains, three-valued NULL comparison logic). SELECT "
-        "now supports an explicit `JOIN ... ON ...` clause between "
-        "exactly two tables, with optional aliases on either side "
-        "(including self-joins, e.g. resolving a manager's name via "
-        "employees.manager_id -> employees.id on the same table). Column "
-        "references may be table-qualified (`e.id`) anywhere a column "
-        "name appears - WHERE/ON/HAVING expressions, the SELECT list, "
-        "GROUP BY, and ORDER BY.",
+        "This session delivered Phase 4c-2a and Phase 4c-2b, completing "
+        "Phase 4c and the ENTIRE 4-phase 'finish the program' plan. "
+        "4c-2a added LEFT OUTER JOIN and join chains of any length "
+        "(previously capped at exactly 2 tables). 4c-2b added standard "
+        "SQL three-valued NULL logic (NULL = UNKNOWN propagating through "
+        "AND/OR/NOT and comparisons), making LEFT OUTER JOIN's "
+        "NULL-filled unmatched rows genuinely usable in WHERE/ON/HAVING/"
+        "ORDER BY, not just displayable.",
         "",
-        "## Scope confirmed with the user before implementing",
-        "- LEFT OUTER JOIN's unmatched-row NULL-filling needs full "
-        "three-valued SQL logic (NULL = UNKNOWN propagating through AND/"
-        "OR/NOT and comparisons) to be genuinely usable, not just "
-        "displayable - the user chose to implement this properly in "
-        "4c-2 rather than ship a documented 'comparing a NULL column "
-        "throws' limitation.",
-        "- Phase 4c split into 4c-1 (aliases + 2-table INNER JOIN) -> "
-        "4c-2 (LEFT OUTER + N-table chains + three-valued logic), "
-        "mirroring the project's established per-phase splitting pattern.",
+        "## A foundational gap discovered mid-implementation, fixed with the user's approval",
+        "While implementing 4c-2a, it was discovered that a NULL Value "
+        "did not survive ANY Tuple round-trip - even a purely in-memory "
+        "one, not just disk persistence - because Tuple's byte format "
+        "had no way to distinguish a NULL column from a real zero/empty "
+        "value. Left unfixed, LEFT OUTER JOIN's unmatched rows would "
+        "have silently shown fake zeros/empty strings instead of NULL "
+        "(e.g. a department id of 0 indistinguishable from 'no "
+        "department'), and Phase 4c-2b's three-valued logic would have "
+        "had no real NULL to detect at all. The user was presented with "
+        "the tradeoff (a contained but foundational storage-layer fix "
+        "vs. a faster but SQL-incorrect workaround) and chose the "
+        "correct fix: a per-column NULL bitmap was added to Schema/"
+        "Tuple's byte layout (Schema::null_bitmap_bytes(), folded into "
+        "tuple_size()/column_offset(); Tuple's constructor sets a bit "
+        "per NULL value, get_value() checks the bit before "
+        "deserializing). The blast radius stayed contained as expected: "
+        "only catalog.cpp/tuple.cpp plus a handful of pre-existing tests "
+        "with hardcoded byte-offset/length literals needed updating "
+        "(every literal was recomputed from the new formula, not "
+        "guessed); TablePage/TableHeap/BufferPoolManager needed no "
+        "changes at all, since they treat tuple bytes opaquely. Any "
+        "pre-existing .db file from manual testing becomes unreadable "
+        "under the new byte layout - an accepted, one-time cost for a "
+        "development project; freshly created databases are unaffected.",
         "",
-        "## A real gap discovered mid-session, fixed via a confirmed follow-up round",
-        "After the first implementation pass, table-qualified columns "
-        "(`e.id`) worked inside WHERE/ON/HAVING expressions but NOT in "
-        "the SELECT list, GROUP BY, or ORDER BY - meaning `SELECT "
-        "e.name, d.name FROM employees e JOIN departments d ON ...` "
-        "(the single most natural JOIN query shape, whenever both "
-        "tables share a column name) could not be written at all. This "
-        "was surfaced explicitly and confirmed with the user as worth "
-        "fixing immediately (a follow-up round, '4c-1b') rather than "
-        "deferring - the AST's SelectItem/OrderByClause/GROUP BY-list "
-        "shapes were extended to carry an optional table qualifier, "
-        "resolved the same way a WHERE clause's column references "
-        "already are.",
+        "## A second gap found via manual smoke-testing, confirming 4c-2b's necessity",
+        "After 4c-2a was implemented and verified (2-table LEFT JOIN "
+        "correctly showed NULL for an unmatched row), a manual REPL "
+        "smoke test of a 3-table chain (employees LEFT JOIN departments "
+        "... LEFT JOIN projects ...) threw 'cannot compare a NULL "
+        "value': the second join's ON condition was comparing a column "
+        "that the first join had already NULL-filled. This confirmed "
+        "that Phase 4c-2b's three-valued logic was not merely a "
+        "nice-to-have but a hard requirement for LEFT JOIN chains to "
+        "work at all once more than one join is involved. After 4c-2b "
+        "was implemented, the exact same query was re-run independently "
+        "and now returns the correct result (unmatched row's columns "
+        "all NULL) with no error.",
         "",
-        "## Key architectural decision - column aliasing without touching catalog.hpp",
-        "Schema/Column (catalog.hpp) have no notion of 'which table a "
-        "column came from' - they are foundational, shared by every "
-        "other module (storage, indexing, catalog itself), so this "
-        "phase deliberately avoided adding a table-tag field there. "
-        "Instead, the Planner renames each joined table's columns ONCE, "
-        "at the leaf scan, from \"name\" to \"<alias>.<name>\" - only the "
-        "name STRING changes; type/length/nullable/primary_key are "
-        "copied through unchanged, so tuple byte layout (which depends "
-        "only on those other fields) is completely unaffected. A "
-        "JoinPlanNode itself never renames anything - it only "
-        "concatenates its two already-alias-qualified children's "
-        "schemas. This means every existing plan stage above a scan "
-        "(Filter, Aggregate, GroupAggregate, Sort, Projection, Limit) "
-        "works completely unmodified on top of a JoinPlanNode, exactly "
-        "as it would on top of a plain scan - none of them needed to "
-        "change at all for JOIN to compose with everything already "
-        "built (whole-table aggregates, GROUP BY, HAVING, WHERE, ORDER "
-        "BY, LIMIT). For a non-join query, this renaming never happens "
-        "at all - every pre-existing query's output column names are "
-        "byte-for-byte unchanged.",
+        "## What was built (4c-2a - LEFT OUTER JOIN + N-table chains)",
+        "- src/parser/tokenizer.hpp/.cpp - LEFT, OUTER keywords.",
+        "- src/parser/ast.hpp - JoinKind gained LeftOuter (was "
+        "Inner-only).",
+        "- src/parser/parser.cpp/.hpp - parse_join_clause() recognizes "
+        "LEFT [OUTER] JOIN alongside [INNER] JOIN.",
+        "- src/planner/planner.cpp/.hpp - build_from_clause() now "
+        "builds a left-deep chain of any length (the previous 2-table "
+        "cap, enforced with a hardcoded PlanError, was removed); each "
+        "JoinPlanNode's kind is copied from its own JoinClause, so a "
+        "chain may freely mix INNER and LEFT OUTER joins.",
+        "- src/executor/join_executor.cpp/.hpp - new "
+        "current_left_matched_ tracking: once the right side is "
+        "exhausted for a left row that matched nothing, a LEFT OUTER "
+        "join emits one NULL-filled fallback row before moving on.",
+        "- src/catalog/catalog.cpp/.hpp, src/storage/tuple.cpp/.hpp - "
+        "the NULL bitmap fix described above.",
         "",
-        "## What was built",
-        "- src/parser/tokenizer.hpp/.cpp - JOIN, INNER, AS keywords.",
-        "- src/parser/ast.hpp - JoinKind/JoinClause; SelectStatement "
-        "gained table_alias + joins; OrderByClause and the new "
-        "GroupByItem (replacing GROUP BY's old bare-string list) gained "
-        "an optional table_name qualifier; SelectItem gained the same "
-        "for its Column case.",
-        "- src/parser/parser.cpp/.hpp - parse_optional_table_alias(), "
-        "parse_join_clause(), and a new shared "
-        "parse_qualified_column_name() helper (table.column grammar) "
-        "reused by the SELECT list, GROUP BY, and ORDER BY parsing - NOT "
-        "by parse_column_name_list(), which stays qualifier-free since "
-        "CREATE TABLE/INSERT's column lists must never accept one.",
-        "- src/planner/plan_node.hpp - new JoinPlanNode (nested-loop "
-        "join of exactly two children on an ON condition; output_schema "
-        "is simply both children's columns concatenated - no renaming "
-        "happens at this node, only at each leaf scan beneath it).",
-        "- src/planner/planner.cpp/.hpp - new build_from_clause() "
-        "(resolves the FROM/JOIN chain into either a plain scan or a "
-        "JoinPlanNode with alias-qualified leaf schemas) and "
-        "check_column_resolves_or_throw() (the ahead-of-time planning "
-        "counterpart of ExprEvaluator's resolution algorithm below - "
-        "returns the column's ACTUAL resolved name, which callers use "
-        "to rewrite a SelectItem/OrderByClause/GroupByItem to a plain "
-        "name before handing it to ProjectionPlanNode/SortPlanNode/"
-        "GroupAggregatePlanNode, none of which need to understand "
-        "qualifiers themselves).",
-        "- src/executor/expr_evaluator.cpp/.hpp - "
-        "evaluate_column_ref()'s resolution algorithm generalized: a "
-        "qualified reference (e.id) tries an exact \"alias.name\" match "
-        "first, falling back to ignoring the qualifier entirely if not "
-        "found (preserving every pre-existing non-join query's "
-        "behavior, including the pre-JOIN quirk where a wrong qualifier "
-        "on a single-table query was silently ignored rather than "
-        "rejected); an unqualified reference matches either an exact "
-        "name or a dot-suffix, throwing \"ambiguous column reference\" if "
-        "more than one column matches.",
-        "- src/executor/join_executor.hpp/.cpp (new) - nested-loop join: "
-        "for each left row, the entire right child is re-iterated from "
-        "the start (via a second init() call - the only join algorithm "
-        "this engine implements, acceptable for a teaching engine over "
-        "small tables).",
-        "- src/executor/executor_engine.cpp - dispatch case for "
-        "PlanNodeType::Join.",
+        "## What was built (4c-2b - three-valued NULL logic)",
+        "- src/executor/expr_evaluator.cpp/.hpp - compare_values() no "
+        "longer throws on NULL (NULLS-FIRST ordering: two NULLs equal, "
+        "NULL sorts before any non-null value); evaluate_binary()'s "
+        "comparison operators return UNKNOWN (a NULL boolean) "
+        "immediately if either operand is NULL, never reaching "
+        "compare_values(); AND/OR implement the standard SQL "
+        "three-valued truth table (FALSE/TRUE dominate their operator, "
+        "otherwise UNKNOWN propagates); evaluate_unary()'s NOT of NULL "
+        "is NULL; new shared is_true() helper (non-null BOOLEAN, equal "
+        "to true) is now the single place that decides 'did this "
+        "predicate pass'.",
+        "- src/executor/filter_executor.cpp, seq_scan_executor.cpp, "
+        "join_executor.cpp, update_executor.cpp, delete_executor.cpp, "
+        "aggregate_executor.cpp, group_aggregate_executor.cpp - every "
+        "existing ad-hoc boolean-truthiness check (WHERE, ON, HAVING) "
+        "now goes through is_true(), so an UNKNOWN result correctly "
+        "excludes a row instead of throwing or misbehaving.",
+        "- src/executor/aggregate_executor.cpp - AggregateAccumulator "
+        "now skips a row whose evaluated aggregate argument is NULL, "
+        "for every function except COUNT(*), matching the SQL standard.",
         "",
         "## Agents used",
         "- Header/interface design (orchestrator, not delegated): the "
-        "full JoinKind/JoinClause/JoinPlanNode design, the column-"
-        "aliasing-without-touching-catalog.hpp strategy, "
-        "build_from_clause()/check_column_resolves_or_throw()'s "
-        "contracts, ExprEvaluator's generalized resolution algorithm, "
-        "and (for the 4c-1b follow-up round) the qualifier extensions "
-        "to SelectItem/OrderByClause/GroupByItem - all frozen before "
-        "delegating implementation, across two rounds.",
-        "- 2 agents (sequential): the first implemented the base 2-table "
-        "INNER JOIN (tokenizer/parser/planner/executor + tests) and "
-        "explicitly flagged the SELECT-list/GROUP BY/ORDER BY "
-        "qualification gap rather than silently shipping around it; the "
-        "second closed that gap once the user confirmed it should be "
-        "fixed immediately.",
+        "full JoinKind::LeftOuter / N-table chain design, the "
+        "Schema::null_bitmap_bytes() storage-layer fix, and the "
+        "is_true()/compare_values()/evaluate_binary()/evaluate_unary()/ "
+        "AggregateAccumulator three-valued-logic contracts - all frozen "
+        "before delegating implementation, across separate design "
+        "rounds for 4c-2a and 4c-2b.",
+        "- 3 agents (sequential): the first implemented 4c-2a's JOIN "
+        "logic itself (and, working within the pre-fix codebase, "
+        "discovered and clearly flagged the NULL/Tuple round-trip gap "
+        "rather than silently working around it); the second "
+        "implemented the NULL bitmap storage fix plus tightened the "
+        "first agent's workaround tests back to real NULL assertions; "
+        "the third implemented 4c-2b's three-valued logic end-to-end.",
         "",
         "## Test results",
-        "789/789 tests passing, up from 779/779 before this session's "
-        "second round (37 new in round 1, 10 more in round 2; "
-        "742/742 before round 1). Build clean under "
-        "-Wall -Wextra -Wpedantic, zero warnings.",
-        "New tests cover: basic 2-table INNER JOIN with aliased columns, "
-        "unmatched left rows correctly EXCLUDED (the key INNER-vs-OUTER "
-        "behavior), self-joins, duplicate-alias rejection, joining a "
-        "nonexistent table, ambiguous unqualified column references, "
-        "JOIN combined with WHERE/ORDER BY+LIMIT/GROUP BY+HAVING, and "
-        "(round 2) explicitly table-qualified SELECT-list/GROUP BY/"
-        "ORDER BY items - including a regression check that unqualified "
-        "queries written before JOIN existed still resolve identically.",
-        "Manually smoke-tested via the real minidb.exe REPL against a "
-        "3-employee, 2-department table where BOTH tables have a "
-        "`name` column: `SELECT e.name, d.name ... JOIN ...` returned "
-        "correctly paired names; `GROUP BY d.name HAVING COUNT(*) > 1` "
-        "correctly kept only Engineering (2 employees); "
-        "`ORDER BY e.id` resolved correctly despite `id` existing in "
-        "both tables; an unqualified `SELECT name` against the same "
-        "join correctly threw \"ambiguous column reference 'name'\" "
-        "instead of silently picking one side.",
+        "822/822 tests passing, up from 789/789 at the start of this "
+        "session (18 new in the 4c-2a JOIN round, 15 more in the 4c-2b "
+        "round). Build clean under -Wall -Wextra -Wpedantic, zero "
+        "warnings.",
+        "New tests cover: LEFT OUTER JOIN with unmatched left rows "
+        "(genuinely NULL output columns, not fake zero/empty defaults), "
+        "3-table chains mixing INNER and LEFT OUTER, a regression check "
+        "that all-rows-matched LEFT JOIN behaves like INNER JOIN, the "
+        "NULL bitmap's byte-offset arithmetic, compare_values()'s "
+        "NULLS-FIRST contract, all 9 combinations of "
+        "TRUE/FALSE/UNKNOWN x TRUE/FALSE/UNKNOWN for AND and OR, NOT of "
+        "NULL, every aggregate function skipping NULL inputs except "
+        "COUNT(*), and an end-to-end regression test for the exact "
+        "chained-LEFT-JOIN bug described above.",
+        "Manually smoke-tested via the real minidb.exe REPL, twice "
+        "(once after 4c-2a, once independently after 4c-2b): a 2-table "
+        "LEFT JOIN correctly shows NULL for an unmatched department; "
+        "the 3-table chained LEFT JOIN that threw an error after 4c-2a "
+        "alone now correctly returns the unmatched row with every "
+        "downstream column NULL, with no error, after 4c-2b.",
         "",
         "## Tooling note",
         "On this machine, `ctest`/`gtest_discover_tests` intermittently "
         "fails certain test binaries with exit code 0xc0000139 "
-        "(STATUS_ENTRYPOINT_NOT_FOUND) immediately after a fresh build "
-        "- this surfaces to the user as a native Windows error dialog "
-        "popping up on an unrelated .exe. Confirmed (independently, by "
-        "the orchestrator) to be a transient environment artifact: "
-        "running every affected test binary directly, immediately "
-        "afterward, passes 100% of the time with no code changes. "
-        "Re-running ctest, or simply invoking the built .exe files "
-        "directly, both work around it.",
+        "immediately after a fresh build - confirmed (again, "
+        "independently) to be a transient environment artifact, not a "
+        "real failure. Running every affected binary directly, or "
+        "simply re-running ctest, resolves it with no code changes.",
         "",
         "## Security and validation checks",
-        "- No new user-facing input surface beyond the SQL grammar "
-        "itself.",
-        "- catalog.hpp (Column/Schema) was deliberately never touched - "
-        "confirmed by both agents and by the orchestrator's own review "
-        "of the diff.",
+        "- No new user-facing SQL grammar was added (no IS NULL/IS NOT "
+        "NULL operator, no NOT NULL constraint enforcement) - this "
+        "session's scope was strictly existing-semantics correctness.",
+        "- catalog.hpp/tuple.hpp's NULL bitmap change was the one "
+        "deliberate exception to this project's 'never touch the "
+        "foundational storage headers' rule, made only after explicit "
+        "user approval of the tradeoff.",
         "- Confirmed CLAUDE.md remains excluded from git via "
-        ".gitignore before pushing.",
+        ".gitignore before any commit.",
         "- No new third-party dependencies were introduced.",
         "",
         "## Open tasks / next steps",
-        "- Phase 4c-1 (table aliases + 2-table INNER JOIN, with full "
-        "qualified-column support in every clause) is complete. Phase "
-        "4c-2 (LEFT OUTER JOIN, 3+ table chains, three-valued NULL "
-        "comparison logic) is the only remaining piece of the entire "
-        "project plan.",
-        "- No LEFT OUTER JOIN support yet at any layer - the AST's "
-        "JoinKind enum still has only one value (Inner).",
-        "- JOIN chains are capped at exactly 2 tables - a third "
-        "JoinClause is rejected with PlanError, not silently truncated.",
+        "- The entire 4-phase 'finish the program' plan (Phase 1-3, 4a, "
+        "4b-1, 4b-2, 4c-1, 4c-2a, 4c-2b) is now functionally complete "
+        "and tested.",
+        "- Four local commits are not yet pushed to GitHub - ask the "
+        "user for permission before pushing in the next session.",
+        "- After pushing, ask the user whether anything else is needed "
+        "before considering the program finished - there is no "
+        "pre-planned next phase.",
     ]
 
     polku = luo_sessioraportti(
-        "MiniDB - coding session: table aliases + 2-table INNER JOIN (Phase 4c-1)",
+        "MiniDB - coding session: LEFT OUTER JOIN + three-valued NULL logic (Phase 4c-2, plan complete)",
         rivit,
         project_root / "reports",
     )
