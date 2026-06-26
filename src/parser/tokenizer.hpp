@@ -82,6 +82,8 @@ enum class TokenType {
     ON,       ///< ON
     JOIN,     ///< JOIN
     INNER,    ///< INNER (INNER JOIN)
+    LEFT,     ///< LEFT (LEFT [OUTER] JOIN)
+    OUTER,    ///< OUTER (LEFT OUTER JOIN)
     AS,       ///< AS (table alias)
 
     // ------------------------------------------------------------------

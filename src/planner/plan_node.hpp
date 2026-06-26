@@ -307,23 +307,26 @@ struct IndexScanPlanNode : PlanNode {
 
 /**
  * @brief Combines rows from two children via a nested-loop join on
- *        on_condition.
+ *        on_condition, per `kind`.
  *
  * Always has exactly two children: children[0] (the "left"/"outer" side)
- * and children[1] (the "right"/"inner" side). For a single `JOIN`
- * (Phase 4c-1's scope: exactly two tables), children[0] is the FROM
- * table's SeqScanPlanNode and children[1] is the joined table's
- * SeqScanPlanNode - both already alias-qualified (see this struct's
- * "Column aliasing" section below). For a 3+ table chain (Phase 4c-2),
- * Planner::plan_select() builds this LEFT-DEEP: the second JoinPlanNode's
- * children[0] is the FIRST JoinPlanNode in its entirety, children[1] is
- * the third table's scan - and so on for further joins.
+ * and children[1] (the "right"/"inner" side). For a single `JOIN`,
+ * children[0] is the FROM table's SeqScanPlanNode and children[1] is the
+ * joined table's SeqScanPlanNode - both already alias-qualified (see
+ * this struct's "Column aliasing" section below). For a 3+ table chain
+ * (Phase 4c-2a+), Planner::build_from_clause() builds this LEFT-DEEP: the
+ * second JoinPlanNode's children[0] is the FIRST JoinPlanNode in its
+ * entirety, children[1] is the third table's scan - and so on for
+ * further joins, each with its OWN independent `kind` (Inner or
+ * LeftOuter - a chain may freely mix both).
  *
  * output_schema is exactly children[0]'s output_schema columns followed
  * by children[1]'s, concatenated in order, with NO further renaming at
  * this node - see "Column aliasing" below for why aliasing is already
  * done by the time a JoinPlanNode is built, never something this node
- * itself performs.
+ * itself performs. This is true regardless of `kind` - LEFT OUTER's
+ * unmatched-row behavior (below) only affects which VALUES populate a
+ * row, never the schema's SHAPE.
  *
  * WHY nested-loop, not hash join or sort-merge join: this is the only
  * join algorithm this engine implements. For every left row, the ENTIRE
@@ -332,6 +335,29 @@ struct IndexScanPlanNode : PlanNode {
  * right_rows), acceptable for a teaching engine over small tables, not a
  * production-scale design. See executor/join_executor.hpp for the exact
  * algorithm.
+ *
+ * ## LEFT OUTER unmatched rows (kind == JoinKind::LeftOuter)
+ *
+ * If a left row matches zero right rows under `on_condition`, JoinExecutor
+ * still emits exactly one combined row for it - children[0]'s real
+ * values, followed by a default-constructed (transient, untyped SQL
+ * NULL - see storage/value.hpp's `Value()`) `Value` for EVERY column
+ * children[1] would have contributed. This is safe without any new
+ * storage-level NULL support because these rows are never written to
+ * disk through a TableHeap - they exist only transiently in memory,
+ * exactly like every other computed/joined/aggregated row this engine
+ * produces. `Value()`'s NULL is always `TypeId::INVALID` regardless of
+ * the "missing" column's real declared type (this engine's `Value` has
+ * no constructor for a NULL of a SPECIFIC type, despite value.hpp's
+ * class-level doc comment describing that as a theoretical future
+ * possibility) - this is harmless here because nothing downstream ever
+ * inspects a NULL Value's type tag: display always prints "NULL"
+ * regardless of type, and every typed accessor (`get_integer()` etc.)
+ * already throws on `is_null()` before ever looking at the type. Whether
+ * such a NULL can be MEANINGFULLY COMPARED in a WHERE/ON/HAVING/ORDER BY
+ * further up the tree is Phase 4c-2b's concern (three-valued logic), not
+ * this phase's - see ExprEvaluator::compare_values()/evaluate_binary()'s
+ * docs once that phase lands.
  *
  * ## Column aliasing
  *
@@ -362,13 +388,16 @@ struct IndexScanPlanNode : PlanNode {
  * JOIN at all.
  */
 struct JoinPlanNode : PlanNode {
-    /** @brief Always Inner in Phase 4c-1; LeftOuter is added in Phase 4c-2. */
+    /** @brief Inner or LeftOuter - see JoinKind's and this struct's "LEFT OUTER unmatched rows" docs. */
     JoinKind kind;
 
     /**
      * @brief The ON condition, evaluated against the CONCATENATED
      *        (children[0] ++ children[1]) row using this node's own
      *        output_schema. Never nullptr - every JoinClause requires ON.
+     *        Never evaluated at all against a LeftOuter unmatched-row
+     *        fallback (see "LEFT OUTER unmatched rows" above) - that row
+     *        is emitted unconditionally once no real match was found.
      */
     std::unique_ptr<Expr> on_condition;
 

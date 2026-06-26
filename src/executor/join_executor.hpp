@@ -7,7 +7,7 @@ namespace minidb {
 
 /**
  * @brief Executes a JoinPlanNode: a nested-loop join of two children on
- *        an ON condition.
+ *        an ON condition, per plan_->kind.
  *
  * Always has exactly two child executors (mirroring JoinPlanNode always
  * having exactly two children), `left_` (children[0]) and `right_`
@@ -21,11 +21,18 @@ namespace minidb {
  * left_'s output_schema columns followed by right_'s - see JoinPlanNode's
  * docs), `plan_->on_condition` is evaluated against it via an
  * ExprEvaluator bound to (combined_tuple, plan_->output_schema), and the
- * combined row is returned by next() iff it evaluates to true. Once
- * `right_` is exhausted for the current left row, `right_->init()` is
- * called AGAIN to restart it from the beginning, and the next left row is
- * pulled from `left_`. Once `left_` itself is exhausted, next() returns
- * false permanently.
+ * combined row is returned by next() iff it evaluates to true -
+ * `current_left_matched_` is set true the first time this happens for the
+ * current left row. Once `right_` is exhausted for the current left row:
+ * if `plan_->kind == JoinKind::LeftOuter` and `current_left_matched_` is
+ * STILL false (no right row ever matched this left row), one final
+ * combined row is returned for it - current_left_'s real values followed
+ * by a default-constructed NULL `Value` for every column `right_`
+ * contributes (see JoinPlanNode's "LEFT OUTER unmatched rows" docs) -
+ * before moving on. Either way, `right_->init()` is then called AGAIN to
+ * restart it from the beginning, `current_left_matched_` is reset to
+ * false, and the next left row is pulled from `left_`. Once `left_`
+ * itself is exhausted, next() returns false permanently.
  *
  * WHY calling right_->init() more than once is safe despite Executor's
  * general "init() exactly once" contract (see executor.hpp): that
@@ -35,12 +42,13 @@ namespace minidb {
  * algorithm, not a violation from any external caller's point of view
  * (JoinExecutor itself is still init()'d exactly once by whatever drives
  * IT). This relies on every executor type that can appear as a JOIN's
- * right side (in Phase 4c-1, only SeqScanExecutor - a 3+ table chain's
- * intermediate JoinExecutor results are always the LEFT side, never the
- * right, in this engine's left-deep join trees) tolerating a second,
- * later init() call as a full reset - true for SeqScanExecutor, whose
- * init() unconditionally re-opens a fresh TableHeap and repositions its
- * iterator at the beginning, with no other accumulated state to corrupt.
+ * right side tolerating a second, later init() call as a full reset -
+ * true for SeqScanExecutor (the only executor type that ever appears on
+ * the right side of a JoinPlanNode - a 3+ table chain's intermediate
+ * JoinExecutor results are always the LEFT side, never the right, in
+ * this engine's left-deep join trees), whose init() unconditionally
+ * re-opens a fresh TableHeap and repositions its iterator at the
+ * beginning, with no other accumulated state to corrupt.
  *
  * WHY nested-loop, not hash join or sort-merge join: this is the only
  * join algorithm this engine implements - see JoinPlanNode's own docs for
@@ -73,14 +81,16 @@ public:
     void init() override;
 
     /**
-     * @brief Produces the next combined row satisfying plan_->on_condition,
-     *        per the class docs' nested-loop algorithm.
+     * @brief Produces the next combined row, per the class docs'
+     *        nested-loop algorithm (matching plan_->on_condition rows,
+     *        plus - for plan_->kind == JoinKind::LeftOuter - one
+     *        NULL-filled row per left row that matched nothing).
      *
-     * @param tuple Out-parameter populated with the next matching combined
-     *        row. Must not be nullptr.
+     * @param tuple Out-parameter populated with the next row. Must not be
+     *        nullptr.
      *
      * @return true if *tuple was populated; false once left_ is fully
-     *         exhausted with no further matching combined rows.
+     *         exhausted with no further rows to produce.
      *
      * @throws ExecutionError if evaluating plan_->on_condition against any
      *         combined row throws (e.g. a referenced column does not
@@ -114,6 +124,9 @@ private:
 
     /** True iff current_left_ holds a row not yet fully matched against every right_ row. */
     bool has_current_left_ = false;
+
+    /** True iff current_left_ has already matched at least one right_ row under plan_->on_condition - used only when plan_->kind == JoinKind::LeftOuter, to decide whether to emit a NULL-filled fallback row once right_ is exhausted. Reset to false each time a new left row is pulled. */
+    bool current_left_matched_ = false;
 };
 
 }  // namespace minidb

@@ -291,7 +291,8 @@ private:
      * name, then an optional alias via parse_optional_table_alias() -
      * see its docs - into `table_alias`), zero or more JOIN clauses (one
      * per parse_join_clause() call, looped for as long as the current
-     * token starts one - see its docs - appended to `joins` in order),
+     * token is JOIN, INNER, or LEFT - see parse_join_clause()'s docs for
+     * the exact grammar each starts - appended to `joins` in order),
      * optional WHERE clause, optional GROUP BY clause (GROUP BY consumed
      * directly here, via a comma-separated list of qualified-or-
      * unqualified column names - each one via parse_qualified_column_name(),
@@ -354,17 +355,20 @@ private:
     std::string parse_optional_table_alias();
 
     /**
-     * @brief Parses one JOIN clause: `[INNER] JOIN table_name
+     * @brief Parses one JOIN clause:
+     *        `(([INNER] JOIN) | (LEFT [OUTER] JOIN)) table_name
      *        [parse_optional_table_alias()] ON expr`.
      *
      * Assumes the current token is already known to start a JOIN clause
-     * (JOIN, or INNER followed by JOIN) - callers (parse_select()'s loop)
-     * must peek and check this first; this method does not peek for that
-     * initial check, but DOES consume whichever of JOIN/INNER actually
-     * begins the clause. JoinClause::kind is always JoinKind::Inner in
-     * Phase 4c-1, regardless of whether INNER was written explicitly or
-     * the bare JOIN form was used (they are synonyms) - LEFT OUTER JOIN
-     * syntax is recognized starting in Phase 4c-2.
+     * (JOIN; INNER followed by JOIN; or LEFT, optionally followed by
+     * OUTER, followed by JOIN) - callers (parse_select()'s loop) must
+     * peek and check this first; this method does not peek for that
+     * initial check, but DOES consume every keyword token that actually
+     * begins the clause. `JoinClause::kind` is `JoinKind::Inner` for a
+     * bare `JOIN` or `INNER JOIN` (synonyms), or `JoinKind::LeftOuter`
+     * for `LEFT JOIN` or `LEFT OUTER JOIN` (also synonyms - OUTER is
+     * always optional after LEFT, mirroring how INNER is always optional
+     * before a plain JOIN).
      *
      * @return The parsed JoinClause, with a non-null on_condition.
      *

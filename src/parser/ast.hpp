@@ -667,25 +667,46 @@ struct GroupByItem {
 /**
  * @brief Kind of JOIN a JoinClause performs.
  *
- * Only Inner exists in Phase 4c-1 - LeftOuter is added in Phase 4c-2,
- * along with the multi-table-chain (3+ tables) and NULL-filled-unmatched-
- * row machinery it requires. No CROSS JOIN / comma-join / USING(...)
- * shorthand exists at all - every join in this engine is an explicit
- * `JOIN ... ON ...`.
+ * Inner: a row is produced only when on_condition matches at least one
+ * row on the joined ("right") side - this is the only kind that existed
+ * before Phase 4c-2a.
+ *
+ * LeftOuter (Phase 4c-2a+): every row produced by the LEFT side appears
+ * in the output at least once - if on_condition matches one or more
+ * right-side rows, one combined row per match is produced (identical to
+ * Inner); if it matches NONE, exactly one row is still produced, with
+ * every right-side column filled with a transient SQL NULL Value (never
+ * persisted to disk - see JoinPlanNode's "LEFT OUTER unmatched rows"
+ * docs and JoinExecutor's class docs for the exact mechanism). Whether a
+ * NULL produced this way can be meaningfully compared (in a WHERE/ON/
+ * HAVING/ORDER BY further up the plan tree) is governed by Phase 4c-2b's
+ * three-valued logic, NOT by this phase - Phase 4c-2a only makes LEFT
+ * OUTER JOIN's unmatched-row SHAPE correct (the right columns exist and
+ * display as NULL); see ExprEvaluator::compare_values()/evaluate_binary()'s
+ * docs for the comparison semantics layered on top in 4c-2b.
+ *
+ * No RIGHT OUTER or FULL OUTER JOIN exists (always expressible by
+ * swapping which table is written first and using LEFT OUTER instead -
+ * not added as separate syntax to keep this grammar's surface small). No
+ * CROSS JOIN / comma-join / USING(...) shorthand exists at all - every
+ * join in this engine is an explicit `JOIN ... ON ...`.
  */
-enum class JoinKind { Inner };
+enum class JoinKind { Inner, LeftOuter };
 
 /**
  * @brief One JOIN clause within a SELECT's FROM list:
- *        `[INNER] JOIN table_name [[AS] table_alias] ON on_condition`.
+ *        `(([INNER] JOIN) | (LEFT [OUTER] JOIN)) table_name
+ *        [[AS] table_alias] ON on_condition`.
  *
  * The ON condition is mandatory - ParseError if it is missing. See
  * SelectStatement::joins' docs for how a chain of these clauses combines
- * with the FROM table into a left-deep join tree, and SelectStatement::
- * table_alias's docs for the "effective name" rule table_alias implies.
+ * with the FROM table into a left-deep join tree (Phase 4c-2a+: any
+ * number of clauses, freely mixing Inner and LeftOuter), and
+ * SelectStatement::table_alias's docs for the "effective name" rule
+ * table_alias implies.
  */
 struct JoinClause {
-    /** @brief Always Inner in Phase 4c-1. */
+    /** @brief Inner for a bare JOIN/INNER JOIN; LeftOuter for LEFT [OUTER] JOIN. */
     JoinKind kind;
 
     /** @brief Name of the table to join in. */

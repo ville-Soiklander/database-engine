@@ -154,15 +154,27 @@ private:
      *     `"name"` to `"<effective_name>.<name>"` (type/length/nullable/
      *     primary_key unchanged), and constructs a SeqScanPlanNode with
      *     that renamed schema.
-     *  3. Builds a left-deep chain of JoinPlanNodes: `stmt.table`'s scan
-     *     becomes the first JoinPlanNode's children[0]; the first
-     *     JoinClause's table scan becomes its children[1]; for each
-     *     FURTHER JoinClause, the PREVIOUS JoinPlanNode becomes the new
-     *     one's children[0] and that clause's table scan becomes
-     *     children[1]. Each JoinPlanNode's output_schema is simply its
-     *     two children's output_schema columns concatenated, in order.
-     *     Each JoinPlanNode's on_condition is `clone_expr(*join.
-     *     on_condition)`, with every ColumnRefExpr inside it validated via
+     *  3. Builds a left-deep chain of JoinPlanNodes, ONE per entry in
+     *     `stmt.joins` (Phase 4c-2a+: any length, not capped at one -
+     *     Phase 4c-1 temporarily rejected a second JoinClause with
+     *     PlanError; that restriction is lifted as of this phase):
+     *     `stmt.table`'s scan becomes the first JoinPlanNode's
+     *     children[0]; the first JoinClause's table scan becomes its
+     *     children[1]; for each FURTHER JoinClause, the PREVIOUS
+     *     JoinPlanNode becomes the new one's children[0] and that
+     *     clause's table scan becomes children[1]. Each JoinPlanNode's
+     *     `kind` is copied directly from its OWN JoinClause's `kind`
+     *     (Inner or LeftOuter - see JoinKind's docs; each join in a chain
+     *     is independent, e.g. `t1 JOIN t2 ON ... LEFT JOIN t3 ON ...` is
+     *     valid and builds an Inner JoinPlanNode whose children[0] feeds
+     *     a LeftOuter JoinPlanNode). Each JoinPlanNode's output_schema is
+     *     simply its two children's output_schema columns concatenated,
+     *     in order - regardless of kind (a LeftOuter join's unmatched-row
+     *     NULL-filling is purely an EXECUTION-time concern - see
+     *     JoinPlanNode's "LEFT OUTER unmatched rows" docs - the planned
+     *     schema shape is identical either way). Each JoinPlanNode's
+     *     on_condition is `clone_expr(*join.on_condition)`, with every
+     *     ColumnRefExpr inside it validated via
      *     check_column_resolves_or_throw() against THAT JoinPlanNode's own
      *     (already-built) output_schema - so an ON condition may reference
      *     any table joined up to and including this step, but not a table
