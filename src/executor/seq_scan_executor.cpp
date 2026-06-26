@@ -42,12 +42,11 @@ bool SeqScanExecutor::next(Tuple* tuple) {
         ExprEvaluator eval(&candidate, &plan_->output_schema);
         Value result = eval.evaluate(*plan_->predicate);
 
-        // Defensively check get_type_id() == BOOLEAN rather than assuming
-        // it: a malformed predicate (e.g. a bare column reference of a
-        // non-boolean type used as a WHERE clause) would otherwise crash on
-        // get_boolean()'s internal type assertion instead of being treated
-        // as "row does not match".
-        if (result.get_type_id() == TypeId::BOOLEAN && result.get_boolean()) {
+        // is_true() uniformly treats FALSE, UNKNOWN (a NULL boolean - see
+        // its docs in expr_evaluator.hpp), and any non-boolean type as
+        // "row does not match", so a malformed or three-valued predicate
+        // result never crashes inside get_boolean()'s internal assertion.
+        if (is_true(result)) {
             *tuple = candidate;
             return true;
         }

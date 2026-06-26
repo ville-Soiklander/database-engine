@@ -44,11 +44,20 @@ double to_numeric(const Value& v) {
 }  // namespace
 
 int compare_values(const Value& a, const Value& b) {
-    // NULL has no defined ordering in this engine's comparison semantics —
-    // reject both VARCHAR/numeric mismatches and NULLs up front so the rest
-    // of this function can assume both operands are well-formed.
-    if (a.is_null() || b.is_null()) {
-        throw ExecutionError("cannot compare a NULL value");
+    // NULLS-FIRST ordering (Phase 4c-2b): two NULLs compare equal, and a
+    // NULL operand always sorts before any non-null value. This lets
+    // SortExecutor and AggregateAccumulator's Min/Max tracking handle a
+    // LEFT JOIN's NULL-filled columns without throwing - see this
+    // function's own docs in expr_evaluator.hpp for why this ordering
+    // result is distinct from SQL's three-valued predicate logic.
+    if (a.is_null() && b.is_null()) {
+        return 0;
+    }
+    if (a.is_null()) {
+        return -1;
+    }
+    if (b.is_null()) {
+        return 1;
     }
 
     const bool a_is_varchar = (a.get_type_id() == TypeId::VARCHAR);
@@ -69,6 +78,10 @@ int compare_values(const Value& a, const Value& b) {
     const double da = to_numeric(a);
     const double db = to_numeric(b);
     return (da < db) ? -1 : (da > db ? 1 : 0);
+}
+
+bool is_true(const Value& v) {
+    return v.get_type_id() == TypeId::BOOLEAN && !v.is_null() && v.get_boolean();
 }
 
 ExprEvaluator::ExprEvaluator(const Tuple* tuple, const Schema* schema)
@@ -164,6 +177,19 @@ Value ExprEvaluator::evaluate_binary(const BinaryExpr& expr) const {
     Value left = evaluate(*expr.left);
     Value right = evaluate(*expr.right);
 
+    // Three-valued comparison (Phase 4c-2b): a NULL operand makes a
+    // comparison UNKNOWN, intercepted here BEFORE compare_values() is ever
+    // called - compare_values()'s own NULLS-FIRST ordering is for
+    // SortExecutor/Min-Max, not predicate truth (see compare_values()'s
+    // docs). And/Or below have their own three-valued handling instead,
+    // since NULL is a valid operand for them too (not just an automatic
+    // UNKNOWN result).
+    const bool is_comparison = expr.op == BinaryOp::Eq || expr.op == BinaryOp::Neq || expr.op == BinaryOp::Lt ||
+                                expr.op == BinaryOp::Gt || expr.op == BinaryOp::Leq || expr.op == BinaryOp::Geq;
+    if (is_comparison && (left.is_null() || right.is_null())) {
+        return Value();
+    }
+
     switch (expr.op) {
         case BinaryOp::Eq:  return Value(compare_values(left, right) == 0);
         case BinaryOp::Neq: return Value(compare_values(left, right) != 0);
@@ -171,19 +197,37 @@ Value ExprEvaluator::evaluate_binary(const BinaryExpr& expr) const {
         case BinaryOp::Gt:  return Value(compare_values(left, right) > 0);
         case BinaryOp::Leq: return Value(compare_values(left, right) <= 0);
         case BinaryOp::Geq: return Value(compare_values(left, right) >= 0);
-        case BinaryOp::And:
-            // AND/OR require genuinely boolean operands (not just "truthy"
+        case BinaryOp::And: {
+            // AND/OR require boolean-or-NULL operands (not just "truthy"
             // numerics) so that e.g. `1 AND 2` is rejected as a type error
             // rather than silently evaluating to some implicit truthiness.
-            if (left.get_type_id() != TypeId::BOOLEAN || right.get_type_id() != TypeId::BOOLEAN) {
+            const bool left_ok = left.get_type_id() == TypeId::BOOLEAN || left.is_null();
+            const bool right_ok = right.get_type_id() == TypeId::BOOLEAN || right.is_null();
+            if (!left_ok || !right_ok) {
                 throw ExecutionError("AND requires boolean operands");
             }
-            return Value(left.get_boolean() && right.get_boolean());
-        case BinaryOp::Or:
-            if (left.get_type_id() != TypeId::BOOLEAN || right.get_type_id() != TypeId::BOOLEAN) {
+            // Three-valued AND: FALSE dominates (even over UNKNOWN on the
+            // other side); otherwise UNKNOWN dominates over TRUE; only
+            // TRUE/TRUE yields TRUE.
+            if (!left.is_null() && !left.get_boolean()) return Value(false);
+            if (!right.is_null() && !right.get_boolean()) return Value(false);
+            if (left.is_null() || right.is_null()) return Value();
+            return Value(true);
+        }
+        case BinaryOp::Or: {
+            const bool left_ok = left.get_type_id() == TypeId::BOOLEAN || left.is_null();
+            const bool right_ok = right.get_type_id() == TypeId::BOOLEAN || right.is_null();
+            if (!left_ok || !right_ok) {
                 throw ExecutionError("OR requires boolean operands");
             }
-            return Value(left.get_boolean() || right.get_boolean());
+            // Three-valued OR: TRUE dominates (even over UNKNOWN on the
+            // other side); otherwise UNKNOWN dominates over FALSE; only
+            // FALSE/FALSE yields FALSE.
+            if (!left.is_null() && left.get_boolean()) return Value(true);
+            if (!right.is_null() && right.get_boolean()) return Value(true);
+            if (left.is_null() || right.is_null()) return Value();
+            return Value(false);
+        }
     }
     throw ExecutionError("unknown binary operator");
 }
@@ -195,6 +239,12 @@ Value ExprEvaluator::evaluate_unary(const UnaryExpr& expr) const {
     // UnaryOp value trigger a compiler warning here.
     switch (expr.op) {
         case UnaryOp::Not:
+            // NOT UNKNOWN = UNKNOWN (Phase 4c-2b) - checked before touching
+            // get_boolean() at all, since a NULL operand has no boolean
+            // payload to negate.
+            if (operand.is_null()) {
+                return Value();
+            }
             if (operand.get_type_id() != TypeId::BOOLEAN) {
                 throw ExecutionError("NOT requires a boolean operand");
             }

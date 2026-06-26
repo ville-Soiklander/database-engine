@@ -134,11 +134,16 @@ void AggregateAccumulator::consume(const Tuple& row, const Schema& schema) {
     }
 
     ExprEvaluator evaluator(&row, &schema);
-    // This engine has no NULL representation for stored data (see
-    // Value::is_null()'s docs: it is a transient, never-persisted
-    // sentinel), so every successfully evaluated argument always counts -
-    // there is no "skip NULL" branch to handle here.
     Value v = evaluator.evaluate(*spec_->argument);
+
+    // NULL inputs are skipped before any per-function rule, for every
+    // function except COUNT(*) (already short-circuited above) - matches
+    // the SQL standard: every aggregate function except COUNT(*) ignores
+    // NULL inputs (Phase 4c-2b; see this class's "Per-function
+    // accumulation rule" docs in aggregate_executor.hpp).
+    if (v.is_null()) {
+        return;
+    }
 
     switch (spec_->func) {
         case AggregateFunc::Count:
@@ -294,7 +299,9 @@ void AggregateExecutor::init() {
 
         ExprEvaluator having_eval(&result_, &plan_->output_schema, &aggregate_values);
         Value having_result = having_eval.evaluate(*plan_->having_predicate);
-        if (having_result.get_type_id() != TypeId::BOOLEAN || !having_result.get_boolean()) {
+        // is_true() treats both FALSE and UNKNOWN (a NULL boolean) as
+        // "exclude" uniformly - see its docs in expr_evaluator.hpp.
+        if (!is_true(having_result)) {
             has_emitted_ = true;
         }
     }

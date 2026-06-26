@@ -293,7 +293,9 @@ void GroupAggregateExecutor::init() {
 
             ExprEvaluator having_eval(&g.representative_row, &child_schema, &aggregate_values);
             Value having_result = having_eval.evaluate(*plan_->having_predicate);
-            if (having_result.get_type_id() != TypeId::BOOLEAN || !having_result.get_boolean()) {
+            // is_true() treats both FALSE and UNKNOWN (a NULL boolean) as
+            // "exclude" uniformly - see its docs in expr_evaluator.hpp.
+            if (!is_true(having_result)) {
                 continue;
             }
         }

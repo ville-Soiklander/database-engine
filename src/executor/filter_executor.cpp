@@ -17,11 +17,11 @@ bool FilterExecutor::next(Tuple* tuple) {
         ExprEvaluator eval(&candidate, &child_->output_schema());
         Value result = eval.evaluate(*plan_->predicate);
 
-        // Defensively check get_type_id() == BOOLEAN rather than assuming
-        // it: a malformed predicate evaluating to a non-boolean Value is
-        // treated as "row does not match" instead of crashing inside
-        // get_boolean()'s internal type assertion.
-        if (result.get_type_id() == TypeId::BOOLEAN && result.get_boolean()) {
+        // is_true() uniformly treats FALSE, UNKNOWN (a NULL boolean - see
+        // its docs in expr_evaluator.hpp), and any non-boolean type as
+        // "row does not match", so a malformed or three-valued predicate
+        // result never crashes inside get_boolean()'s internal assertion.
+        if (is_true(result)) {
             *tuple = candidate;
             return true;
         }

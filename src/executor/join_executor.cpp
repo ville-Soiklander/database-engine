@@ -49,10 +49,13 @@ bool JoinExecutor::next(Tuple* tuple) {
             ExprEvaluator eval(&combined, &plan_->output_schema);
             Value result = eval.evaluate(*plan_->on_condition);
 
-            // Defensively check get_type_id() == BOOLEAN rather than
-            // assuming it, mirroring SeqScanExecutor::next()'s own
-            // defensive check for a WHERE predicate.
-            if (result.get_type_id() == TypeId::BOOLEAN && result.get_boolean()) {
+            // is_true() uniformly treats FALSE and UNKNOWN (a NULL boolean -
+            // see its docs in expr_evaluator.hpp) as "not matched", which is
+            // what lets a second join's ON condition reference a column
+            // that a prior LEFT OUTER join already NULL-filled without
+            // throwing (Phase 4c-2b) - that row simply falls through to the
+            // LEFT OUTER fallback below, exactly like a FALSE match would.
+            if (is_true(result)) {
                 current_left_matched_ = true;
                 *tuple = combined;
                 return true;

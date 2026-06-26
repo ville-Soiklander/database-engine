@@ -1318,3 +1318,68 @@ TEST_F(ThreeTableJoinExecutorTest, ThreeTableChainInnerThenLeftOuterDefaultsUnma
     EXPECT_TRUE(found_alice_with_project);
     EXPECT_TRUE(found_bob_with_defaulted_project);
 }
+
+/**
+ * @brief Phase 4c-2b's motivating regression test: chaining TWO LEFT OUTER
+ *        JOINs where the SECOND join's ON condition references a column
+ *        that the FIRST join may have already NULL-filled.
+ *
+ * Before this phase, `compare_values()` threw "cannot compare a NULL
+ * value" the moment the second join's `d.id = p.dept_id` condition was
+ * evaluated against a row whose `d.id` came from the first LEFT JOIN's
+ * unmatched-row fallback (a genuine NULL, per the storage layer's NULL
+ * bitmap). evaluate_binary() now intercepts a NULL operand before
+ * compare_values() is ever reached and returns UNKNOWN instead, which
+ * JoinExecutor's is_true() check then correctly treats as "not matched" -
+ * exactly like a FALSE ON-condition result - so the row falls through to
+ * the second join's own LEFT OUTER fallback instead of throwing.
+ *
+ * Bob's dept_id (99) matches no department, so his first LEFT JOIN produces
+ * a NULL d.id; the second join's ON condition `d.id = p.dept_id` must not
+ * throw evaluating NULL = p.dept_id for Bob's row, and must correctly
+ * NULL-fill the projects-side columns too (rather than dropping the row or
+ * incorrectly matching some project).
+ */
+TEST_F(ThreeTableJoinExecutorTest, ChainedLeftJoinsToleratesNullFromFirstJoinInSecondOnCondition) {
+    engine_->execute("INSERT INTO departments VALUES (1, 'Engineering');");
+    engine_->execute("INSERT INTO employees VALUES (1, 'Alice', 1, NULL);");
+    // Bob's dept_id (99) matches no department -> his first LEFT JOIN
+    // produces a NULL d.id, which the second join's ON condition then
+    // references.
+    engine_->execute("INSERT INTO employees VALUES (2, 'Bob', 99, NULL);");
+    // projects' name column is "name" (not "title") in this fixture - see
+    // ThreeTableJoinExecutorTest::SetUp()'s CREATE TABLE statement.
+    engine_->execute("INSERT INTO projects VALUES (1, 1, 'Rocket');");
+
+    // Before Phase 4c-2b, this query threw "cannot compare a NULL value"
+    // the moment the second join's ON condition was evaluated against
+    // Bob's NULL d.id - if that regresses, this call throws and the test
+    // fails with that exception rather than silently passing.
+    auto [rows, schema] = engine_->execute_with_schema(
+        "SELECT e.name, d.name, p.name FROM employees AS e "
+        "LEFT JOIN departments AS d ON e.dept_id = d.id "
+        "LEFT JOIN projects AS p ON d.id = p.dept_id;");
+    ASSERT_EQ(rows.size(), 2u);
+
+    bool found_alice = false;
+    bool found_bob = false;
+    for (const auto& row : rows) {
+        const std::string emp_name = row.get_value(&schema, 0).get_varchar();
+        if (emp_name == "Alice") {
+            EXPECT_FALSE(row.get_value(&schema, 1).is_null());
+            EXPECT_EQ(row.get_value(&schema, 1).get_varchar(), "Engineering");
+            EXPECT_FALSE(row.get_value(&schema, 2).is_null());
+            EXPECT_EQ(row.get_value(&schema, 2).get_varchar(), "Rocket");
+            found_alice = true;
+        } else if (emp_name == "Bob") {
+            // First join already NULL-filled d.name; second join's ON
+            // condition saw a NULL d.id and correctly treated it as
+            // "not matched" instead of throwing, so p.name is also NULL.
+            EXPECT_TRUE(row.get_value(&schema, 1).is_null());
+            EXPECT_TRUE(row.get_value(&schema, 2).is_null());
+            found_bob = true;
+        }
+    }
+    EXPECT_TRUE(found_alice);
+    EXPECT_TRUE(found_bob);
+}

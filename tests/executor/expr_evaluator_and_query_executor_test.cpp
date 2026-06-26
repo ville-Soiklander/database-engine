@@ -201,9 +201,26 @@ TEST(CompareValuesTest, VarcharVsNumericThrows) {
     EXPECT_THROW(compare_values(Value(std::string("5")), Value(int32_t{5})), ExecutionError);
 }
 
-TEST(CompareValuesTest, NullOperandThrows) {
-    EXPECT_THROW(compare_values(Value(), Value(int32_t{5})), ExecutionError);
-    EXPECT_THROW(compare_values(Value(), Value()), ExecutionError);
+// Phase 4c-2b: compare_values() now follows a NULLS-FIRST ordering instead
+// of throwing on a NULL operand (see its docs in expr_evaluator.hpp) - this
+// replaces the old NullOperandThrows test, which asserted the prior
+// throw-on-NULL contract.
+TEST(CompareValuesTest, BothNullCompareEqual) {
+    EXPECT_EQ(compare_values(Value(), Value()), 0);
+}
+
+TEST(CompareValuesTest, NullSortsBeforeNonNull) {
+    EXPECT_LT(compare_values(Value(), Value(int32_t{5})), 0);
+}
+
+TEST(CompareValuesTest, NonNullSortsAfterNull) {
+    EXPECT_GT(compare_values(Value(int32_t{5}), Value()), 0);
+}
+
+TEST(CompareValuesTest, NonNullNonComparableStillThrows) {
+    // Regression check: only the NULL branch changed - two non-null,
+    // non-comparable values (VARCHAR vs INTEGER) must still throw.
+    EXPECT_THROW(compare_values(Value(std::string("5")), Value(int32_t{5})), ExecutionError);
 }
 
 // ===========================================================================
@@ -374,6 +391,158 @@ TEST(ExprEvaluatorTest, NotOnNonBooleanOperandThrows) {
 }
 
 // ===========================================================================
+// is_true() (Phase 4c-2b)
+// ===========================================================================
+
+TEST(IsTrueTest, TrueBooleanIsTrue) {
+    EXPECT_TRUE(is_true(Value(true)));
+}
+
+TEST(IsTrueTest, FalseBooleanIsNotTrue) {
+    EXPECT_FALSE(is_true(Value(false)));
+}
+
+TEST(IsTrueTest, NullBooleanIsNotTrue) {
+    // A default-constructed Value() is_null() with TypeId::INVALID - not
+    // TypeId::BOOLEAN - but it must still come back false, not throw, since
+    // is_true() is meant to be safe to call on any predicate result.
+    EXPECT_FALSE(is_true(Value()));
+}
+
+TEST(IsTrueTest, NonBooleanValueIsNotTrue) {
+    EXPECT_FALSE(is_true(Value(int32_t{1})));
+}
+
+// ===========================================================================
+// Three-valued NULL logic in evaluate_binary()/evaluate_unary() (Phase 4c-2b)
+// ===========================================================================
+
+TEST(ExprEvaluatorTest, ComparisonWithNullOperandIsUnknownNotThrow) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    // NULL = 5 -> UNKNOWN (a NULL boolean Value), not a thrown exception.
+    BinaryExpr eq(std::make_unique<LiteralExpr>(Value()), BinaryOp::Eq,
+                  std::make_unique<LiteralExpr>(Value(int32_t{5})));
+    Value eq_result = eval.evaluate(eq);
+    EXPECT_TRUE(eq_result.is_null());
+
+    BinaryExpr lt(std::make_unique<LiteralExpr>(Value()), BinaryOp::Lt,
+                  std::make_unique<LiteralExpr>(Value(int32_t{5})));
+    EXPECT_TRUE(eval.evaluate(lt).is_null());
+
+    BinaryExpr gt(std::make_unique<LiteralExpr>(Value(int32_t{5})), BinaryOp::Gt,
+                  std::make_unique<LiteralExpr>(Value()));
+    EXPECT_TRUE(eval.evaluate(gt).is_null());
+
+    BinaryExpr neq(std::make_unique<LiteralExpr>(Value()), BinaryOp::Neq,
+                   std::make_unique<LiteralExpr>(Value()));
+    EXPECT_TRUE(eval.evaluate(neq).is_null());
+}
+
+namespace {
+
+/** @brief One operand of a three-valued AND/OR truth table case: TRUE, FALSE, or UNKNOWN (NULL). */
+enum class Tri { True, False, Unknown };
+
+/** @brief Builds a LiteralExpr Value for a Tri operand (NULL for Unknown). */
+Value tri_to_value(Tri t) {
+    switch (t) {
+        case Tri::True:  return Value(true);
+        case Tri::False: return Value(false);
+        case Tri::Unknown: return Value();
+    }
+    return Value();
+}
+
+}  // namespace
+
+/** @brief All 9 combinations of {TRUE, FALSE, UNKNOWN} x {TRUE, FALSE, UNKNOWN} for AND, per the SQL standard truth table. */
+TEST(ExprEvaluatorTest, ThreeValuedAndTruthTable) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    struct Case { Tri left; Tri right; Tri expected; };
+    const Case cases[] = {
+        {Tri::True, Tri::True, Tri::True},
+        {Tri::True, Tri::False, Tri::False},
+        {Tri::True, Tri::Unknown, Tri::Unknown},
+        {Tri::False, Tri::True, Tri::False},
+        {Tri::False, Tri::False, Tri::False},
+        {Tri::False, Tri::Unknown, Tri::False},
+        {Tri::Unknown, Tri::True, Tri::Unknown},
+        {Tri::Unknown, Tri::False, Tri::False},
+        {Tri::Unknown, Tri::Unknown, Tri::Unknown},
+    };
+
+    for (const Case& c : cases) {
+        BinaryExpr and_expr(std::make_unique<LiteralExpr>(tri_to_value(c.left)), BinaryOp::And,
+                             std::make_unique<LiteralExpr>(tri_to_value(c.right)));
+        Value result = eval.evaluate(and_expr);
+        if (c.expected == Tri::Unknown) {
+            EXPECT_TRUE(result.is_null());
+        } else {
+            ASSERT_FALSE(result.is_null());
+            EXPECT_EQ(result.get_boolean(), c.expected == Tri::True);
+        }
+    }
+}
+
+/** @brief All 9 combinations of {TRUE, FALSE, UNKNOWN} x {TRUE, FALSE, UNKNOWN} for OR, per the SQL standard truth table. */
+TEST(ExprEvaluatorTest, ThreeValuedOrTruthTable) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    struct Case { Tri left; Tri right; Tri expected; };
+    const Case cases[] = {
+        {Tri::True, Tri::True, Tri::True},
+        {Tri::True, Tri::False, Tri::True},
+        {Tri::True, Tri::Unknown, Tri::True},
+        {Tri::False, Tri::True, Tri::True},
+        {Tri::False, Tri::False, Tri::False},
+        {Tri::False, Tri::Unknown, Tri::Unknown},
+        {Tri::Unknown, Tri::True, Tri::True},
+        {Tri::Unknown, Tri::False, Tri::Unknown},
+        {Tri::Unknown, Tri::Unknown, Tri::Unknown},
+    };
+
+    for (const Case& c : cases) {
+        BinaryExpr or_expr(std::make_unique<LiteralExpr>(tri_to_value(c.left)), BinaryOp::Or,
+                            std::make_unique<LiteralExpr>(tri_to_value(c.right)));
+        Value result = eval.evaluate(or_expr);
+        if (c.expected == Tri::Unknown) {
+            EXPECT_TRUE(result.is_null());
+        } else {
+            ASSERT_FALSE(result.is_null());
+            EXPECT_EQ(result.get_boolean(), c.expected == Tri::True);
+        }
+    }
+}
+
+TEST(ExprEvaluatorTest, NotOfNullIsUnknown) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    UnaryExpr not_null(UnaryOp::Not, std::make_unique<LiteralExpr>(Value()));
+    EXPECT_TRUE(eval.evaluate(not_null).is_null());
+}
+
+TEST(ExprEvaluatorTest, NotOfTrueAndFalseUnchanged) {
+    EvalFixtureRow row;
+    ExprEvaluator eval(&row.tuple, &row.schema);
+
+    UnaryExpr not_true(UnaryOp::Not, std::make_unique<LiteralExpr>(Value(true)));
+    Value r1 = eval.evaluate(not_true);
+    ASSERT_FALSE(r1.is_null());
+    EXPECT_FALSE(r1.get_boolean());
+
+    UnaryExpr not_false(UnaryOp::Not, std::make_unique<LiteralExpr>(Value(false)));
+    Value r2 = eval.evaluate(not_false);
+    ASSERT_FALSE(r2.is_null());
+    EXPECT_TRUE(r2.get_boolean());
+}
+
+// ===========================================================================
 // SeqScanExecutor
 // ===========================================================================
 
@@ -470,6 +639,40 @@ TEST_F(QueryExecutorTest, FilterMatchingAllRowsReturnsEveryRow) {
 
     std::vector<Tuple> rows = drain(exec);
     EXPECT_EQ(rows.size(), 3u);
+}
+
+/**
+ * @brief Phase 4c-2b regression check: a WHERE clause that evaluates to
+ *        UNKNOWN (not just FALSE) for some row correctly EXCLUDES that row,
+ *        the same way a LEFT JOIN's NULL-filled column would be excluded by
+ *        a later ON/WHERE comparison, instead of throwing or incorrectly
+ *        including it.
+ *
+ * Adds a 4th row (id=4, name=Dave, age=NULL) directly via TableHeap. "age >
+ * 0" evaluates to UNKNOWN for that row (NULL > 0 is UNKNOWN, not FALSE -
+ * see evaluate_binary()'s docs), which FilterExecutor must still treat as
+ * "exclude" via is_true().
+ */
+TEST_F(QueryExecutorTest, FilterExcludesRowWhenPredicateIsUnknownNotJustFalse) {
+    TableHeap heap(bpm_.get(), table_info_->first_page_id);
+    RID rid;
+    Tuple null_age_tuple({Value(int32_t{4}), Value(std::string("Dave")), Value()}, users_schema_.get());
+    ASSERT_TRUE(heap.insert_tuple(null_age_tuple, &rid));
+
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    FilterPlanNode filter_plan(*users_schema_, make_cmp("age", BinaryOp::Gt, Value(int32_t{0})));
+    FilterExecutor exec(ctx_.get(), &filter_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    // Alice (30), Bob (25), Carol (35) pass; Dave (NULL age) does not -
+    // excluded for evaluating to UNKNOWN, not because it was FALSE.
+    EXPECT_EQ(rows.size(), 3u);
+    for (const Tuple& t : rows) {
+        EXPECT_NE(t.get_value(users_schema_.get(), 1).get_varchar(), "Dave");
+    }
 }
 
 // ===========================================================================
@@ -809,6 +1012,63 @@ TEST_F(QueryExecutorTest, SumAvgMinMaxOverAgeColumn) {
     EXPECT_DOUBLE_EQ(rows[0].get_value(&out, 1).get_double(), 30.0);
     EXPECT_EQ(rows[0].get_value(&out, 2).get_integer(), 25);
     EXPECT_EQ(rows[0].get_value(&out, 3).get_integer(), 35);
+}
+
+/**
+ * @brief Phase 4c-2b: a row whose aggregate argument is NULL is skipped by
+ *        COUNT(col)/SUM/AVG/MIN/MAX alike, but NOT by COUNT(*) - which keeps
+ *        counting every row regardless of any NULL column.
+ *
+ * Adds a 4th row (id=4, name=Dave, age=NULL) to the fixture's 3 existing
+ * rows (ages {30, 25, 35}), directly via TableHeap (bypassing InsertExecutor,
+ * mirroring CountDistinctCountsUniqueValuesNotRows's own pattern below) so
+ * the NULL genuinely survives a Tuple round-trip (see the storage layer's
+ * NULL bitmap fix this phase builds on).
+ */
+TEST_F(QueryExecutorTest, AggregatesSkipNullInputRowsExceptCountStar) {
+    TableHeap heap(bpm_.get(), table_info_->first_page_id);
+    RID rid;
+    Tuple null_age_tuple({Value(int32_t{4}), Value(std::string("Dave")), Value()}, users_schema_.get());
+    ASSERT_TRUE(heap.insert_tuple(null_age_tuple, &rid));
+
+    SeqScanPlanNode scan_plan(*users_schema_, "users");
+    auto scan = std::make_unique<SeqScanExecutor>(ctx_.get(), &scan_plan);
+
+    std::vector<AggregateSpec> specs;
+    specs.push_back(make_count_star_spec());
+    specs.push_back(make_col_spec(AggregateFunc::Count, "age"));
+    specs.push_back(make_col_spec(AggregateFunc::Sum, "age"));
+    specs.push_back(make_col_spec(AggregateFunc::Avg, "age"));
+    specs.push_back(make_col_spec(AggregateFunc::Min, "age"));
+    specs.push_back(make_col_spec(AggregateFunc::Max, "age"));
+
+    Schema out_schema(std::vector<Column>{
+        Column("COUNT(*)", TypeId::BIGINT, true, false),
+        Column("COUNT(age)", TypeId::BIGINT, true, false),
+        Column("SUM", TypeId::BIGINT, true, false),
+        Column("AVG", TypeId::DOUBLE, true, false),
+        Column("MIN", TypeId::INTEGER, true, false),
+        Column("MAX", TypeId::INTEGER, true, false),
+    });
+    AggregatePlanNode agg_plan(std::move(out_schema), std::move(specs));
+
+    AggregateExecutor exec(ctx_.get(), &agg_plan, std::move(scan));
+    exec.init();
+
+    std::vector<Tuple> rows = drain(exec);
+    ASSERT_EQ(rows.size(), 1u);
+    const Schema& out = exec.output_schema();
+
+    // 4 rows total (the NULL-age row included), but only 3 have a non-null
+    // age: {30, 25, 35} -> sum=90, avg=30.0, min=25, max=35 - identical to
+    // SumAvgMinMaxOverAgeColumn's result, as if the NULL row were never
+    // there for every function except COUNT(*).
+    EXPECT_EQ(rows[0].get_value(&out, 0).get_bigint(), 4);   // COUNT(*) counts every row.
+    EXPECT_EQ(rows[0].get_value(&out, 1).get_bigint(), 3);   // COUNT(age) skips the NULL row.
+    EXPECT_EQ(rows[0].get_value(&out, 2).get_bigint(), 90);
+    EXPECT_DOUBLE_EQ(rows[0].get_value(&out, 3).get_double(), 30.0);
+    EXPECT_EQ(rows[0].get_value(&out, 4).get_integer(), 25);
+    EXPECT_EQ(rows[0].get_value(&out, 5).get_integer(), 35);
 }
 
 TEST_F(QueryExecutorTest, CountDistinctCountsUniqueValuesNotRows) {

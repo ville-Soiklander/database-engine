@@ -71,10 +71,11 @@ bool DeleteExecutor::next(Tuple* /*tuple*/) {
         if (plan_->where_clause != nullptr) {
             ExprEvaluator where_eval(&row, &schema);
             Value cond = where_eval.evaluate(*plan_->where_clause);
-            // Defensively check the type rather than assuming BOOLEAN: a
-            // malformed predicate should be treated as "row does not
-            // match" rather than crashing inside get_boolean().
-            if (cond.get_type_id() != TypeId::BOOLEAN || !cond.get_boolean()) {
+            // is_true() uniformly treats FALSE, UNKNOWN (a NULL boolean -
+            // see its docs in expr_evaluator.hpp), and any non-boolean type
+            // as "row does not match", so this row is skipped (not deleted)
+            // rather than crashing inside get_boolean().
+            if (!is_true(cond)) {
                 continue;
             }
         }
