@@ -59,166 +59,137 @@ if __name__ == "__main__":
 
     rivit = [
         "## Summary",
-        "This session delivered Phase 4c-2a and Phase 4c-2b, completing "
-        "Phase 4c and the ENTIRE 4-phase 'finish the program' plan. "
-        "4c-2a added LEFT OUTER JOIN and join chains of any length "
-        "(previously capped at exactly 2 tables). 4c-2b added standard "
-        "SQL three-valued NULL logic (NULL = UNKNOWN propagating through "
-        "AND/OR/NOT and comparisons), making LEFT OUTER JOIN's "
-        "NULL-filled unmatched rows genuinely usable in WHERE/ON/HAVING/"
-        "ORDER BY, not just displayable.",
+        "This session delivered two independent additions on top of the "
+        "already-complete 4-phase MiniDB engine: (1) a simple Finnish "
+        "user guide (docs/kayttoohje.md) covering build/run/every "
+        "supported SQL command with verified-working examples, and (2) "
+        "a graphical demo application (minidb_gui.exe) built with Dear "
+        "ImGui + GLFW, offering a guided step-by-step walkthrough of the "
+        "user guide's examples plus a free-form SQL console - both "
+        "running against the real engine, not a mock.",
         "",
-        "## A foundational gap discovered mid-implementation, fixed with the user's approval",
-        "While implementing 4c-2a, it was discovered that a NULL Value "
-        "did not survive ANY Tuple round-trip - even a purely in-memory "
-        "one, not just disk persistence - because Tuple's byte format "
-        "had no way to distinguish a NULL column from a real zero/empty "
-        "value. Left unfixed, LEFT OUTER JOIN's unmatched rows would "
-        "have silently shown fake zeros/empty strings instead of NULL "
-        "(e.g. a department id of 0 indistinguishable from 'no "
-        "department'), and Phase 4c-2b's three-valued logic would have "
-        "had no real NULL to detect at all. The user was presented with "
-        "the tradeoff (a contained but foundational storage-layer fix "
-        "vs. a faster but SQL-incorrect workaround) and chose the "
-        "correct fix: a per-column NULL bitmap was added to Schema/"
-        "Tuple's byte layout (Schema::null_bitmap_bytes(), folded into "
-        "tuple_size()/column_offset(); Tuple's constructor sets a bit "
-        "per NULL value, get_value() checks the bit before "
-        "deserializing). The blast radius stayed contained as expected: "
-        "only catalog.cpp/tuple.cpp plus a handful of pre-existing tests "
-        "with hardcoded byte-offset/length literals needed updating "
-        "(every literal was recomputed from the new formula, not "
-        "guessed); TablePage/TableHeap/BufferPoolManager needed no "
-        "changes at all, since they treat tuple bytes opaquely. Any "
-        "pre-existing .db file from manual testing becomes unreadable "
-        "under the new byte layout - an accepted, one-time cost for a "
-        "development project; freshly created databases are unaffected.",
+        "## Part 1 - Finnish user guide (docs/kayttoohje.md)",
+        "Delegated to an agent, which read the tokenizer/parser/AST "
+        "directly (not assumptions) to determine exactly what SQL is "
+        "genuinely supported, then verified every single example against "
+        "the real built minidb.exe before including it. The orchestrator "
+        "independently re-ran the full example set a second time after "
+        "the agent's work to confirm accuracy, and personally rewrote "
+        "the document's Finnish prose, since the agent's first draft was "
+        "missing a/o diacritics inconsistently throughout.",
+        "A genuinely useful, non-obvious finding surfaced during this "
+        "pass: this engine has NO arithmetic binary operators at all. "
+        "+/-/*// are tokenized but never wired into the parser's "
+        "expression grammar - SELECT val + 1 throws a parse error, but "
+        "UPDATE t SET val = val + 1 silently parses only 'val = val' "
+        "and drops the '+ 1' with no error at all. This and several "
+        "other gaps (UNIQUE/DEFAULT/REFERENCES/CHECK/LIKE/IS NULL not "
+        "enforced or not implemented) are now honestly documented in "
+        "the guide's 'known limitations' section and recorded in "
+        "project memory for any future session that touches expressions.",
         "",
-        "## A second gap found via manual smoke-testing, confirming 4c-2b's necessity",
-        "After 4c-2a was implemented and verified (2-table LEFT JOIN "
-        "correctly showed NULL for an unmatched row), a manual REPL "
-        "smoke test of a 3-table chain (employees LEFT JOIN departments "
-        "... LEFT JOIN projects ...) threw 'cannot compare a NULL "
-        "value': the second join's ON condition was comparing a column "
-        "that the first join had already NULL-filled. This confirmed "
-        "that Phase 4c-2b's three-valued logic was not merely a "
-        "nice-to-have but a hard requirement for LEFT JOIN chains to "
-        "work at all once more than one join is involved. After 4c-2b "
-        "was implemented, the exact same query was re-run independently "
-        "and now returns the correct result (unmatched row's columns "
-        "all NULL) with no error.",
+        "## Part 2 - graphical demo application (minidb_gui.exe)",
+        "Built in two delegated rounds, each preceded by the "
+        "orchestrator personally designing and freezing the relevant "
+        "header file before delegating implementation (this project's "
+        "established pattern):",
+        "- Round 1: vendored Dear ImGui v1.91.5 (MIT) and GLFW 3.4 "
+        "(zlib/libpng) via CMake FetchContent, both license-checked and "
+        "documented in a new LICENSES.md. Implemented DbSession (a "
+        "UI-framework-agnostic sibling of the existing text REPL - same "
+        "module stack, same execute_with_schema() call, but returns "
+        "structured QueryResult data instead of printing) and "
+        "build_demo_script() (a fixed, ordered 10-step walkthrough "
+        "mirroring the user guide's examples 1:1). Both fully unit "
+        "tested, including an integration test that runs every demo "
+        "step's SQL against a real database and asserts success.",
+        "- Round 2: built the actual ImGui window (AppWindow) on top of "
+        "that tested backend - two tabs, a guided demo (Edellinen/"
+        "Seuraava navigation through all 10 steps) and a free SQL "
+        "console (multiline input, Aja button, result table or error "
+        "message). The guided demo's key correctness mechanism is a "
+        "highest_step_run_ guard that prevents re-executing a step's "
+        "SQL when the user navigates backward to re-view it - re-running "
+        "an INSERT a second time would violate a PRIMARY KEY, since the "
+        "demo's steps are written assuming each runs exactly once.",
         "",
-        "## What was built (4c-2a - LEFT OUTER JOIN + N-table chains)",
-        "- src/parser/tokenizer.hpp/.cpp - LEFT, OUTER keywords.",
-        "- src/parser/ast.hpp - JoinKind gained LeftOuter (was "
-        "Inner-only).",
-        "- src/parser/parser.cpp/.hpp - parse_join_clause() recognizes "
-        "LEFT [OUTER] JOIN alongside [INNER] JOIN.",
-        "- src/planner/planner.cpp/.hpp - build_from_clause() now "
-        "builds a left-deep chain of any length (the previous 2-table "
-        "cap, enforced with a hardcoded PlanError, was removed); each "
-        "JoinPlanNode's kind is copied from its own JoinClause, so a "
-        "chain may freely mix INNER and LEFT OUTER joins.",
-        "- src/executor/join_executor.cpp/.hpp - new "
-        "current_left_matched_ tracking: once the right side is "
-        "exhausted for a left row that matched nothing, a LEFT OUTER "
-        "join emits one NULL-filled fallback row before moving on.",
-        "- src/catalog/catalog.cpp/.hpp, src/storage/tuple.cpp/.hpp - "
-        "the NULL bitmap fix described above.",
-        "",
-        "## What was built (4c-2b - three-valued NULL logic)",
-        "- src/executor/expr_evaluator.cpp/.hpp - compare_values() no "
-        "longer throws on NULL (NULLS-FIRST ordering: two NULLs equal, "
-        "NULL sorts before any non-null value); evaluate_binary()'s "
-        "comparison operators return UNKNOWN (a NULL boolean) "
-        "immediately if either operand is NULL, never reaching "
-        "compare_values(); AND/OR implement the standard SQL "
-        "three-valued truth table (FALSE/TRUE dominate their operator, "
-        "otherwise UNKNOWN propagates); evaluate_unary()'s NOT of NULL "
-        "is NULL; new shared is_true() helper (non-null BOOLEAN, equal "
-        "to true) is now the single place that decides 'did this "
-        "predicate pass'.",
-        "- src/executor/filter_executor.cpp, seq_scan_executor.cpp, "
-        "join_executor.cpp, update_executor.cpp, delete_executor.cpp, "
-        "aggregate_executor.cpp, group_aggregate_executor.cpp - every "
-        "existing ad-hoc boolean-truthiness check (WHERE, ON, HAVING) "
-        "now goes through is_true(), so an UNKNOWN result correctly "
-        "excludes a row instead of throwing or misbehaving.",
-        "- src/executor/aggregate_executor.cpp - AggregateAccumulator "
-        "now skips a row whose evaluated aggregate argument is NULL, "
-        "for every function except COUNT(*), matching the SQL standard.",
+        "## Verification",
+        "The build/test verification was straightforward (zero warnings "
+        "in the project's own code - vendored third-party sources have "
+        "warnings suppressed separately; 832/832 tests pass). Verifying "
+        "the actual GUI window's interactive behavior was harder: this "
+        "sandboxed Windows environment silently ignores "
+        "SetForegroundWindow calls from automation/background processes "
+        "(a real, confirmed Windows foreground-lock restriction) after "
+        "the first screenshot, which limited scripted mouse-click "
+        "testing. The orchestrator worked around this by combining what "
+        "automation COULD confirm (the live process stayed alive and "
+        "responsive, and a screenshot taken immediately after launch "
+        "caught the running window already at step 10 of 10, proving "
+        "every single demo step's SQL - DDL, DML, INNER/LEFT OUTER JOIN "
+        "with a real NULL result, GROUP BY/HAVING, transactions, "
+        "indexes - had executed successfully end-to-end without "
+        "crashing) with a careful manual code review of the "
+        "console-tab and back-navigation logic against the frozen "
+        "header's documented contract, rather than fighting the "
+        "environment restriction further.",
+        "Separately noteworthy: the implementing agent for round 2 was "
+        "interrupted mid-task by an unrelated background-process exit "
+        "(not a code problem). Rather than restarting the round from "
+        "scratch, the orchestrator inspected the partially-finished "
+        "working tree, confirmed every file was complete (not "
+        "truncated) and matched the frozen header's contract, rebuilt "
+        "and retested cleanly, and proceeded to commit that work - the "
+        "interrupted agent had, in fact, already finished and was "
+        "mid-way through its own manual verification when it was cut "
+        "off.",
         "",
         "## Agents used",
-        "- Header/interface design (orchestrator, not delegated): the "
-        "full JoinKind::LeftOuter / N-table chain design, the "
-        "Schema::null_bitmap_bytes() storage-layer fix, and the "
-        "is_true()/compare_values()/evaluate_binary()/evaluate_unary()/ "
-        "AggregateAccumulator three-valued-logic contracts - all frozen "
-        "before delegating implementation, across separate design "
-        "rounds for 4c-2a and 4c-2b.",
-        "- 3 agents (sequential): the first implemented 4c-2a's JOIN "
-        "logic itself (and, working within the pre-fix codebase, "
-        "discovered and clearly flagged the NULL/Tuple round-trip gap "
-        "rather than silently working around it); the second "
-        "implemented the NULL bitmap storage fix plus tightened the "
-        "first agent's workaround tests back to real NULL assertions; "
-        "the third implemented 4c-2b's three-valued logic end-to-end.",
+        "- Header/interface design (orchestrator, not delegated): "
+        "DbSession/QueryResult's contract, DemoStep/build_demo_script()'s "
+        "contract, and AppWindow's full public+private interface "
+        "(including the highest_step_run_ mechanism) - all frozen before "
+        "delegating implementation, across two rounds.",
+        "- 1 agent for the Finnish user guide (research + writing + "
+        "verification against the real binary).",
+        "- 2 agents (sequential) for the GUI: round 1 (CMake vendoring + "
+        "DbSession/demo_script + tests), round 2 (the ImGui window "
+        "itself, on top of round 1's tested backend).",
         "",
         "## Test results",
-        "822/822 tests passing, up from 789/789 at the start of this "
-        "session (18 new in the 4c-2a JOIN round, 15 more in the 4c-2b "
-        "round). Build clean under -Wall -Wextra -Wpedantic, zero "
-        "warnings.",
-        "New tests cover: LEFT OUTER JOIN with unmatched left rows "
-        "(genuinely NULL output columns, not fake zero/empty defaults), "
-        "3-table chains mixing INNER and LEFT OUTER, a regression check "
-        "that all-rows-matched LEFT JOIN behaves like INNER JOIN, the "
-        "NULL bitmap's byte-offset arithmetic, compare_values()'s "
-        "NULLS-FIRST contract, all 9 combinations of "
-        "TRUE/FALSE/UNKNOWN x TRUE/FALSE/UNKNOWN for AND and OR, NOT of "
-        "NULL, every aggregate function skipping NULL inputs except "
-        "COUNT(*), and an end-to-end regression test for the exact "
-        "chained-LEFT-JOIN bug described above.",
-        "Manually smoke-tested via the real minidb.exe REPL, twice "
-        "(once after 4c-2a, once independently after 4c-2b): a 2-table "
-        "LEFT JOIN correctly shows NULL for an unmatched department; "
-        "the 3-table chained LEFT JOIN that threw an error after 4c-2a "
-        "alone now correctly returns the unmatched row with every "
-        "downstream column NULL, with no error, after 4c-2b.",
-        "",
-        "## Tooling note",
-        "On this machine, `ctest`/`gtest_discover_tests` intermittently "
-        "fails certain test binaries with exit code 0xc0000139 "
-        "immediately after a fresh build - confirmed (again, "
-        "independently) to be a transient environment artifact, not a "
-        "real failure. Running every affected binary directly, or "
-        "simply re-running ctest, resolves it with no code changes.",
+        "832/832 tests passing, up from 822/822 at the start of this "
+        "session (10 new in the GUI backend round; the GUI window "
+        "itself has no unit tests, verified manually instead per this "
+        "project's existing UI-testing convention). Build clean under "
+        "-Wall -Wextra -Wpedantic for the project's own code.",
         "",
         "## Security and validation checks",
-        "- No new user-facing SQL grammar was added (no IS NULL/IS NOT "
-        "NULL operator, no NOT NULL constraint enforcement) - this "
-        "session's scope was strictly existing-semantics correctness.",
-        "- catalog.hpp/tuple.hpp's NULL bitmap change was the one "
-        "deliberate exception to this project's 'never touch the "
-        "foundational storage headers' rule, made only after explicit "
-        "user approval of the tradeoff.",
-        "- Confirmed CLAUDE.md remains excluded from git via "
-        ".gitignore before any commit.",
-        "- No new third-party dependencies were introduced.",
+        "- Two new third-party dependencies (Dear ImGui, GLFW) were "
+        "license-checked before adding (both permissive, commercial-"
+        "friendly) and documented in a new LICENSES.md, per this "
+        "project's mandatory new-package checklist.",
+        "- No hardcoded user-specific or machine-specific paths - the "
+        "GUI's demo database path is resolved relative to the current "
+        "working directory, exactly like the existing REPL's default.",
+        "- gui_demo_data/ and imgui.ini (runtime-generated, not source) "
+        "were added to .gitignore.",
+        "- Confirmed CLAUDE.md remains excluded from git via .gitignore "
+        "before any commit.",
         "",
         "## Open tasks / next steps",
-        "- The entire 4-phase 'finish the program' plan (Phase 1-3, 4a, "
-        "4b-1, 4b-2, 4c-1, 4c-2a, 4c-2b) is now functionally complete "
-        "and tested.",
-        "- Four local commits are not yet pushed to GitHub - ask the "
-        "user for permission before pushing in the next session.",
-        "- After pushing, ask the user whether anything else is needed "
-        "before considering the program finished - there is no "
-        "pre-planned next phase.",
+        "- Both this session's commits (docs/kayttoohje.md and the GUI "
+        "application) need the user's permission before pushing to "
+        "GitHub, per this project's standing rule.",
+        "- The GUI's free SQL console tab and back-navigation behavior "
+        "were verified by code review rather than full interactive "
+        "automation, due to this sandboxed environment's window-focus "
+        "restrictions - if the user runs the app themselves and finds "
+        "any issue with those two specific interactions, report it for "
+        "a quick follow-up fix.",
     ]
 
     polku = luo_sessioraportti(
-        "MiniDB - coding session: LEFT OUTER JOIN + three-valued NULL logic (Phase 4c-2, plan complete)",
+        "MiniDB - coding session: Finnish user guide + ImGui graphical demo application",
         rivit,
         project_root / "reports",
     )
