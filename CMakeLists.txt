@@ -74,8 +74,9 @@ add_library(imgui
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl2.cpp
+    ${imgui_SOURCE_DIR}/misc/cpp/imgui_stdlib.cpp
 )
-target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends ${imgui_SOURCE_DIR}/misc/cpp)
 target_link_libraries(imgui PUBLIC glfw OpenGL::GL)
 
 # Vendored third-party source - not this project's own code, so it must not
@@ -397,3 +398,15 @@ add_executable(gui_backend_test
 )
 target_link_libraries(gui_backend_test PRIVATE minidb_gui_backend GTest::gtest_main)
 gtest_discover_tests(gui_backend_test)
+
+# --- GUI application (Round 2): AppWindow (ImGui rendering) + entry point ---
+# WHY no test executable here: rendering/window code is verified manually
+# (see this round's manual verification steps) - minidb_gui_backend's own
+# logic (DbSession, build_demo_script()) is already unit tested above via
+# gui_backend_test, which is all of this target's behavior that is
+# meaningfully unit-testable without a real display.
+add_executable(minidb_gui
+    src/gui/app_window.cpp
+    src/gui/main_gui.cpp
+)
+target_link_libraries(minidb_gui PRIVATE minidb_gui_backend imgui)

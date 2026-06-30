@@ -18,6 +18,12 @@ Makefile
 *.wal
 *.db
 
+# GUI-demosovelluksen ajonaikaiset tiedostot (demo-tietokanta + ImGui:n
+# ikkuna-asetustiedosto) - eivät lähdekoodia, syntyvät minidb_gui.exe:n
+# käynnistyessä
+gui_demo_data/
+imgui.ini
+
 # Ympäristömuuttujat ja salaisuudet
 .env
 *.pem
