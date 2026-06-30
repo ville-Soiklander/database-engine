@@ -33,6 +33,55 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(spdlog)
 
+# --- GLFW: window/input library for the (later round's) ImGui-based GUI ---
+# Examples/tests/docs are disabled to keep the build fast and to avoid
+# pulling in targets this project never uses.
+FetchContent_Declare(
+    glfw
+    GIT_REPOSITORY https://github.com/glfw/glfw.git
+    GIT_TAG        3.4
+)
+set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(glfw)
+
+# Vendored third-party source - not this project's own code, so it must not
+# be held to this project's zero-warning bar (see add_compile_options above).
+target_compile_options(glfw PRIVATE -w)
+
+# --- Dear ImGui: immediate-mode GUI library for the (later round's) GUI ---
+# ImGui ships no CMakeLists.txt of its own (plain source drop), so the
+# library target is declared by hand here, compiling only the core files
+# plus the GLFW + OpenGL2 backend (OpenGL2 needs no separate loader library
+# like glad/gl3w - just the system opengl32 - keeping the dependency surface
+# minimal). imgui_demo.cpp is intentionally excluded: not needed, only adds
+# compile time.
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG        v1.91.5
+)
+FetchContent_MakeAvailable(imgui)
+
+find_package(OpenGL REQUIRED)
+
+add_library(imgui
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl2.cpp
+)
+target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_link_libraries(imgui PUBLIC glfw OpenGL::GL)
+
+# Vendored third-party source - not this project's own code, so it must not
+# be held to this project's zero-warning bar (see add_compile_options above).
+target_compile_options(imgui PRIVATE -w)
+
 # Moduulikohtaiset kirjasto- ja testitargetit lisätään tähän sitä
 # mukaa kun moduulit valmistuvat.
 
@@ -326,3 +375,25 @@ add_executable(repl_logic_test
 target_link_libraries(repl_logic_test PRIVATE minidb_shell GTest::gtest_main)
 
 gtest_discover_tests(repl_logic_test)
+
+# --- GUI backend (Round 1): UI-framework-agnostic DbSession + demo script ---
+# WHY this is a separate library from minidb_shell rather than folded into
+# it: DbSession is REPL's sibling, not a refactor of it (see
+# src/gui/db_session.hpp's file-level WHY) - it needs the same
+# executor+concurrency stack minidb_shell already depends on, but must stay
+# decoupled from REPL's stdin/stdout-specific code. No GUI executable target
+# is added here - that is a later round's work, once actual ImGui/GLFW
+# rendering code exists on top of this backend.
+add_library(minidb_gui_backend
+    src/gui/db_session.cpp
+    src/gui/demo_script.cpp
+)
+target_include_directories(minidb_gui_backend PUBLIC src)
+target_link_libraries(minidb_gui_backend PUBLIC minidb_executor minidb_concurrency)
+
+add_executable(gui_backend_test
+    tests/gui/db_session_test.cpp
+    tests/gui/demo_script_test.cpp
+)
+target_link_libraries(gui_backend_test PRIVATE minidb_gui_backend GTest::gtest_main)
+gtest_discover_tests(gui_backend_test)
