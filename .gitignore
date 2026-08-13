@@ -49,5 +49,8 @@ reports/
 # Orkestraattorin sisäiset ohjeet - eivät koskaan GitHubiin
 CLAUDE.md
 
+# Claude Code -paikallisasetukset (voi sisältää koneen omia polkuja)
+.claude/
+
 # Orkestraattorin poikkiprojektinen automuisti - ei tähän repoon
 memory/
