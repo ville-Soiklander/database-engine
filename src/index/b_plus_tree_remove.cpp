@@ -370,9 +370,16 @@ void BPlusTree<KeyType, ValueType, KeyComparator>::coalesce_or_redistribute(BPlu
             // WHY: the separator key that was in the parent must "come down"
             // to maintain B+Tree ordering within the merged node.
             int left_size = left_int->get_size();
-            // separator_idx always points at the key between left and right
-            // in the parent, regardless of which way we built left/right.
-            int sep_idx   = node_is_left ? separator_idx : separator_idx;
+            // WHY no orientation check here: under the index-0-key convention
+            // key_at(i) is the separator between value_at(i-1) and value_at(i),
+            // so the key between left and right always lives at `right_idx`.
+            // Both sibling orientations already set separator_idx == right_idx:
+            //   - node_idx > 0  (left sibling):  right_idx = node_idx    and
+            //                                    separator_idx = node_idx
+            //   - node_idx == 0 (right sibling): right_idx = sibling_idx = 1
+            //                                    and separator_idx = 1
+            // Hence separator_idx can be used directly for either orientation.
+            int sep_idx   = separator_idx;
             KeyType sep   = parent->key_at(sep_idx);
 
             left_int->set_key_at(left_size, sep);

@@ -435,6 +435,118 @@ TEST_F(BPlusTreeTest, Remove_Coalesce_LeafPages) {
     }
 }
 
+/// Mirror image of Remove_Coalesce_LeafPages: force the LEFT leaf to underflow
+/// so it must merge into its RIGHT sibling (instead of the right leaf merging
+/// into the left). This exercises the opposite coalesce orientation, where the
+/// surviving node is the right sibling and the separator key in the parent is
+/// updated/removed accordingly.
+TEST_F(BPlusTreeTest, Remove_Coalesce_LeafPages_MergeIntoRightSibling) {
+    auto tree = make_tree(/*leaf_max=*/4, /*internal_max=*/4);
+    // 8 inserts → two leaves with 4 entries each (keys 0..3 left, 4..7 right).
+    for (int64_t k = 0; k < 8; ++k) {
+        ASSERT_TRUE(tree->insert(k, rid_for(k)));
+    }
+    // Remove 3 entries from the LEFT leaf: 0, 1, 2.
+    // This leaves that leaf with 1 entry < min_size (2), forcing a coalesce in
+    // which the left leaf is merged into the right sibling.
+    EXPECT_TRUE(tree->remove(0));
+    EXPECT_TRUE(tree->remove(1));
+    EXPECT_TRUE(tree->remove(2));
+
+    // All remaining keys (3..7) must still be findable via a full tree descent.
+    for (int64_t k = 3; k < 8; ++k) {
+        std::vector<RID> res;
+        EXPECT_TRUE(tree->get_value(k, &res)) << "k=" << k;
+        ASSERT_EQ(res.size(), 1u) << "k=" << k;
+        EXPECT_EQ(res[0], rid_for(k)) << "k=" << k;
+    }
+    // The removed keys must no longer be present.
+    for (int64_t k : {0, 1, 2}) {
+        std::vector<RID> res;
+        EXPECT_FALSE(tree->get_value(k, &res)) << "k=" << k;
+    }
+}
+
+/// Build a three-level tree (root + internal level + leaves), then remove
+/// enough keys that an INTERNAL node underflows and must coalesce with a
+/// sibling. This is the only test that targets the internal-node coalesce path
+/// specifically (leaf coalesce is covered above).
+///
+/// WHY the cross-check between two access paths is the heart of this test:
+/// when two internal nodes are merged, the parent's separator key for the
+/// merged range must be pulled down into the surviving node in exactly the
+/// right slot. If that separator key is wrong, the child pointers to the
+/// right-hand subtree of the merged node become unreachable through a top-down
+/// descent — get_value() would take the wrong branch and return false for a
+/// key that is still physically in the tree. The leaf-level sibling chain,
+/// however, is untouched by a bad separator, so the iterator (which walks
+/// leaf-to-leaf via next-pointers) would STILL report that key as present.
+/// Therefore the iterator set (leaf-chain traversal) and the get_value set
+/// (root-to-leaf descent) must be identical; any divergence is precisely the
+/// signature of a wrong separator key produced during internal coalesce.
+TEST_F(BPlusTreeTest, Remove_Coalesce_InternalPages) {
+    auto tree = make_tree(/*leaf_max=*/4, /*internal_max=*/4);
+
+    // 40 sequential inserts with small node fan-out (4) force multiple leaf
+    // splits, then internal splits, producing a root + internal level + leaves
+    // (at least three levels).
+    constexpr int64_t N = 40;
+    for (int64_t k = 0; k < N; ++k) {
+        ASSERT_TRUE(tree->insert(k, rid_for(k)));
+    }
+
+    // Remove a large contiguous block from the middle/low range. Deleting many
+    // adjacent keys collapses whole leaves, which in turn shrinks their parent
+    // internal nodes below min_size and forces internal-node coalescing (not
+    // just leaf coalescing). We keep the high range (28..39) intact so that a
+    // wrong separator key produced while merging internal nodes would strand
+    // those still-present keys on an unreachable subtree.
+    std::vector<int64_t> removed;
+    for (int64_t k = 0; k < 28; ++k) {
+        EXPECT_TRUE(tree->remove(k)) << "k=" << k;
+        removed.push_back(k);
+    }
+
+    // Surviving keys: 28..39 must all be findable via a full tree descent.
+    for (int64_t k = 28; k < N; ++k) {
+        std::vector<RID> res;
+        EXPECT_TRUE(tree->get_value(k, &res)) << "k=" << k;
+        ASSERT_EQ(res.size(), 1u) << "k=" << k;
+        EXPECT_EQ(res[0], rid_for(k)) << "k=" << k;
+    }
+    // Removed keys must no longer be present via descent.
+    for (int64_t k : removed) {
+        std::vector<RID> res;
+        EXPECT_FALSE(tree->get_value(k, &res)) << "k=" << k;
+    }
+
+    // WHY: cross-check the two independent access paths (see test header). The
+    // iterator walks the leaf sibling chain; get_value descends the tree from
+    // the root through the internal nodes. A wrong separator key from internal
+    // coalesce corrupts only the descent path, so these two views would diverge
+    // exactly on the stranded keys. They must be identical.
+    std::vector<int64_t> keys_via_iterator;
+    for (auto it = tree->begin(); !it.is_end(); ++it) {
+        keys_via_iterator.push_back((*it).first);
+    }
+    for (int64_t k : keys_via_iterator) {
+        std::vector<RID> res;
+        EXPECT_TRUE(tree->get_value(k, &res))
+            << "key " << k << " is reachable via the leaf chain (iterator) but "
+            << "NOT via top-down descent (get_value) — this is the signature "
+            << "of a wrong separator key during internal-node coalesce";
+    }
+    // And the counts must match: iterator sees exactly the surviving keys.
+    EXPECT_EQ(keys_via_iterator.size(), static_cast<size_t>(N - 28));
+
+    // The iterator must also enumerate exactly keys 28..39 in ascending order.
+    int64_t expected = 28;
+    for (int64_t k : keys_via_iterator) {
+        EXPECT_EQ(k, expected) << "iterator order/content mismatch";
+        ++expected;
+    }
+}
+
 /// Build a two-level tree (root + leaf children), then remove all but one
 /// entry. The tree must shrink to a single-leaf root. get_value and the
 /// iterator must still work correctly afterward.

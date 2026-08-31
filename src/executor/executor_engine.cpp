@@ -1,8 +1,10 @@
 #include "executor/executor_engine.hpp"
 
 #include <cstdint>
+#include <exception>
 #include <unordered_map>
 
+#include "common/logger.hpp"
 #include "concurrency/transaction.hpp"
 #include "executor/aggregate_executor.hpp"
 #include "executor/create_index_executor.hpp"
@@ -228,11 +230,28 @@ std::pair<std::vector<Tuple>, Schema> ExecutorEngine::run(const std::string& sql
             // boundary_index is always 0 here: an implicit transaction
             // (one auto-begun for a single statement) never has any
             // savepoints, so the whole write set must be undone.
+            //
+            // The discarded secondary failure is logged at warn level so it
+            // leaves a trace an operator can investigate; it is still never
+            // rethrown and never replaces the original exception.
             try {
                 undo_transaction_writes_from(txn, 0);
+            } catch (const std::exception& e) {
+                // Separate branch from catch(...) purely to capture e.what() -
+                // control flow is identical: swallowed, abort() runs next.
+                MINIDB_WARN(
+                    "ExecutorEngine::execute: undo of implicit transaction's writes failed "
+                    "(txn_id={}): {} - discarded, aborting transaction and rethrowing the "
+                    "original statement error",
+                    txn->get_txn_id(), e.what());
             } catch (...) {
                 // Intentionally swallowed - see the WHY above. abort() must
                 // still run unconditionally next.
+                MINIDB_WARN(
+                    "ExecutorEngine::execute: undo of implicit transaction's writes failed with "
+                    "a non-std exception (txn_id={}) - discarded, aborting transaction and "
+                    "rethrowing the original statement error",
+                    txn->get_txn_id());
             }
             txn_manager_->abort(txn);
             ctx_.txn = nullptr;

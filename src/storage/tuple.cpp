@@ -49,7 +49,18 @@ Tuple::Tuple(std::vector<Value> values, const Schema* schema) {
     // (bit left at 0) - only NULL columns need an explicit bit set here.
     for (uint32_t i = 0; i < schema->get_column_count(); ++i) {
         if (values[i].is_null()) {
-            data_[i / 8] |= static_cast<char>(1u << (i % 8));
+            // WHY the unsigned round-trip: data_ holds plain `char`, which is
+            // signed on the target platforms. Bit 7 of the mask (i % 8 == 7)
+            // is value 128, which does not fit a signed char, so a direct
+            // static_cast<char> is an implementation-defined conversion. This
+            // bitmap is part of the on-disk tuple format, so the bit pattern
+            // must be well defined, not merely "works in practice". Aliasing
+            // the byte through unsigned char& is explicitly permitted by the
+            // standard and refers to the exact same storage, so the OR happens
+            // in a type where every bit pattern is defined and no conversion
+            // occurs at all. The stored byte is bit-for-bit unchanged.
+            auto& byte = reinterpret_cast<unsigned char&>(data_[i / 8]);
+            byte |= static_cast<unsigned char>(1u << (i % 8));
         }
     }
 
@@ -74,7 +85,14 @@ Value Tuple::get_value(const Schema* schema, uint32_t col_idx) const {
     // data bytes were never written by a meaningful serialize_to() call (a
     // NULL Value's serialize_to() is a no-op) - so we must not attempt to
     // deserialize them, and instead return a fresh NULL Value directly.
-    if (data_[col_idx / 8] & static_cast<char>(1u << (col_idx % 8))) {
+    //
+    // WHY the unsigned read: data_ holds signed `char`, so bit 7 of a bitmap
+    // byte makes the value negative and the mask static_cast<char>(128) is an
+    // implementation-defined conversion. Reading the byte as unsigned char
+    // keeps every bit pattern well defined and matches exactly how the bit was
+    // written in the constructor. This is a pure read - no stored byte changes.
+    const auto bitmap_byte = static_cast<unsigned char>(data_[col_idx / 8]);
+    if ((bitmap_byte & static_cast<unsigned char>(1u << (col_idx % 8))) != 0) {
         return Value();
     }
 

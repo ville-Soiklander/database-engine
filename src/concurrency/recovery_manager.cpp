@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 
+#include "common/logger.hpp"
 #include "storage/table_heap.hpp"
 
 namespace minidb {
@@ -133,11 +134,25 @@ void RecoveryManager::redo_pass() {
         // undo_pass()'s identical reasoning - one unexpected failure
         // replaying a single record must not prevent recovery from
         // continuing to redo the rest of the WAL, nor from reaching
-        // undo_pass() afterward.
+        // undo_pass() afterward. The failure is logged at warn level (it is
+        // never rethrown) so the event leaves a trace an operator can
+        // investigate instead of disappearing silently.
         try {
             redo_write_record(record);
+        } catch (const std::exception& e) {
+            // Separate branch from catch(...) purely to capture e.what() -
+            // control flow is identical: swallowed, recovery continues.
+            MINIDB_WARN(
+                "RecoveryManager::redo_pass: redo of log record failed (lsn={}, txn_id={}, "
+                "type={}, table='{}'): {} - record skipped, recovery continues",
+                record.lsn, record.txn_id, static_cast<int>(record.type), record.table_name,
+                e.what());
         } catch (...) {
             // Intentionally swallowed - see the WHY above.
+            MINIDB_WARN(
+                "RecoveryManager::redo_pass: redo of log record failed with a non-std exception "
+                "(lsn={}, txn_id={}, type={}, table='{}') - record skipped, recovery continues",
+                record.lsn, record.txn_id, static_cast<int>(record.type), record.table_name);
         }
     }
 }
@@ -302,12 +317,26 @@ void RecoveryManager::undo_pass() {
         // records, nor the next loser transaction's entirely independent
         // write set - recover() is meant to bring the database back online
         // as completely as possible, not to halt entirely on the first
-        // problem it meets.
+        // problem it meets. The failure is logged at warn level (it is never
+        // rethrown) so the event leaves a trace an operator can investigate
+        // instead of disappearing silently.
         for (auto it = records.rbegin(); it != records.rend(); ++it) {
             try {
                 undo_write_record(*it, rid_remap);
+            } catch (const std::exception& e) {
+                // Separate branch from catch(...) purely to capture e.what() -
+                // control flow is identical: swallowed, recovery continues.
+                MINIDB_WARN(
+                    "RecoveryManager::undo_pass: undo of log record failed (lsn={}, txn_id={}, "
+                    "type={}, table='{}'): {} - record skipped, recovery continues",
+                    it->lsn, txn_id, static_cast<int>(it->type), it->table_name, e.what());
             } catch (...) {
                 // Intentionally swallowed - see the WHY above.
+                MINIDB_WARN(
+                    "RecoveryManager::undo_pass: undo of log record failed with a non-std "
+                    "exception (lsn={}, txn_id={}, type={}, table='{}') - record skipped, "
+                    "recovery continues",
+                    it->lsn, txn_id, static_cast<int>(it->type), it->table_name);
             }
         }
     }

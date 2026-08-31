@@ -28,10 +28,20 @@ namespace minidb {
  *
  * All keys are uppercase so the tokenizer can normalise an identifier by
  * uppercasing it before lookup without branching on each character.
- * The table is constructed once (static local) and reused for every call to
- * tokenize().
+ * The table is constructed once (function-local static, initialised on the
+ * first call in a thread-safe way) and reused for every call to tokenize().
+ *
+ * WHY a function-local static instead of a namespace-scope static object:
+ * constructing the map allocates, so its initialiser can throw. A throwing
+ * initialiser at namespace scope runs before main() and cannot be caught by
+ * any handler (clang-tidy bugprone-throwing-static-initialization). Moving it
+ * inside a function defers construction to the first call, where an exception
+ * propagates normally to the caller of tokenize().
+ *
+ * @return Const reference to the shared keyword lookup table.
  */
-static const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
+static const std::unordered_map<std::string, TokenType>& keyword_map() {
+    static const std::unordered_map<std::string, TokenType> map = {
     // DML keywords
     {"SELECT",     TokenType::SELECT},
     {"FROM",       TokenType::FROM},
@@ -119,7 +129,9 @@ static const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
     {"BOOLEAN",    TokenType::BOOLEAN_KW},
     {"BOOL",       TokenType::BOOL_KW},
     {"TIMESTAMP",  TokenType::TIMESTAMP_KW},
-};
+    };
+    return map;
+}
 
 // ---------------------------------------------------------------------------
 // Tokenizer::tokenize
@@ -323,8 +335,9 @@ std::vector<Token> Tokenizer::tokenize(const std::string& sql) const {
                 upper += static_cast<char>(std::toupper(ch));
             }
 
-            auto it = KEYWORD_MAP.find(upper);
-            if (it != KEYWORD_MAP.end()) {
+            const auto& keywords = keyword_map();
+            auto it = keywords.find(upper);
+            if (it != keywords.end()) {
                 // Keyword: value is the canonical uppercase spelling.
                 result.push_back({it->second, upper, tok_line, tok_col});
             } else {
