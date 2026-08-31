@@ -1,0 +1,66 @@
+# clang-tidy configuration for the MiniDB database engine.
+#
+# WHY this tool: Semgrep's C++ parser does not support C++17 structured
+# bindings, which this codebase uses. It silently failed to parse three of the
+# most important translation units (catalog.cpp, buffer_pool_manager.cpp,
+# recovery_manager.cpp) while still reporting a successful scan. clang-tidy
+# parses with a real C++ front end, so it sees the code the compiler sees.
+#
+# WHY this check selection: the goal is finding real defects (memory safety,
+# lifetime, undefined behaviour, resource leaks) in a storage engine that
+# does raw byte serialisation and manual page pinning. Pure style checks are
+# deliberately left out so that the signal-to-noise ratio stays high enough
+# that the report is actually read.
+
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  concurrency-*,
+  misc-*,
+  performance-*,
+  cppcoreguidelines-init-variables,
+  cppcoreguidelines-pro-type-member-init,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-virtual-class-destructor,
+  modernize-use-nullptr,
+  modernize-use-override,
+  -bugprone-easily-swappable-parameters,
+  -misc-non-private-member-variables-in-classes,
+  -misc-include-cleaner,
+  -misc-const-correctness,
+  -cert-err58-cpp
+
+# WHY these exclusions:
+#   bugprone-easily-swappable-parameters
+#     Fires on almost every function taking two same-typed arguments
+#     (page_id + slot_num, offset + length). Hundreds of hits, no real bugs.
+#   misc-non-private-member-variables-in-classes
+#     Flags the plain-old-data page/tuple structs, which are intentionally
+#     public aggregates for serialisation.
+#   misc-include-cleaner
+#     Suggests include changes based on clang's own header layout, which does
+#     not match the MinGW/GCC toolchain this project actually builds with.
+#   cert-err58-cpp
+#     Fires on every GoogleTest static test registration object.
+#   misc-const-correctness
+#     Suggests adding const to local variables. The first full audit produced
+#     855 unique findings, of which 735 came from this single check while only
+#     120 pointed at anything that could be a defect. A report where real
+#     findings sit at a 1-in-8 ratio does not get read, and an analysis nobody
+#     reads catches nothing. Disabled deliberately: this is a readability
+#     preference, and it never once indicated a bug in this codebase.
+
+# Only report problems in this project's own headers, never in the vendored
+# dependencies pulled in by FetchContent (GoogleTest, spdlog, Dear ImGui, GLFW).
+HeaderFilterRegex: '.*[\\/]src[\\/].*'
+
+# WHY not WarningsAsErrors here: this file is shared by the interactive local
+# run and by CI. The failure policy belongs to the runner
+# (scripts/run_static_analysis.ps1 and the CI workflow), which decides which
+# severities block a push. Encoding it here would make an exploratory local
+# run fail as loudly as a release gate.
+WarningsAsErrors: ''
+
+FormatStyle: none

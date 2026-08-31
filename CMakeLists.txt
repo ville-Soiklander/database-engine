@@ -10,6 +10,12 @@ endif()
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 
+# Emit compile_commands.json into the build directory.
+# WHY: clang-tidy needs the exact compiler invocation (include paths, standard,
+# defines) for every translation unit in order to parse the code the same way
+# the compiler does. Without this database the static analysis step cannot run.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 include_directories(src)
 
 enable_testing()
@@ -285,6 +291,10 @@ add_library(minidb_concurrency
 target_include_directories(minidb_concurrency PUBLIC src)
 target_link_libraries(minidb_concurrency PUBLIC minidb_table)
 target_link_libraries(minidb_concurrency PRIVATE Threads::Threads)
+# WHY: recovery_manager.cpp logs redo/undo failures that are deliberately
+# swallowed, so this target needs the logger. The other spdlog links above are
+# PRIVATE, which means their include directories do not propagate here.
+target_link_libraries(minidb_concurrency PRIVATE spdlog::spdlog)
 
 add_executable(log_manager_transaction_test
     tests/concurrency/log_manager_and_transaction_test.cpp
@@ -326,6 +336,10 @@ add_library(minidb_executor
 )
 target_include_directories(minidb_executor PUBLIC src)
 target_link_libraries(minidb_executor PUBLIC minidb_planner minidb_table minidb_concurrency)
+# WHY: executor_engine.cpp logs the deliberately swallowed cleanup failure of an
+# implicit transaction. minidb_concurrency links spdlog PRIVATE, so its include
+# directories are not visible here and this target needs its own link.
+target_link_libraries(minidb_executor PRIVATE spdlog::spdlog)
 
 add_executable(query_executor_test
     tests/executor/expr_evaluator_and_query_executor_test.cpp

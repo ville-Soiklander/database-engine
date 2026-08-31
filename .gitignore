@@ -1,5 +1,7 @@
 # Build-artefaktit
 build/
+build-analysis/
+compile_commands.json
 out/
 *.o
 *.obj

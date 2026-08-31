@@ -1,0 +1,67 @@
+# Static analysis CI for the MiniDB database engine.
+#
+# WHY only Semgrep runs here (and not clang-tidy): clang-tidy needs a full CMake
+# configuration and, through the GUI target, the GLFW system libraries, which
+# makes a Linux runner heavy and slow to keep green. Semgrep compiles nothing,
+# so it runs in seconds and never flakes. clang-tidy is therefore the local
+# pre-push gate (scripts/run_static_analysis.ps1); Semgrep is the shared gate
+# that every push and pull request must pass.
+#
+# WHY the scope is non-C++ files: Semgrep's C++ parser does not support C++17
+# structured bindings and silently skips the translation units that use them.
+# All C++ analysis is owned by clang-tidy; here Semgrep enforces the project's
+# secret and anonymity rules over the Python tooling, the CI YAML and any other
+# non-C++ assets, which is the role in which it is reliable.
+
+name: static-analysis
+
+# WHY these triggers: every push to main and every pull request targeting it is
+# checked, so a secret or a hardcoded path cannot reach the default branch
+# without the rules having run against it first.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# WHY least privilege: the job only reads the checked-out code, so the workflow
+# token is restricted to read-only contents and nothing else.
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    name: semgrep (secrets and anonymity)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Semgrep
+        # WHY the version is pinned: an unpinned analyzer can change its rule
+        # engine between runs and fail a build that did not change, so the exact
+        # version reviewed for this project is fixed here and bumped on purpose.
+        run: python -m pip install "semgrep==1.175.0"
+
+      - name: Run Semgrep over non-C++ assets
+        # WHY --metrics=off: it stops Semgrep from sending scan telemetry (file
+        # names, rule hits) to a third-party service, which would leak the
+        # repository's structure. The scan uses only the local rule file, never
+        # "--config auto" or a logged-in account, for the same reason.
+        #
+        # WHY --error: this is the shared gate, so any finding must fail the job.
+        # (The local script defaults to non-failing and gates only with an
+        # explicit -FailOnFindings, because an exploratory local run should not
+        # abort on the first hit.)
+        run: >-
+          semgrep scan
+          --config .semgrep/rules/minidb-secrets-and-anonymity.yml
+          --metrics=off
+          --error
+          scripts/ .github/
