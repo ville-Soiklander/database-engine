@@ -163,6 +163,12 @@ void Value::serialize_to(char* storage, uint32_t col_length) const {
                 static_cast<uint32_t>(str.size()) < col_length
                     ? static_cast<uint32_t>(str.size())
                     : col_length;
+            // WHY NOLINT: `storage` is a fixed-width column slot, not a C
+            // string. The bytes copied here are the raw VARCHAR payload and the
+            // remainder of the slot is zero-padded on the next line, so a NUL
+            // terminator is neither written nor expected. The length is carried
+            // separately by the tuple layout, so this memcpy is correct.
+            // NOLINTNEXTLINE(bugprone-not-null-terminated-result)
             std::memcpy(storage, str.data(), copy_len);
             // Zero-pad any remaining bytes in the slot.
             if (copy_len < col_length) {

@@ -298,6 +298,12 @@ uint32_t Column::fixed_length() const {
             return 8;
         case TypeId::FLOAT:
             return 4;
+        // WHY NOLINT: DOUBLE and TIMESTAMP genuinely have the same on-disk
+        // width (8 bytes) but are distinct types listed explicitly so this
+        // size table stays a readable one-line-per-type mapping. Merging them
+        // via fall-through would misleadingly imply they are the same type,
+        // unlike the INT/INTEGER keyword synonyms in the parser.
+        // NOLINTNEXTLINE(bugprone-branch-clone)
         case TypeId::DOUBLE:
             return 8;
         case TypeId::TIMESTAMP:

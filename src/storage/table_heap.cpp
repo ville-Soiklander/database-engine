@@ -362,7 +362,7 @@ void TableHeap::Iterator::advance_to_valid() {
 
         // Choose the correct lookup depending on whether we are starting a
         // fresh page or continuing from a known slot.
-        uint32_t idx;
+        uint32_t idx = 0;
         if (cur_slot_num_ == UINT32_MAX) {
             idx = tp->get_first_valid_tuple_index();
         } else {

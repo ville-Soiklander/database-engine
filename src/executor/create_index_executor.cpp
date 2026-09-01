@@ -43,7 +43,7 @@ bool CreateIndexExecutor::next(Tuple* /*tuple*/) {
         for (auto it = table_heap.begin(); !it.is_end(); ++it) {
             const Tuple& row = *it;
             Value key_value = row.get_value(&schema, col_idx);
-            int64_t key;
+            int64_t key = 0;
             switch (key_value.get_type_id()) {
                 case TypeId::INTEGER:
                     key = static_cast<int64_t>(key_value.get_integer());

@@ -309,7 +309,7 @@ private:
      *
      * See the class-level "next_page_id linked list" section.
      */
-    page_id_t next_page_id_;
+    page_id_t next_page_id_ = INVALID_PAGE_ID;
 
     /**
      * @brief Flexible array of (key, value) pairs, kept in ascending key

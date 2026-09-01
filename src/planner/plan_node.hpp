@@ -470,13 +470,13 @@ struct FilterPlanNode : PlanNode {
  */
 struct AggregateSpec {
     /** @brief Which aggregate function to compute. Mirrors AggregateExpr::func. */
-    AggregateFunc func;
+    AggregateFunc func{};
 
     /** @brief True only for the COUNT(*) form. Mirrors AggregateExpr::is_count_star. */
-    bool is_count_star;
+    bool is_count_star = false;
 
     /** @brief True iff DISTINCT preceded the argument. Mirrors AggregateExpr::distinct. */
-    bool distinct;
+    bool distinct = false;
 
     /** @brief The expression to aggregate, or nullptr iff is_count_star. Mirrors AggregateExpr::argument. */
     std::unique_ptr<Expr> argument;
@@ -578,7 +578,7 @@ struct AggregatePlanNode : PlanNode {
  */
 struct GroupSelectItem {
     /** @brief True iff this item is an aggregate call; false iff it is a plain group-by column reference. */
-    bool is_aggregate;
+    bool is_aggregate = false;
 
     /**
      * @brief The column's name, valid iff !is_aggregate.

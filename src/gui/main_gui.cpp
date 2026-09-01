@@ -37,7 +37,7 @@ int main() {
         minidb::AppWindow app(db_path);
         app.run();
     } catch (const std::exception& e) {
-        std::cerr << "MiniDB GUI: failed to start (" << e.what() << ")" << std::endl;
+        std::cerr << "MiniDB GUI: failed to start (" << e.what() << ")" << '\n';
         return 1;
     }
 

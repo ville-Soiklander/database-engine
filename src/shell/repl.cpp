@@ -183,14 +183,14 @@ void REPL::execute_and_print(const std::string& sql) {
         } else {
             // DML/DDL statements produce no rows/columns - print a short
             // confirmation instead so the user knows the statement ran.
-            std::cout << "OK (" << rows.size() << " rows)" << std::endl;
+            std::cout << "OK (" << rows.size() << " rows)" << '\n';
         }
     } catch (const ParseError& e) {
-        std::cout << "Error: " << e.what() << std::endl;
+        std::cout << "Error: " << e.what() << '\n';
     } catch (const PlanError& e) {
-        std::cout << "Error: " << e.what() << std::endl;
+        std::cout << "Error: " << e.what() << '\n';
     } catch (const ExecutionError& e) {
-        std::cout << "Error: " << e.what() << std::endl;
+        std::cout << "Error: " << e.what() << '\n';
     }
 }
 
@@ -204,7 +204,7 @@ void REPL::print_table(const std::vector<Tuple>& rows, const Schema& schema) {
         }
         header << schema.get_column(i).name;
     }
-    std::cout << header.str() << std::endl;
+    std::cout << header.str() << '\n';
 
     for (const Tuple& row : rows) {
         std::ostringstream line;
@@ -214,10 +214,10 @@ void REPL::print_table(const std::vector<Tuple>& rows, const Schema& schema) {
             }
             line << row.get_value(&schema, i).to_string();
         }
-        std::cout << line.str() << std::endl;
+        std::cout << line.str() << '\n';
     }
 
-    std::cout << "(" << rows.size() << " rows)" << std::endl;
+    std::cout << "(" << rows.size() << " rows)" << '\n';
 }
 
 void REPL::print_help() {
@@ -226,7 +226,7 @@ void REPL::print_help() {
                  ".indexes         list every index on every table\n"
                  ".help            show this list of meta-commands\n"
                  ".quit / .exit    exit the REPL"
-              << std::endl;
+              << '\n';
 }
 
 bool REPL::handle_meta_command(const std::string& line) {
@@ -269,25 +269,25 @@ bool REPL::handle_meta_command(const std::string& line) {
 
     // Unrecognized '.' command: still "handled" (return true) so run()
     // does not try to feed it to the SQL pipeline, but report it clearly.
-    std::cout << "Unknown command: " << trimmed << " (try .help)" << std::endl;
+    std::cout << "Unknown command: " << trimmed << " (try .help)" << '\n';
     return true;
 }
 
 void REPL::print_tables() {
     const std::vector<std::string> names = catalog_->get_table_names();
     if (names.empty()) {
-        std::cout << "No tables." << std::endl;
+        std::cout << "No tables." << '\n';
         return;
     }
     for (const std::string& name : names) {
-        std::cout << name << std::endl;
+        std::cout << name << '\n';
     }
 }
 
 void REPL::print_schema(const std::string& table_name) {
     TableInfo* table = catalog_->get_table(table_name);
     if (table == nullptr) {
-        std::cout << "Error: no such table: " << table_name << std::endl;
+        std::cout << "Error: no such table: " << table_name << '\n';
         return;
     }
 
@@ -296,7 +296,7 @@ void REPL::print_schema(const std::string& table_name) {
         const Column& col = schema.get_column(i);
         std::cout << col.name << " " << type_to_string(col.type, col.length)
                    << (col.nullable ? " NULL" : " NOT NULL")
-                   << (col.primary_key ? " PRIMARY KEY" : "") << std::endl;
+                   << (col.primary_key ? " PRIMARY KEY" : "") << '\n';
     }
 }
 
@@ -311,13 +311,13 @@ void REPL::print_indexes() {
             if (!index->column_name.empty()) {
                 std::cout << "(" << index->column_name << ")";
             }
-            std::cout << std::endl;
+            std::cout << '\n';
             printed_any = true;
         }
     }
 
     if (!printed_any) {
-        std::cout << "No indexes." << std::endl;
+        std::cout << "No indexes." << '\n';
     }
 }
 

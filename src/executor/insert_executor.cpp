@@ -132,7 +132,7 @@ bool InsertExecutor::next(Tuple* /*tuple*/) {
 
     Tuple new_tuple(values, &schema);
     TableHeap table_heap(ctx_->bpm, info->first_page_id);
-    RID rid;
+    RID rid{};
     if (!table_heap.insert_tuple(new_tuple, &rid)) {
         throw ExecutionError("failed to insert row into table '" + plan_->table_name +
                               "' (out of buffer pool space, or row too large for one page)");

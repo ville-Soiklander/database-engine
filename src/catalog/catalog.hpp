@@ -459,7 +459,7 @@ struct IndexInfo {
      * `Catalog::get_index(index_oid_t)`. Monotonically increasing,
      * never reused.
      */
-    index_oid_t oid;
+    index_oid_t oid{};
 
     /**
      * @brief The `leaf_max_size` this index's `BPlusTree` was constructed
@@ -474,14 +474,14 @@ struct IndexInfo {
      * deciding to split a NEW leaf page; it is not itself re-derived
      * from any already-written page's header.
      */
-    int leaf_max_size;
+    int leaf_max_size{};
 
     /**
      * @brief The `internal_max_size` this index's `BPlusTree` was
      *        constructed with. Same persistence rationale as
      *        `leaf_max_size`.
      */
-    int internal_max_size;
+    int internal_max_size{};
 
     /**
      * @brief The in-memory B+Tree that implements the index.

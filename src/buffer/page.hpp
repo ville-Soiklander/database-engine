@@ -106,6 +106,12 @@ struct Page {
      * default values (`page_id = INVALID_PAGE_ID`, `pin_count = 0`,
      * `is_dirty = false`).
      */
+    // WHY NOLINT: clang-tidy's cppcoreguidelines-pro-type-member-init flags
+    // `data` as uninitialized because it cannot see that the constructor body
+    // zeroes the whole buffer via std::memset. Adding a default member
+    // initializer would force a redundant 4 KB double zero-fill on every
+    // frame, so we suppress the false positive instead.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
     Page() {
         std::memset(data, 0, PAGE_SIZE);
     }

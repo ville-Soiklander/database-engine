@@ -40,7 +40,11 @@ namespace minidb {
  *
  * @return Const reference to the shared keyword lookup table.
  */
-static const std::unordered_map<std::string, TokenType>& keyword_map() {
+// WHY the anonymous namespace: this helper needs internal linkage so it is not
+// visible to other translation units. An anonymous namespace is preferred over
+// a file-scope `static` function (misc-use-anonymous-namespace).
+namespace {
+const std::unordered_map<std::string, TokenType>& keyword_map() {
     static const std::unordered_map<std::string, TokenType> map = {
     // DML keywords
     {"SELECT",     TokenType::SELECT},
@@ -132,6 +136,7 @@ static const std::unordered_map<std::string, TokenType>& keyword_map() {
     };
     return map;
 }
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Tokenizer::tokenize

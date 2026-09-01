@@ -619,7 +619,7 @@ enum class SelectItemKind {
  */
 struct SelectItem {
     /** @brief Which field of this item is valid. */
-    SelectItemKind item_kind;
+    SelectItemKind item_kind{};
 
     /**
      * @brief Optional table qualifier for `column_name`, from
@@ -707,7 +707,7 @@ enum class JoinKind { Inner, LeftOuter };
  */
 struct JoinClause {
     /** @brief Inner for a bare JOIN/INNER JOIN; LeftOuter for LEFT [OUTER] JOIN. */
-    JoinKind kind;
+    JoinKind kind{};
 
     /** @brief Name of the table to join in. */
     std::string table_name;
@@ -771,7 +771,7 @@ struct SelectStatement : Stmt {
      * When true, the executor must deduplicate result rows before returning
      * them to the caller.
      */
-    bool distinct;
+    bool distinct = false;
 
     /**
      * @brief Whether the projection is SELECT *.
@@ -779,7 +779,7 @@ struct SelectStatement : Stmt {
      * When true, select_items is empty and all columns are projected.
      * When false, select_items contains the explicit select list.
      */
-    bool select_star;
+    bool select_star = false;
 
     /**
      * @brief The select list, in SQL source order. Empty iff select_star is true.
@@ -933,7 +933,7 @@ struct SelectStatement : Stmt {
      * The value -1 means "no limit"; any non-negative value caps the result
      * set.  Combined with offset, this supports pagination.
      */
-    int64_t limit;
+    int64_t limit = -1;
 
     /**
      * @brief Number of rows to skip before returning results, or -1 if absent.
@@ -941,7 +941,7 @@ struct SelectStatement : Stmt {
      * The value -1 means "no offset" (equivalent to OFFSET 0).  Used in
      * conjunction with limit to implement keyset or offset-based pagination.
      */
-    int64_t offset;
+    int64_t offset = -1;
 
     /**
      * @brief Returns StmtKind::Select.

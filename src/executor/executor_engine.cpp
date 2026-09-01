@@ -492,7 +492,7 @@ void ExecutorEngine::undo_write_record(const WriteRecord& record, std::unordered
             // just possibly at a new physical location. Record that
             // remapping so any earlier write on this same logical row
             // (processed later in this reverse loop) redirects to it too.
-            RID new_rid;
+            RID new_rid{};
             if (table_heap.insert_tuple(record.old_tuple, &new_rid)) {
                 rid_remap[record.rid] = new_rid;
                 for (IndexInfo* idx : indexes) {

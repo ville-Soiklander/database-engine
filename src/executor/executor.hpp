@@ -27,9 +27,9 @@ namespace minidb {
  */
 struct ExecutorContext {
     /** Used to resolve table/index names to TableInfo/IndexInfo. Not owned. */
-    Catalog* catalog;
+    Catalog* catalog = nullptr;
     /** Used to construct TableHeap instances and fetch/unpin pages. Not owned. */
-    BufferPoolManager* bpm;
+    BufferPoolManager* bpm = nullptr;
     /** The transaction the current statement runs under, or nullptr if no transaction support is wired up. Not owned. */
     Transaction* txn = nullptr;
     /** Used to acquire/release row locks when txn is non-null. Not owned. */

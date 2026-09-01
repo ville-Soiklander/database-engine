@@ -61,11 +61,11 @@ std::unique_ptr<Stmt> Parser::parse(const std::vector<Token>& tokens) {
         case TokenType::DROP:
             return parse_drop();
         case TokenType::BEGIN:
-            return parse_begin();
         case TokenType::START:
             // START TRANSACTION is a pure synonym for BEGIN [TRANSACTION] -
             // parse_begin() itself peeks at whether it was entered via BEGIN
-            // or START to apply the right TRANSACTION-keyword rule.
+            // or START to apply the right TRANSACTION-keyword rule. Both
+            // keywords fall through to the same handler.
             return parse_begin();
         case TokenType::COMMIT:
             return parse_commit();
@@ -276,7 +276,7 @@ void Parser::parse_select_list(std::vector<SelectItem>& out_items) {
     // aggregate call can freely interleave in the resulting list exactly as
     // they appeared in the SQL source.
     while (true) {
-        bool is_aggregate_call;
+        bool is_aggregate_call = false;
         switch (peek_type()) {
             case TokenType::COUNT_KW:
             case TokenType::SUM_KW:
@@ -331,7 +331,7 @@ std::unique_ptr<AggregateExpr> Parser::parse_aggregate_call() {
     // Caller has already peeked and confirmed the current token is one of
     // these five - consume_any() here, not consume(), since there is no
     // single expected TokenType to assert against.
-    AggregateFunc func;
+    AggregateFunc func{};
     switch (peek_type()) {
         case TokenType::COUNT_KW: func = AggregateFunc::Count; break;
         case TokenType::SUM_KW:   func = AggregateFunc::Sum;   break;
@@ -649,9 +649,8 @@ ColumnDef Parser::parse_column_def() {
 TypeId Parser::parse_type_id() {
     switch (peek_type()) {
         case TokenType::INT_KW:
-            consume_any();
-            return TypeId::INTEGER;
         case TokenType::INTEGER_KW:
+            // INT and INTEGER are synonyms for the same type.
             consume_any();
             return TypeId::INTEGER;
         case TokenType::BIGINT_KW:
@@ -667,9 +666,8 @@ TypeId Parser::parse_type_id() {
             consume_any();
             return TypeId::VARCHAR;
         case TokenType::BOOLEAN_KW:
-            consume_any();
-            return TypeId::BOOLEAN;
         case TokenType::BOOL_KW:
+            // BOOLEAN and BOOL are synonyms for the same type.
             consume_any();
             return TypeId::BOOLEAN;
         case TokenType::TIMESTAMP_KW:
@@ -750,7 +748,7 @@ std::unique_ptr<Expr> Parser::parse_not_expr() {
 std::unique_ptr<Expr> Parser::parse_comparison() {
     std::unique_ptr<Expr> left = parse_term();
 
-    BinaryOp op;
+    BinaryOp op{};
     switch (peek_type()) {
         case TokenType::EQ:
             op = BinaryOp::Eq;
@@ -791,7 +789,7 @@ std::unique_ptr<Expr> Parser::parse_term() {
 
     if (peek_type() == TokenType::INTEGER_LITERAL) {
         const Token& tok = consume_any();
-        int64_t n;
+        int64_t n = 0;
         try {
             n = std::stoll(tok.value);
         } catch (const std::out_of_range&) {
@@ -811,7 +809,7 @@ std::unique_ptr<Expr> Parser::parse_term() {
 
     if (peek_type() == TokenType::FLOAT_LITERAL) {
         const Token& tok = consume_any();
-        double d;
+        double d = 0.0;
         try {
             d = std::stod(tok.value);
         } catch (const std::out_of_range&) {
@@ -850,7 +848,7 @@ std::unique_ptr<Expr> Parser::parse_term() {
         // parser.hpp: the executor only ever needs the final value.
         if (peek_type() == TokenType::INTEGER_LITERAL) {
             const Token& tok = consume_any();
-            int64_t n;
+            int64_t n = 0;
             try {
                 n = std::stoll(tok.value);
             } catch (const std::out_of_range&) {
@@ -867,7 +865,7 @@ std::unique_ptr<Expr> Parser::parse_term() {
         }
         if (peek_type() == TokenType::FLOAT_LITERAL) {
             const Token& tok = consume_any();
-            double d;
+            double d = 0.0;
             try {
                 d = std::stod(tok.value);
             } catch (const std::out_of_range&) {

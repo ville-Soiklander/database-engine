@@ -119,10 +119,10 @@ private:
     /** @brief One pending or granted lock request for a single RID. */
     struct LockRequest {
         /// The transaction that issued this request.
-        txn_id_t txn_id;
+        txn_id_t txn_id{};
 
         /// Whether this is a Shared or Exclusive request.
-        enum class Mode { Shared, Exclusive } mode;
+        enum class Mode { Shared, Exclusive } mode = Mode::Shared;
 
         /// Whether the lock manager has actually granted this request yet
         /// (false while the requesting thread is still blocked waiting).

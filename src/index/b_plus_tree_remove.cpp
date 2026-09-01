@@ -170,8 +170,12 @@ void BPlusTree<KeyType, ValueType, KeyComparator>::coalesce_or_redistribute(BPlu
     // WHY prefer left: avoids having to update the separator key at position 0
     // (which would require fetching the grandparent) — the left-sibling
     // separator already sits at `separator_idx = node_idx` in the parent.
-    int sibling_idx;
-    int separator_idx;  // index of the separator key between node and sibling
+    // WHY the -1 defaults: both indices are always assigned in the if/else
+    // below, so these initializers are defensive only; -1 is an out-of-range
+    // sentinel that would surface a bug immediately if a future edit ever left
+    // a path that reaches the use without assigning them.
+    int sibling_idx = -1;
+    int separator_idx = -1;  // index of the separator key between node and sibling
     if (node_idx > 0) {
         sibling_idx   = node_idx - 1;
         separator_idx = node_idx;       // key between left-sib and node

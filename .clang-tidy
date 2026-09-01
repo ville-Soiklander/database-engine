@@ -30,6 +30,8 @@ Checks: >
   -misc-non-private-member-variables-in-classes,
   -misc-include-cleaner,
   -misc-const-correctness,
+  -misc-no-recursion,
+  -performance-enum-size,
   -cert-err58-cpp
 
 # WHY these exclusions:
@@ -51,6 +53,20 @@ Checks: >
 #     findings sit at a 1-in-8 ratio does not get read, and an analysis nobody
 #     reads catches nothing. Disabled deliberately: this is a readability
 #     preference, and it never once indicated a bug in this codebase.
+#   misc-no-recursion
+#     Flags every recursive call. This engine is deliberately recursive where
+#     recursion is the natural shape of the problem: the recursive-descent SQL
+#     parser, the query planner and expression evaluator over a tree AST, and
+#     B+Tree traversal. Rewriting those as explicit-stack loops would make
+#     correct, readable code worse to satisfy a stylistic check. Disabled: the
+#     recursion here is intentional and appropriate, not a defect.
+#   performance-enum-size
+#     Suggests a smaller underlying type for enums to save memory. Several of
+#     these enums (LogRecordType, lock modes, transaction state) are written to
+#     the WAL and other on-disk structures, where their width is part of the
+#     storage format; narrowing the base type risks breaking format
+#     compatibility for a few bytes of RAM. Disabled: not worth the on-disk
+#     risk for a micro-optimisation.
 
 # Only report problems in this project's own headers, never in the vendored
 # dependencies pulled in by FetchContent (GoogleTest, spdlog, Dear ImGui, GLFW).

@@ -105,6 +105,12 @@ void RecoveryManager::analysis_pass() {
                 // read-only transaction with no Begin/write entry at all).
                 loser_writes_.erase(record.txn_id);
                 break;
+            // WHY NOLINT: the Abort and Checkpoint cases both reduce to a bare
+            // `break`, but for entirely different documented reasons (an abort
+            // is still a loser to undo; a checkpoint is an unused placeholder).
+            // Merging them via fall-through would delete two distinct pieces of
+            // reasoning that a future reader needs, so they are kept separate.
+            // NOLINTNEXTLINE(bugprone-branch-clone)
             case LogRecordType::Abort:
                 // Deliberately NOT erased - per this class's documented
                 // reasoning, TransactionManager::abort() itself never
@@ -412,7 +418,7 @@ void RecoveryManager::undo_write_record(const LogRecord& record, std::unordered_
             // just possibly at a new physical location. Record that
             // remapping so any earlier write on this same logical row
             // (processed later in this reverse loop) redirects to it too.
-            RID new_rid;
+            RID new_rid{};
             if (table_heap.insert_tuple(record.old_tuple, &new_rid)) {
                 rid_remap[record.rid] = new_rid;
                 for (IndexInfo* idx : indexes) {
