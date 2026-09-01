@@ -50,7 +50,6 @@ namespace {
 /// Monotonic counter so parallel test shards never collide on log filenames.
 std::atomic<int> g_counter{0};
 
-}  // namespace
 
 /**
  * @brief Shared fixture for both LockManager and TransactionManager tests.
@@ -522,3 +521,4 @@ TEST_F(LockAndTxnManagerTest, AbortReleasesBothSharedAndExclusiveLocks) {
     EXPECT_TRUE(lock_manager_.lock_exclusive(&other_shared, rid_shared));
     EXPECT_TRUE(lock_manager_.lock_shared(&other_exclusive, rid_exclusive));
 }
+}  // namespace

@@ -60,7 +60,6 @@ namespace {
 /// (catalog_index_test, table_heap_test, dml_ddl_executor_and_engine_test).
 std::atomic<int> g_counter{0};
 
-}  // namespace
 
 /**
  * @brief Shared fixture building the full Executor+TransactionManager stack.
@@ -783,3 +782,4 @@ TEST_F(ExecutorTxnIntegrationTest, ThrowingUpdateWithVarcharIndexRestoresOrigina
     EXPECT_EQ(rows[0].get_value(&table->schema, 1).get_varchar(), "original")
         << "the UPDATE's in-place write must have been undone, restoring the pre-statement label";
 }
+}  // namespace

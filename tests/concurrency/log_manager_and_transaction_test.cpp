@@ -61,7 +61,6 @@ std::filesystem::path make_unique_log_path(const std::string& test_name) {
     return path;
 }
 
-}  // namespace
 
 /**
  * @brief Test fixture for LogManager tests.
@@ -1047,3 +1046,4 @@ TEST(TransactionTest, TruncateWriteSetToZeroEmptiesWriteSet) {
 
     EXPECT_TRUE(txn.get_write_set().empty());
 }
+}  // namespace

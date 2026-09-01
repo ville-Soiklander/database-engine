@@ -31,8 +31,6 @@ namespace {
 // may not be enough to guarantee that two runs don't point at the same file.
 std::atomic<int> g_unique_counter{0};
 
-}  // namespace
-
 /**
  * @brief Test fixture for BufferPoolManager's public interface.
  *
@@ -274,6 +272,11 @@ TEST_F(BufferPoolManagerTest, DirtyFlagIsStickyAcrossUnpinFalse) {
     // Fetch again (pin_count 0 -> 1, replacer_->pin is called).
     Page* refetched = bpm_->fetch_page(original_id);
     ASSERT_NE(refetched, nullptr);
+    // WHY NOLINT: the ASSERT_NE above returns from the test if refetched is
+    // null, so it cannot be null here. The clang static analyzer does not model
+    // GoogleTest's ASSERT_* early-return, so it wrongly treats refetched as
+    // possibly-null when reading refetched->data. This is a false positive.
+    // NOLINTNEXTLINE(clang-analyzer-unix.cstring.NullArg)
     EXPECT_EQ(std::memcmp(refetched->data, pattern.data(), pattern.size()), 0);
 
     // unpin_page(id, false): is_dirty == true must not be cleared here.
@@ -370,3 +373,5 @@ TEST_F(BufferPoolManagerTest, DestructorFlushesDirtyPages) {
 
     expect_disk_pattern(disk_manager_.get(), id, pattern);
 }
+
+}  // namespace

@@ -26,6 +26,11 @@ namespace minidb {
  * @param sql  SQL string to tokenize.
  * @return     All tokens except the final EOF_TOKEN.
  */
+// WHY the anonymous namespace: this helper needs internal linkage, and an
+// anonymous namespace is preferred over file-scope `static`
+// (misc-use-anonymous-namespace).
+namespace {
+
 std::vector<Token> tok(const std::string& sql) {
     Tokenizer t;
     auto tokens = t.tokenize(sql);
@@ -34,6 +39,8 @@ std::vector<Token> tok(const std::string& sql) {
     }
     return tokens;
 }
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // TokenizerEmpty

@@ -30,7 +30,6 @@ namespace {
 // parallel test runs.
 std::atomic<int> g_unique_counter{0};
 
-}  // namespace
 
 using InternalPage = BPlusTreeInternalPage<int64_t, page_id_t, std::less<int64_t>>;
 
@@ -452,3 +451,4 @@ TEST_F(BPlusTreeInternalPageTest, MoveHalfToOddSizeRecipientGetsLargerHalf) {
     EXPECT_EQ(child0_tree_page->get_parent_page_id(), INVALID_PAGE_ID);
     bpm_->unpin_page(child0, false);
 }
+}  // namespace

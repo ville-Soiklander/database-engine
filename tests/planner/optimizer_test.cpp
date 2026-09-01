@@ -32,7 +32,6 @@ namespace {
 // regardless of test ordering or potential parallelism.
 std::atomic<int> g_opt_counter{0};
 
-}  // namespace
 
 /**
  * @brief Test fixture for Optimizer tests.
@@ -527,3 +526,4 @@ TEST_F(OptimizerTest, NonSelectStatement_CreateTableLeaf_PassesThroughUnchanged)
     auto& create = static_cast<CreateTablePlanNode&>(*optimized);
     EXPECT_EQ(create.table_name, "orders");
 }
+}  // namespace

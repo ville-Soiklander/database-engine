@@ -28,7 +28,6 @@ namespace {
 // file.
 std::atomic<int> g_unique_counter{0};
 
-}  // namespace
 
 /**
  * @brief Test fixture for DiskManager's public interface.
@@ -253,3 +252,4 @@ TEST_F(DiskManagerTest, WriteLogAppends) {
     EXPECT_EQ(std::memcmp(first.data(), read_first.data(), first.size()), 0);
     EXPECT_EQ(std::memcmp(second.data(), read_second.data(), second.size()), 0);
 }
+}  // namespace

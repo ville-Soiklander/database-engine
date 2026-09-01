@@ -57,7 +57,6 @@ namespace {
 /// (catalog_index_test, table_heap_test, executor_transaction_integration_test).
 std::atomic<int> g_counter{0};
 
-}  // namespace
 
 /**
  * @brief Shared fixture building the full Executor+TransactionManager stack,
@@ -894,3 +893,4 @@ TEST_F(ExplicitTransactionTest, BeginTransactionAndStartTransactionWorkLikeBareB
     EXPECT_EQ(rows[0].get_value(&table->schema, 0).get_integer(), 117);
     EXPECT_EQ(rows[1].get_value(&table->schema, 0).get_integer(), 118);
 }
+}  // namespace

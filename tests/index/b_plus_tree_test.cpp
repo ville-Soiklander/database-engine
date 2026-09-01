@@ -49,7 +49,6 @@ RID rid_for(int64_t key) {
                     static_cast<uint32_t>(key));
 }
 
-}  // namespace
 
 // ---------------------------------------------------------------------------
 // Fixture
@@ -820,3 +819,4 @@ TEST_F(BPlusTreeTest, Reopen_SecondHandle_WorksWithInternalRoot) {
         EXPECT_TRUE(tree_b.get_value(k, &res)) << "k=" << k;
     }
 }
+}  // namespace

@@ -27,7 +27,6 @@ namespace {
 // regardless of test ordering or potential parallelism.
 std::atomic<int> g_idx_counter{0};
 
-}  // namespace
 
 /**
  * @brief Test fixture for Catalog index-management tests.
@@ -559,3 +558,4 @@ TEST_F(CatalogIndexTest, GetTableIndexes_EmptyForNoIndexesOrUnknownTable) {
     // "no_such_table" was never created at all.
     EXPECT_TRUE(catalog_->get_table_indexes("no_such_table").empty());
 }
+}  // namespace

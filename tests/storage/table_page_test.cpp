@@ -30,6 +30,10 @@
 
 using namespace minidb;
 
+// Everything below has internal linkage via this anonymous namespace, which is
+// preferred over per-function `static` (misc-use-anonymous-namespace).
+namespace {
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -45,7 +49,7 @@ using namespace minidb;
  * @param size  The number of bytes in the tuple.
  * @return A Tuple whose internal buffer contains @p size copies of @p fill.
  */
-static Tuple make_raw_tuple(char fill, uint32_t size) {
+Tuple make_raw_tuple(char fill, uint32_t size) {
     std::vector<char> raw(size, fill);
     Tuple t;
     t.from_raw(raw.data(), size);
@@ -63,7 +67,7 @@ static Tuple make_raw_tuple(char fill, uint32_t size) {
  * @param out_buf       Set to the owning unique_ptr for the raw buffer.
  * @return Pointer to the TablePage overlay (alias of out_buf.get()).
  */
-static TablePage* make_page(page_id_t page_id, page_id_t prev_page_id,
+TablePage* make_page(page_id_t page_id, page_id_t prev_page_id,
                             std::unique_ptr<char[]>& out_buf) {
     out_buf = std::make_unique<char[]>(PAGE_SIZE);
     std::memset(out_buf.get(), 0, PAGE_SIZE);
@@ -600,3 +604,4 @@ TEST(TablePageRedoInsert, ReturnsFalseWhenPageFull) {
     Tuple overflow = make_raw_tuple('O', TUPLE_BYTES);
     EXPECT_FALSE(tp->redo_insert_tuple(tp->get_tuple_count(), overflow));
 }
+}  // namespace

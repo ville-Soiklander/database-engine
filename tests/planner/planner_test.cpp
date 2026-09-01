@@ -40,7 +40,6 @@ namespace {
 // matching the pattern used by catalog_index_test.cpp / table_heap_test.cpp.
 std::atomic<int> g_planner_counter{0};
 
-}  // namespace
 
 /**
  * @brief Test fixture for Planner tests.
@@ -1333,3 +1332,4 @@ TEST_F(PlannerTest, ThreeTableChainMixesInnerAndLeftOuterKinds) {
     auto& inner_join = static_cast<JoinPlanNode&>(*outer_join.children[0]);
     EXPECT_EQ(inner_join.kind, JoinKind::Inner);
 }
+}  // namespace

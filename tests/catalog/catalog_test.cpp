@@ -33,7 +33,6 @@ namespace {
 // enough to guarantee that two runs don't point at the same file.
 std::atomic<int> g_unique_counter{0};
 
-}  // namespace
 
 /**
  * @brief Test fixture for the Catalog's public interface.
@@ -474,7 +473,6 @@ TEST_F(CatalogTest, DropTableIsIdempotentNoOpForMissingTable) {
 // DiskManager/BufferPoolManager/Catalog trio against the same file path).
 // ---------------------------------------------------------------------
 
-namespace {
 
 /**
  * @brief Asserts that two Schema objects describe identical columns.
@@ -500,7 +498,6 @@ void ExpectSchemasEqual(const Schema& expected, const Schema& actual) {
     }
 }
 
-}  // namespace
 
 // Test 1: basic round-trip. Create one table with a multi-type,
 // multi-constraint schema, destroy the Catalog/BufferPoolManager (a clean
@@ -1153,3 +1150,4 @@ TEST_F(CatalogTest, EmptyDatabaseSurvivesMultipleConsecutiveReloads) {
     ASSERT_NE(info, nullptr);
     EXPECT_EQ(catalog_->get_table("after_many_reloads"), info);
 }
+}  // namespace

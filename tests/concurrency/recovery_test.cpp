@@ -85,7 +85,6 @@ namespace {
 /// (executor_transaction_integration_test, explicit_transaction_test).
 std::atomic<int> g_counter{0};
 
-}  // namespace
 
 /**
  * @brief Shared fixture for crash-recovery tests.
@@ -462,7 +461,7 @@ TEST_F(RecoveryTest, AbortedTransactionWithUnUndoneWriteIsFixedByRecovery) {
 
     TableHeap table_heap(pre_bpm_, info->first_page_id);
     Tuple new_tuple(std::vector<Value>{Value(4), Value(400)}, &info->schema);
-    RID rid;
+    RID rid{};
     ASSERT_TRUE(table_heap.insert_tuple(new_tuple, &rid));
 
     // Manually append the WAL Insert record InsertExecutor would have
@@ -787,7 +786,7 @@ TEST_F(RecoveryTest, EvictionDrivenDirtyPageFromUncommittedTransactionIsUndone) 
         // turning id=14 into a winner.
         TableHeap table_heap(pre_bpm_, info->first_page_id);
         Tuple new_tuple(std::vector<Value>{Value(14), Value(1400)}, &info->schema);
-        RID rid;
+        RID rid{};
         ASSERT_TRUE(table_heap.insert_tuple(new_tuple, &rid));
 
         LogRecord begin_record;
@@ -1409,3 +1408,4 @@ TEST_F(RecoveryTest, ForcedLeafSplitEntirelyUnflushedIsReconstructedByRedo) {
     std::vector<Tuple> rows = post_engine_->execute("SELECT * FROM accounts WHERE id >= 50;");
     EXPECT_EQ(rows.size(), 10u);
 }
+}  // namespace

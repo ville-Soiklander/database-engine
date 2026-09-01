@@ -89,7 +89,6 @@ std::unique_ptr<Expr> eq_int(const std::string& column, int32_t v) {
     return std::make_unique<BinaryExpr>(col_ref(column), BinaryOp::Eq, int_literal(v));
 }
 
-}  // namespace
 
 /**
  * @brief Shared fixture for all DML/DDL executor and ExecutorEngine tests.
@@ -1383,3 +1382,4 @@ TEST_F(ThreeTableJoinExecutorTest, ChainedLeftJoinsToleratesNullFromFirstJoinInS
     EXPECT_TRUE(found_alice);
     EXPECT_TRUE(found_bob);
 }
+}  // namespace

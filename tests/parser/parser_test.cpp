@@ -36,6 +36,11 @@ namespace minidb {
  * @param sql  SQL source string.
  * @return     The parsed Stmt (may be nullptr for empty/whitespace input).
  */
+// WHY the anonymous namespace: these helpers need internal linkage, and an
+// anonymous namespace is preferred over file-scope `static`
+// (misc-use-anonymous-namespace).
+namespace {
+
 std::unique_ptr<Stmt> parse_sql(const std::string& sql) {
     Tokenizer tokenizer;
     Parser parser;
@@ -58,6 +63,8 @@ void expect_parse_error(const std::string& sql) {
     auto tokens = tokenizer.tokenize(sql);
     EXPECT_THROW(parser.parse(tokens), ParseError);
 }
+
+}  // namespace
 
 // ===========================================================================
 // SELECT statements

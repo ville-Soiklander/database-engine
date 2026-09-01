@@ -53,7 +53,6 @@ namespace {
 /// Monotonic counter so parallel test shards never collide on filenames.
 std::atomic<int> g_counter{0};
 
-}  // namespace
 
 /**
  * @brief Test fixture for TableHeap integration tests.
@@ -830,3 +829,4 @@ TEST_F(TableHeapTest, FreshlyCreatedPageHeaderSurvivesSkippedDestructor) {
 
     post_bpm.unpin_page(pid, /*is_dirty=*/false);
 }
+}  // namespace

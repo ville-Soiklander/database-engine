@@ -48,7 +48,6 @@ namespace {
 // matching the pattern used by catalog_index_test.cpp / table_heap_test.cpp.
 std::atomic<int> g_qe_counter{0};
 
-}  // namespace
 
 // ===========================================================================
 // Fixture
@@ -132,7 +131,7 @@ protected:
      */
     void insert_row(TableHeap& heap, IndexInfo* idx, int32_t row_id,
                      const std::string& name, int32_t age) {
-        RID rid;
+        RID rid{};
         Tuple tuple({Value(row_id), Value(std::string(name)), Value(age)},
                     users_schema_.get());
         ASSERT_TRUE(heap.insert_tuple(tuple, &rid));
@@ -227,7 +226,6 @@ TEST(CompareValuesTest, NonNullNonComparableStillThrows) {
 // ExprEvaluator (standalone Tuple+Schema, no Catalog/TableHeap needed)
 // ===========================================================================
 
-namespace {
 
 /** @brief Builds a 1-row (id, name, age) Schema+Tuple pair for evaluator tests. */
 struct EvalFixtureRow {
@@ -243,7 +241,6 @@ struct EvalFixtureRow {
           tuple({Value(int32_t{7}), Value(std::string("Dave")), Value(int32_t{40})}, &schema) {}
 };
 
-}  // namespace
 
 TEST(ExprEvaluatorTest, LiteralReturnsUnchangedValue) {
     EvalFixtureRow row;
@@ -440,7 +437,6 @@ TEST(ExprEvaluatorTest, ComparisonWithNullOperandIsUnknownNotThrow) {
     EXPECT_TRUE(eval.evaluate(neq).is_null());
 }
 
-namespace {
 
 /** @brief One operand of a three-valued AND/OR truth table case: TRUE, FALSE, or UNKNOWN (NULL). */
 enum class Tri { True, False, Unknown };
@@ -455,7 +451,6 @@ Value tri_to_value(Tri t) {
     return Value();
 }
 
-}  // namespace
 
 /** @brief All 9 combinations of {TRUE, FALSE, UNKNOWN} x {TRUE, FALSE, UNKNOWN} for AND, per the SQL standard truth table. */
 TEST(ExprEvaluatorTest, ThreeValuedAndTruthTable) {
@@ -655,7 +650,7 @@ TEST_F(QueryExecutorTest, FilterMatchingAllRowsReturnsEveryRow) {
  */
 TEST_F(QueryExecutorTest, FilterExcludesRowWhenPredicateIsUnknownNotJustFalse) {
     TableHeap heap(bpm_.get(), table_info_->first_page_id);
-    RID rid;
+    RID rid{};
     Tuple null_age_tuple({Value(int32_t{4}), Value(std::string("Dave")), Value()}, users_schema_.get());
     ASSERT_TRUE(heap.insert_tuple(null_age_tuple, &rid));
 
@@ -696,6 +691,7 @@ TEST_F(QueryExecutorTest, ProjectionSingleColumnNameOnly) {
     ASSERT_EQ(rows.size(), 3u);
 
     std::vector<std::string> names;
+    names.reserve(rows.size());
     for (const Tuple& t : rows) {
         names.push_back(t.get_value(&exec.output_schema(), 0).get_varchar());
     }
@@ -916,7 +912,6 @@ TEST_F(QueryExecutorTest, LimitZeroReturnsZeroRowsImmediately) {
 // avg=30.0, min=25, max=35.
 // ===========================================================================
 
-namespace {
 
 /** @brief Builds a COUNT(*) AggregateSpec with display_name "COUNT(*)". */
 AggregateSpec make_count_star_spec() {
@@ -940,7 +935,6 @@ AggregateSpec make_col_spec(AggregateFunc func, const std::string& col, bool dis
     return spec;
 }
 
-}  // namespace
 
 TEST_F(QueryExecutorTest, CountStarOnFullTableReturnsRowCount) {
     SeqScanPlanNode scan_plan(*users_schema_, "users");
@@ -1027,7 +1021,7 @@ TEST_F(QueryExecutorTest, SumAvgMinMaxOverAgeColumn) {
  */
 TEST_F(QueryExecutorTest, AggregatesSkipNullInputRowsExceptCountStar) {
     TableHeap heap(bpm_.get(), table_info_->first_page_id);
-    RID rid;
+    RID rid{};
     Tuple null_age_tuple({Value(int32_t{4}), Value(std::string("Dave")), Value()}, users_schema_.get());
     ASSERT_TRUE(heap.insert_tuple(null_age_tuple, &rid));
 
@@ -1076,7 +1070,7 @@ TEST_F(QueryExecutorTest, CountDistinctCountsUniqueValuesNotRows) {
     // table has a genuine duplicate to deduplicate against: ages become
     // {30, 25, 35, 30} - 3 distinct values, 4 total rows.
     TableHeap heap(bpm_.get(), table_info_->first_page_id);
-    RID rid;
+    RID rid{};
     Tuple dup_tuple({Value(int32_t{4}), Value(std::string("Dave")), Value(int32_t{30})}, users_schema_.get());
     ASSERT_TRUE(heap.insert_tuple(dup_tuple, &rid));
 
@@ -1182,7 +1176,7 @@ TEST_F(QueryExecutorTest, SumOverDoubleColumnYieldsDoubleResult) {
     ASSERT_NE(scores_info, nullptr);
 
     TableHeap heap(bpm_.get(), scores_info->first_page_id);
-    RID rid;
+    RID rid{};
     Tuple t1({Value(int32_t{1}), Value(double{1.5})}, &scores_schema);
     Tuple t2({Value(int32_t{2}), Value(double{2.5})}, &scores_schema);
     ASSERT_TRUE(heap.insert_tuple(t1, &rid));
@@ -1251,7 +1245,6 @@ TEST_F(QueryExecutorTest, AggregateNextAfterExhaustionKeepsReturningFalse) {
 // Fixture rows unchanged: ages {30, 25, 35} -> COUNT(*) = 3.
 // ===========================================================================
 
-namespace {
 
 /** @brief Builds `COUNT(*) op literal` as a BinaryExpr whose left side is an AggregateExpr. */
 std::unique_ptr<BinaryExpr> make_having_count_star_cmp(BinaryOp op, int64_t literal) {
@@ -1261,7 +1254,6 @@ std::unique_ptr<BinaryExpr> make_having_count_star_cmp(BinaryOp op, int64_t lite
                                          std::make_unique<LiteralExpr>(Value(literal, TypeId::BIGINT)));
 }
 
-}  // namespace
 
 TEST_F(QueryExecutorTest, WholeTableHavingTrueProducesOneRow) {
     SeqScanPlanNode scan_plan(*users_schema_, "users");
@@ -1362,7 +1354,6 @@ TEST_F(QueryExecutorTest, HavingReferencingAggregateNotInSelectListStillFilters)
 // appears as a role in both dept groups (for per-group DISTINCT scoping).
 // ===========================================================================
 
-namespace {
 
 /** @brief Builds a GroupSelectItem for a plain group-by column. */
 GroupSelectItem make_group_column_item(const std::string& col) {
@@ -1388,7 +1379,6 @@ GroupSelectItem make_group_agg_item(AggregateFunc func, const std::string& col, 
     return item;
 }
 
-}  // namespace
 
 /**
  * @brief Extension of QueryExecutorTest adding a second "emp" table with
@@ -1428,7 +1418,7 @@ protected:
 
     void insert_emp_row(TableHeap& heap, const std::string& dept, const std::string& region, int32_t salary,
                          const std::string& role) {
-        RID rid;
+        RID rid{};
         Tuple tuple({Value(std::string(dept)), Value(std::string(region)), Value(salary), Value(std::string(role))},
                     emp_schema_.get());
         ASSERT_TRUE(heap.insert_tuple(tuple, &rid));
@@ -1710,7 +1700,6 @@ TEST_F(GroupAggregateExecutorTest, GroupByNextAfterExhaustionKeepsReturningFalse
 // 2000), Sales: 2 rows (salaries 1500, 1500)}.
 // ===========================================================================
 
-namespace {
 
 /** @brief Builds `COUNT(*) op literal` as a BinaryExpr<AggregateExpr, LiteralExpr> for a GroupAggregatePlanNode's having_predicate. */
 std::unique_ptr<BinaryExpr> make_group_having_count_star_cmp(BinaryOp op, int64_t literal) {
@@ -1720,7 +1709,6 @@ std::unique_ptr<BinaryExpr> make_group_having_count_star_cmp(BinaryOp op, int64_
                                          std::make_unique<LiteralExpr>(Value(literal, TypeId::BIGINT)));
 }
 
-}  // namespace
 
 TEST_F(GroupAggregateExecutorTest, HavingFiltersOutGroupsNotMeetingCondition) {
     // HAVING COUNT(*) > 2 - neither Engineering (2 rows) nor Sales (2 rows)
@@ -1852,3 +1840,4 @@ TEST_F(GroupAggregateExecutorTest, HavingCombinedWithWhereFilterAppliesBothStage
     EXPECT_EQ(rows[0].get_value(&out_schema, 0).get_varchar(), "Sales");
     EXPECT_EQ(rows[0].get_value(&out_schema, 1).get_bigint(), 2);
 }
+}  // namespace
